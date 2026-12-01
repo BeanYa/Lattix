@@ -22,7 +22,7 @@ const (
 )
 
 var DefaultBalancedCategories = []string{
-	"ai", "youtube", "google", "private", "domestic", "telegram", "github", "overseas",
+	"private", "ai", "youtube", "telegram", "github", "google", "domestic", "overseas",
 }
 
 type SubscriptionProfile struct {
@@ -117,7 +117,7 @@ type SubscriptionSnapshotStatus struct {
 func defaultSubscriptionProfile(userID int64) SubscriptionProfile {
 	return SubscriptionProfile{
 		UserID: userID, Mode: SubscriptionModeSuggested, Preset: "balanced",
-		CategoriesJSON:   `["ai","youtube","google","private","domestic","telegram","github","overseas"]`,
+		CategoriesJSON:   `["private","ai","youtube","telegram","github","google","domestic","overseas"]`,
 		GenerationStatus: SubscriptionGenerationMissing,
 	}
 }
@@ -127,7 +127,7 @@ func defaultSubscriptionProfile(userID int64) SubscriptionProfile {
 var presetCategorySets = map[string][]string{
 	"minimal":       {"private", "domestic", "overseas"},
 	"balanced":      DefaultBalancedCategories,
-	"comprehensive": {"ads", "ai", "bilibili", "youtube", "google", "private", "domestic", "telegram", "github", "microsoft", "apple", "social", "streaming", "gaming", "education", "finance", "cloud", "overseas"},
+	"comprehensive": {"private", "ads", "network-test", "ai", "youtube", "crypto", "bilibili", "streaming", "social", "telegram", "github", "steam-download", "gaming", "google", "microsoft", "apple", "education", "finance", "cloud", "domestic", "overseas"},
 }
 
 // SubscriptionDefaultConfig 是默认级模板配置（全局一份，模板指派页维护）：
@@ -770,9 +770,12 @@ func (s *Store) EnsureSubscriptionTemplate(ctx context.Context, template Subscri
 		(id, name, kind, origin, source_url, content, content_sha256, license, readonly)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
-		origin=excluded.origin, source_url=excluded.source_url, license=excluded.license,
-		readonly=excluded.readonly, updated_at=CURRENT_TIMESTAMP`, template.ID, template.Name, template.Kind,
-		template.Origin, template.SourceURL, template.Content, template.ContentSHA256, template.License, readonly)
+		origin=excluded.origin, source_url=excluded.source_url,
+		content=CASE WHEN excluded.origin='builtin' THEN excluded.content ELSE subscription_templates.content END,
+		content_sha256=CASE WHEN excluded.origin='builtin' THEN excluded.content_sha256 ELSE subscription_templates.content_sha256 END,
+		license=excluded.license, readonly=excluded.readonly, updated_at=CURRENT_TIMESTAMP`,
+		template.ID, template.Name, template.Kind, template.Origin, template.SourceURL,
+		template.Content, template.ContentSHA256, template.License, readonly)
 	return err
 }
 

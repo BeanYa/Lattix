@@ -230,11 +230,13 @@ export default function SubscriptionTemplates() {
                   <TableCell>
                     <div className="subtpl-cell-group">
                       <span
-                        className={
-                          template.origin === 'github' ? 'cg-status' : 'cg-status is-muted'
-                        }
+                        className={template.origin === 'local' ? 'cg-status is-muted' : 'cg-status'}
                       >
-                        {template.origin === 'github' ? 'GitHub' : '本地'}
+                        {template.origin === 'github'
+                          ? 'GitHub'
+                          : template.origin === 'builtin'
+                            ? '内置'
+                            : '本地'}
                       </span>
                       {template.readonly ? <span className="cg-status is-muted">只读</span> : null}
                     </div>
@@ -252,7 +254,13 @@ export default function SubscriptionTemplates() {
                         </span>
                       </div>
                     ) : template.content ? (
-                      <span className="cg-status is-muted">本地内容</span>
+                      <span
+                        className={
+                          template.origin === 'builtin' ? 'cg-status is-ok' : 'cg-status is-muted'
+                        }
+                      >
+                        {template.origin === 'builtin' ? '内置规则' : '本地内容'}
+                      </span>
                     ) : (
                       <span className="cg-status is-muted">尚未缓存</span>
                     )}

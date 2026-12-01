@@ -765,8 +765,13 @@ func renderMihomoPre(policy portablePolicy) mihomoPre {
 	}
 	needsGeodata := false
 	for _, rule := range policy.Rules {
-		pre.config.Rules = append(pre.config.Rules, fmt.Sprintf("%s,%s,%s", rule.Kind, rule.Value, rule.Outbound))
-		if rule.Kind == "GEOSITE" || rule.Kind == "GEOIP" {
+		kind := strings.ToUpper(strings.TrimSpace(rule.Kind))
+		line := fmt.Sprintf("%s,%s,%s", kind, rule.Value, rule.Outbound)
+		if rule.NoResolve || kind == "GEOIP" || kind == "IP-CIDR" || kind == "IP-CIDR6" || kind == "IP-ASN" {
+			line += ",no-resolve"
+		}
+		pre.config.Rules = append(pre.config.Rules, line)
+		if kind == "GEOSITE" || kind == "GEOIP" {
 			needsGeodata = true
 		}
 	}
@@ -901,7 +906,12 @@ func defaultClashDNS() *clashDNS {
 		FakeIPRange:  "198.18.0.1/16",
 		FakeIPFilter: []string{
 			"*.lan", "*.localdomain", "*.example", "*.invalid", "*.local",
-			"*.home.arpa", "time.*.com", "ntp.*.com", "+.pool.ntp.org", "+.mcdn.bilivideo.cn",
+			"*.home.arpa", "+.localhost",
+			"time.*.com", "time.*.gov", "time.*.edu.cn", "time.*.apple.com",
+			"ntp.*.com", "+.pool.ntp.org", "+.mcdn.bilivideo.cn",
+			"+.push.apple.com", "mesu.apple.com", "swscan.apple.com", "captive.apple.com",
+			"connectivitycheck.gstatic.com", "connectivitycheck.android.com",
+			"www.msftconnecttest.com", "www.msftncsi.com",
 		},
 		DefaultNameserver:     []string{"223.5.5.5", "119.29.29.29"},
 		Nameserver:            []string{"https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"},
@@ -969,12 +979,12 @@ func renderSingboxPre(policy portablePolicy) singboxPre {
 	}
 	rules := make([]any, 0, len(policy.Rules)+len(policy.RemoteRule))
 	for _, rule := range policy.Rules {
-		entry := map[string]any{"outbound": rule.Outbound}
-		if rule.Kind == "GEOSITE" {
-			entry["geosite"] = []string{rule.Value}
-		} else if rule.Kind == "GEOIP" {
-			entry["geoip"] = []string{strings.ToLower(rule.Value)}
+		kind := strings.ToUpper(strings.TrimSpace(rule.Kind))
+		entry, ok, err := singboxRuleEntry(parsedRule{Kind: kind, Value: rule.Value})
+		if err != nil || !ok {
+			continue
 		}
+		entry["outbound"] = rule.Outbound
 		rules = append(rules, entry)
 	}
 	ruleSets := make([]any, 0, len(policy.RemoteRule))
@@ -1135,7 +1145,14 @@ func renderQuanXConfigPre(policy portablePolicy) quanxConfigPre {
 	}
 	tail.WriteString("\n[filter_local]\n")
 	for _, rule := range policy.Rules {
-		tail.WriteString(rule.Kind + "," + rule.Value + "," + rule.Outbound + "\n")
+		kind := strings.ToUpper(strings.TrimSpace(rule.Kind))
+		var extra []string
+		if rule.NoResolve || kind == "GEOIP" || kind == "IP-CIDR" || kind == "IP-CIDR6" || kind == "IP-ASN" {
+			extra = []string{"no-resolve"}
+		}
+		if line, ok := formatQuanXRuleLine(kind, rule.Value, extra, rule.Outbound); ok {
+			tail.WriteString(line + "\n")
+		}
 	}
 	tail.WriteString("FINAL," + policy.Final + "\n")
 	pre.suffix = tail.String()

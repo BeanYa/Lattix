@@ -13,39 +13,114 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type categoryRule struct {
+	Kind      string
+	Value     string
+	NoResolve bool
+}
+
 type ruleCategory struct {
-	ID        string   `json:"id" yaml:"id"`
-	Label     string   `json:"label" yaml:"label"`
-	Icon      string   `json:"icon" yaml:"icon"`
-	SiteRules []string `json:"site_rules" yaml:"site_rules"`
-	IPRules   []string `json:"ip_rules" yaml:"ip_rules"`
-	Default   string   `json:"default" yaml:"default"`
+	ID         string         `json:"id" yaml:"id"`
+	Label      string         `json:"label" yaml:"label"`
+	Icon       string         `json:"icon" yaml:"icon"`
+	ExtraRules []categoryRule `json:"-" yaml:"-"`
+	SiteRules  []string       `json:"site_rules" yaml:"site_rules"`
+	IPRules    []string       `json:"ip_rules" yaml:"ip_rules"`
+	Default    string         `json:"default" yaml:"default"`
 }
 
 var builtInCategories = []ruleCategory{
+	{
+		ID: "private", Label: "私有网络", Icon: "🏠",
+		ExtraRules: []categoryRule{
+			{Kind: "DOMAIN-SUFFIX", Value: "lan"},
+			{Kind: "DOMAIN-SUFFIX", Value: "local"},
+			{Kind: "DOMAIN-SUFFIX", Value: "localhost"},
+			{Kind: "IP-CIDR", Value: "127.0.0.0/8", NoResolve: true},
+			{Kind: "IP-CIDR", Value: "10.0.0.0/8", NoResolve: true},
+			{Kind: "IP-CIDR", Value: "172.16.0.0/12", NoResolve: true},
+			{Kind: "IP-CIDR", Value: "192.168.0.0/16", NoResolve: true},
+		},
+		SiteRules: []string{"private"},
+		IPRules:   []string{"private"},
+		Default:   "DIRECT",
+	},
 	{ID: "ads", Label: "广告拦截", Icon: "🛑", SiteRules: []string{"category-ads-all"}, Default: "REJECT"},
+	{
+		ID: "network-test", Label: "网络检测", Icon: "🔬",
+		ExtraRules: []categoryRule{
+			{Kind: "DOMAIN", Value: "ipinfo.io"},
+			{Kind: "DOMAIN", Value: "api.ipify.org"},
+			{Kind: "DOMAIN", Value: "api64.ipify.org"},
+			{Kind: "DOMAIN", Value: "ifconfig.me"},
+			{Kind: "DOMAIN", Value: "icanhazip.com"},
+			{Kind: "DOMAIN", Value: "dnsleaktest.com"},
+			{Kind: "DOMAIN", Value: "www.dnsleaktest.com"},
+			{Kind: "DOMAIN", Value: "ipleak.net"},
+			{Kind: "DOMAIN", Value: "www.ipleak.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "browserleaks.com"},
+		},
+		Default: "proxy",
+	},
 	{ID: "ai", Label: "AI 服务", Icon: "💬", SiteRules: []string{"category-ai-!cn"}, Default: "proxy"},
-	{ID: "bilibili", Label: "哔哩哔哩", Icon: "📺", SiteRules: []string{"bilibili"}, Default: "DIRECT"},
+	// YouTube 必须排在谷歌服务之前，以便独立指定高带宽或免广告节点。
 	{ID: "youtube", Label: "油管视频", Icon: "📹", SiteRules: []string{"youtube"}, Default: "proxy"},
-	{ID: "google", Label: "谷歌服务", Icon: "🔍", SiteRules: []string{"google"}, IPRules: []string{"google"}, Default: "proxy"},
-	{ID: "private", Label: "私有网络", Icon: "🏠", IPRules: []string{"private"}, Default: "DIRECT"},
-	{ID: "domestic", Label: "国内服务", Icon: "🔒", SiteRules: []string{"geolocation-cn", "cn"}, IPRules: []string{"cn"}, Default: "DIRECT"},
-	{ID: "telegram", Label: "电报消息", Icon: "📲", IPRules: []string{"telegram"}, Default: "proxy"},
+	{
+		ID: "crypto", Label: "加密货币", Icon: "🪙",
+		SiteRules: []string{"category-cryptocurrency"},
+		ExtraRules: []categoryRule{
+			{Kind: "DOMAIN-SUFFIX", Value: "long.xyz"},
+			{Kind: "DOMAIN-SUFFIX", Value: "aicoin.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "aicoinstorge.com"},
+		},
+		Default: "proxy",
+	},
+	{ID: "bilibili", Label: "哔哩哔哩", Icon: "📺", SiteRules: []string{"bilibili"}, Default: "DIRECT"},
+	{ID: "streaming", Label: "流媒体", Icon: "🎬", SiteRules: []string{"netflix", "hulu", "disney", "hbo", "amazon", "bahamut", "spotify"}, Default: "proxy"},
+	{ID: "social", Label: "社交媒体", Icon: "🌐", SiteRules: []string{"facebook", "instagram", "twitter", "tiktok", "linkedin"}, Default: "proxy"},
+	{ID: "telegram", Label: "电报消息", Icon: "📲", SiteRules: []string{"telegram"}, IPRules: []string{"telegram"}, Default: "proxy"},
 	{ID: "github", Label: "Github", Icon: "🐱", SiteRules: []string{"github", "gitlab"}, Default: "proxy"},
+	// Steam 下载 CDN 必须在游戏平台之前，默认直连走国内高速下载节点。
+	{
+		ID: "steam-download", Label: "Steam 下载直连", Icon: "⬇️",
+		ExtraRules: []categoryRule{
+			{Kind: "DOMAIN", Value: "steamcdn-a.akamaihd.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steamcontent.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steamserver.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steampipe.akamaized.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steampipe-kr.akamaized.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steampipe-partner.akamaized.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.cdn.on.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.apac.qtlglb.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.eca.qtlglb.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.naeu.qtlglb.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.ru.qtlglb.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.cdn.webra.ru"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.cdn.orcon.net.nz"},
+			{Kind: "DOMAIN-SUFFIX", Value: "steam.cdn.slingshot.co.nz"},
+			{Kind: "DOMAIN-SUFFIX", Value: "dl.steam.clngaa.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "st.dl.bscstorage.net"},
+			{Kind: "DOMAIN-SUFFIX", Value: "st.dl.eccdnx.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "st.dl.pinyuncloud.com"},
+			{Kind: "DOMAIN-SUFFIX", Value: "alibaba.cdn.steampipe.steamcontent.com"},
+		},
+		Default: "DIRECT",
+	},
+	{ID: "gaming", Label: "游戏平台", Icon: "🎮", SiteRules: []string{"steam", "epicgames", "ea", "ubisoft", "blizzard"}, Default: "proxy"},
+	{ID: "google", Label: "谷歌服务", Icon: "🔍", SiteRules: []string{"google"}, IPRules: []string{"google"}, Default: "proxy"},
 	{ID: "microsoft", Label: "微软服务", Icon: "Ⓜ️", SiteRules: []string{"microsoft"}, Default: "proxy"},
 	{ID: "apple", Label: "苹果服务", Icon: "🍏", SiteRules: []string{"apple"}, Default: "proxy"},
-	{ID: "social", Label: "社交媒体", Icon: "🌐", SiteRules: []string{"facebook", "instagram", "twitter", "tiktok", "linkedin"}, Default: "proxy"},
-	{ID: "streaming", Label: "流媒体", Icon: "🎬", SiteRules: []string{"netflix", "hulu", "disney", "hbo", "amazon", "bahamut"}, Default: "proxy"},
-	{ID: "gaming", Label: "游戏平台", Icon: "🎮", SiteRules: []string{"steam", "epicgames", "ea", "ubisoft", "blizzard"}, Default: "proxy"},
 	{ID: "education", Label: "教育资源", Icon: "📚", SiteRules: []string{"coursera", "edx", "udemy", "khanacademy", "category-scholar-!cn"}, Default: "proxy"},
 	{ID: "finance", Label: "金融服务", Icon: "💰", SiteRules: []string{"paypal", "visa", "mastercard", "stripe", "wise"}, Default: "proxy"},
 	{ID: "cloud", Label: "云服务", Icon: "☁️", SiteRules: []string{"aws", "azure", "digitalocean", "heroku", "dropbox"}, Default: "proxy"},
+	// 国内直连（含 GEOIP,CN）置于各专有境外服务之后，避免误直连海外服务；非中国置末兜底。
+	{ID: "domestic", Label: "国内服务", Icon: "🔒", SiteRules: []string{"geolocation-cn", "cn"}, IPRules: []string{"cn"}, Default: "DIRECT"},
 	{ID: "overseas", Label: "非中国", Icon: "🌐", SiteRules: []string{"geolocation-!cn"}, Default: "proxy"},
 }
 
 var presetCategories = map[string][]string{
 	"minimal":       {"private", "domestic", "overseas"},
-	"balanced":      {"ai", "youtube", "google", "private", "domestic", "telegram", "github", "overseas"},
+	"balanced":      {"private", "ai", "youtube", "telegram", "github", "google", "domestic", "overseas"},
 	"comprehensive": categoryIDs(),
 }
 
@@ -72,9 +147,10 @@ type policyGroup struct {
 }
 
 type policyRule struct {
-	Kind     string `yaml:"kind"`
-	Value    string `yaml:"value"`
-	Outbound string `yaml:"outbound"`
+	Kind      string `yaml:"kind"`
+	Value     string `yaml:"value"`
+	Outbound  string `yaml:"outbound"`
+	NoResolve bool   `yaml:"no_resolve,omitempty"`
 }
 
 type remoteRuleSet struct {
@@ -129,14 +205,34 @@ func suggestedPolicy(selected []string) (portablePolicy, error) {
 			Name: outbound, Type: "select",
 			Options: []string{defaultOption, "🚀 节点选择", "♻️ 自动选择", "DIRECT", "REJECT", "__LATTIX_REGIONS__"},
 		})
+		// 域名/GEOSITE 规则优先于 IP-CIDR/GEOIP，避免客户端在未命中域名规则前过早触发 DNS 解析或 IP 规则。
+		for _, rule := range category.ExtraRules {
+			if !isIPCategoryRule(rule.Kind) {
+				policy.Rules = append(policy.Rules, policyRule{Kind: rule.Kind, Value: rule.Value, Outbound: outbound, NoResolve: rule.NoResolve})
+			}
+		}
 		for _, site := range category.SiteRules {
 			policy.Rules = append(policy.Rules, policyRule{Kind: "GEOSITE", Value: site, Outbound: outbound})
 		}
+		for _, rule := range category.ExtraRules {
+			if isIPCategoryRule(rule.Kind) {
+				policy.Rules = append(policy.Rules, policyRule{Kind: rule.Kind, Value: rule.Value, Outbound: outbound, NoResolve: rule.NoResolve})
+			}
+		}
 		for _, ip := range category.IPRules {
-			policy.Rules = append(policy.Rules, policyRule{Kind: "GEOIP", Value: ip, Outbound: outbound})
+			policy.Rules = append(policy.Rules, policyRule{Kind: "GEOIP", Value: ip, Outbound: outbound, NoResolve: true})
 		}
 	}
 	return policy, nil
+}
+
+func isIPCategoryRule(kind string) bool {
+	switch strings.ToUpper(strings.TrimSpace(kind)) {
+	case "IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "GEOIP", "IP-ASN":
+		return true
+	default:
+		return false
+	}
 }
 
 func parsePortablePolicy(content string) (portablePolicy, error) {
@@ -272,6 +368,10 @@ func validatePolicy(policy portablePolicy) error {
 		}
 	}
 	for _, rule := range policy.Rules {
+		kind := strings.ToUpper(strings.TrimSpace(rule.Kind))
+		if strings.TrimSpace(rule.Value) == "" || !supportedRuleKind(kind) {
+			return fmt.Errorf("rule has unsupported or empty type/value (%q, %q)", rule.Kind, rule.Value)
+		}
 		if !names[rule.Outbound] {
 			return fmt.Errorf("rule references unknown outbound %q", rule.Outbound)
 		}

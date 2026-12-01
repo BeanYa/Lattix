@@ -237,7 +237,7 @@ func supportedRuleKind(kind string) bool {
 	switch kind {
 	case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
 		"IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "GEOIP", "GEOSITE",
-		"PROCESS-NAME", "PROCESS-PATH", "USER-AGENT", "URL-REGEX", "DST-PORT", "SRC-PORT", "IP-ASN":
+		"PROCESS-NAME", "PROCESS-NAME-WILDCARD", "PROCESS-PATH", "USER-AGENT", "URL-REGEX", "DST-PORT", "SRC-PORT", "IP-ASN":
 		return true
 	default:
 		return false
@@ -256,51 +256,80 @@ func renderMihomoRuleSet(rules []parsedRule) ([]byte, error) {
 	return yaml.Marshal(map[string]any{"payload": payload})
 }
 
+func wildcardToCaseInsensitiveRegex(pattern string) string {
+	var b strings.Builder
+	b.WriteString("(?i)^")
+	for _, r := range pattern {
+		switch r {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteByte('.')
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	b.WriteByte('$')
+	return b.String()
+}
+
+func singboxRuleEntry(rule parsedRule) (map[string]any, bool, error) {
+	entry := map[string]any{}
+	switch rule.Kind {
+	case "DOMAIN":
+		entry["domain"] = []string{rule.Value}
+	case "DOMAIN-SUFFIX":
+		entry["domain_suffix"] = []string{rule.Value}
+	case "DOMAIN-KEYWORD":
+		entry["domain_keyword"] = []string{rule.Value}
+	case "DOMAIN-REGEX", "URL-REGEX":
+		entry["domain_regex"] = []string{rule.Value}
+	case "IP-CIDR", "IP-CIDR6":
+		entry["ip_cidr"] = []string{rule.Value}
+	case "SRC-IP-CIDR":
+		entry["source_ip_cidr"] = []string{rule.Value}
+	case "GEOIP":
+		entry["geoip"] = []string{strings.ToLower(rule.Value)}
+	case "GEOSITE":
+		entry["geosite"] = []string{rule.Value}
+	case "PROCESS-NAME":
+		entry["process_name"] = []string{rule.Value}
+	case "PROCESS-NAME-WILDCARD":
+		entry["process_path_regex"] = []string{wildcardToCaseInsensitiveRegex(rule.Value)}
+	case "PROCESS-PATH":
+		entry["process_path"] = []string{rule.Value}
+	case "USER-AGENT":
+		entry["user_agent"] = []string{rule.Value}
+	case "IP-ASN":
+		entry["ip_asn"] = []int{parseASN(rule.Value)}
+	case "DST-PORT", "SRC-PORT":
+		key := "port"
+		if rule.Kind == "SRC-PORT" {
+			key = "source_port"
+		}
+		if strings.Contains(rule.Value, "-") {
+			entry[key+"_range"] = []string{rule.Value}
+		} else if port, err := strconv.Atoi(rule.Value); err == nil {
+			entry[key] = []int{port}
+		} else {
+			return nil, false, fmt.Errorf("invalid %s value %q", rule.Kind, rule.Value)
+		}
+	default:
+		return nil, false, nil
+	}
+	return entry, true, nil
+}
+
 func renderSingboxRuleSet(rules []parsedRule) ([]byte, error) {
 	entries := make([]map[string]any, 0, len(rules))
 	for _, rule := range rules {
-		entry := map[string]any{}
-		switch rule.Kind {
-		case "DOMAIN":
-			entry["domain"] = []string{rule.Value}
-		case "DOMAIN-SUFFIX":
-			entry["domain_suffix"] = []string{rule.Value}
-		case "DOMAIN-KEYWORD":
-			entry["domain_keyword"] = []string{rule.Value}
-		case "DOMAIN-REGEX":
-			entry["domain_regex"] = []string{rule.Value}
-		case "URL-REGEX":
-			entry["domain_regex"] = []string{rule.Value}
-		case "IP-CIDR", "IP-CIDR6":
-			entry["ip_cidr"] = []string{rule.Value}
-		case "SRC-IP-CIDR":
-			entry["source_ip_cidr"] = []string{rule.Value}
-		case "GEOIP":
-			entry["geoip"] = []string{strings.ToLower(rule.Value)}
-		case "GEOSITE":
-			entry["geosite"] = []string{rule.Value}
-		case "PROCESS-NAME":
-			entry["process_name"] = []string{rule.Value}
-		case "PROCESS-PATH":
-			entry["process_path"] = []string{rule.Value}
-		case "USER-AGENT":
-			entry["user_agent"] = []string{rule.Value}
-		case "IP-ASN":
-			entry["ip_asn"] = []int{parseASN(rule.Value)}
-		case "DST-PORT", "SRC-PORT":
-			key := "port"
-			if rule.Kind == "SRC-PORT" {
-				key = "source_port"
-			}
-			if strings.Contains(rule.Value, "-") {
-				entry[key+"_range"] = []string{rule.Value}
-			} else if port, err := strconv.Atoi(rule.Value); err == nil {
-				entry[key] = []int{port}
-			} else {
-				return nil, fmt.Errorf("invalid %s value %q", rule.Kind, rule.Value)
-			}
+		entry, ok, err := singboxRuleEntry(rule)
+		if err != nil {
+			return nil, err
 		}
-		entries = append(entries, entry)
+		if ok {
+			entries = append(entries, entry)
+		}
 	}
 	return json.MarshalIndent(map[string]any{"version": 3, "rules": entries}, "", "  ")
 }
@@ -311,26 +340,47 @@ func parseASN(value string) int {
 	return number
 }
 
+func formatQuanXRuleLine(kind, value string, extra []string, outbound string) (string, bool) {
+	upper := strings.ToUpper(strings.TrimSpace(kind))
+	switch upper {
+	case "PROCESS-NAME", "PROCESS-NAME-WILDCARD", "PROCESS-PATH":
+		return "", false
+	case "DOMAIN":
+		kind = "HOST"
+	case "DOMAIN-SUFFIX":
+		kind = "HOST-SUFFIX"
+	case "DOMAIN-KEYWORD":
+		kind = "HOST-KEYWORD"
+	case "IP-CIDR6":
+		kind = "IP6-CIDR"
+	default:
+		kind = upper
+	}
+	line := kind + "," + value
+	if outbound != "" {
+		line += "," + outbound
+	}
+	hasNoResolve := false
+	for _, item := range extra {
+		if strings.EqualFold(item, "no-resolve") {
+			hasNoResolve = true
+			break
+		}
+	}
+	if hasNoResolve && (outbound == "" || kind == "IP-CIDR" || kind == "IP6-CIDR" || kind == "GEOIP") {
+		line += ",no-resolve"
+	}
+	return line, true
+}
+
 func renderQuanXRuleSet(rules []parsedRule) []byte {
 	var body strings.Builder
 	for _, rule := range rules {
-		kind := rule.Kind
-		switch kind {
-		case "DOMAIN":
-			kind = "HOST"
-		case "DOMAIN-SUFFIX":
-			kind = "HOST-SUFFIX"
-		case "DOMAIN-KEYWORD":
-			kind = "HOST-KEYWORD"
-		case "IP-CIDR6":
-			kind = "IP6-CIDR"
+		line, ok := formatQuanXRuleLine(rule.Kind, rule.Value, rule.Extra, "")
+		if !ok {
+			continue
 		}
-		body.WriteString(kind + "," + rule.Value)
-		for _, extra := range rule.Extra {
-			if strings.EqualFold(extra, "no-resolve") {
-				body.WriteString(",no-resolve")
-			}
-		}
+		body.WriteString(line)
 		body.WriteByte('\n')
 	}
 	return []byte(body.String())

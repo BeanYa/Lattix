@@ -944,7 +944,7 @@ export interface SubscriptionTemplate {
   id: string
   name: string
   kind: 'portable' | 'acl4ssr' | 'mihomo' | 'singbox' | 'quanx'
-  origin: 'local' | 'github'
+  origin: 'local' | 'github' | 'builtin'
   source_url: string
   content?: string
   content_sha256: string

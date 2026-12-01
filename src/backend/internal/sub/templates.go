@@ -19,6 +19,14 @@ import (
 const maxTemplateBytes = 2 << 20
 
 var builtInTemplateSources = []store.SubscriptionTemplate{
+	{
+		ID: "perfect-rules-standard", Name: "Perfect-Rules 完美分流", Kind: "portable", Origin: "builtin", Readonly: true,
+		License: "Reference: Perfect-Rules", SourceURL: "https://github.com/n0de-sudo/Perfect-Rules", Content: perfectRulesStandardYAML,
+	},
+	{
+		ID: "perfect-rules-lite", Name: "Perfect-Rules 精简版", Kind: "portable", Origin: "builtin", Readonly: true,
+		License: "Reference: Perfect-Rules", SourceURL: "https://github.com/n0de-sudo/Perfect-Rules", Content: perfectRulesLiteYAML,
+	},
 	{ID: "acl4ssr-standard", Name: "ACL4SSR 标准版", Kind: "acl4ssr", Origin: "github", Readonly: true, License: "CC BY-SA 4.0", SourceURL: "https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR.ini"},
 	{ID: "acl4ssr-online", Name: "ACL4SSR 在线版", Kind: "acl4ssr", Origin: "github", Readonly: true, License: "CC BY-SA 4.0", SourceURL: "https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online.ini"},
 	{ID: "acl4ssr-online-full", Name: "ACL4SSR 在线全分组", Kind: "acl4ssr", Origin: "github", Readonly: true, License: "CC BY-SA 4.0", SourceURL: "https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Full.ini"},
@@ -60,6 +68,9 @@ func stringSet(values []string) map[string]bool {
 
 func (s *Server) ensureBuiltInTemplateSources(ctx context.Context) {
 	for _, template := range builtInTemplateSources {
+		if template.Content != "" && template.ContentSHA256 == "" {
+			template.ContentSHA256 = contentSHA(template.Content)
+		}
 		_ = s.st.EnsureSubscriptionTemplate(ctx, template)
 	}
 }

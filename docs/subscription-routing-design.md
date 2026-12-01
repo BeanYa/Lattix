@@ -5,8 +5,8 @@
 ## 1. 管理流程
 
 1. 创建或编辑用户时，在“订阅设置”选择建议规则或自定义模板。
-2. 建议规则可选 Minimal、Balanced、Comprehensive，并可继续勾选具体分类。Balanced 是默认值。
-3. 自定义模板选择一份 Lattix 中立 YAML 或 ACL4SSR INI。Mihomo、sing-box、Quantumult X 原生模板可作为单客户端覆盖。
+2. 建议规则可选 Minimal、Balanced、Comprehensive，并可继续勾选具体分类（按局域网/广告/网络检测/AI/油管/加密货币/媒体/Steam 下载直连/游戏/谷歌/微软/苹果/国内直连/非中国兜底的优先级编排，IP 类规则统一附带 `no-resolve` 防止 DNS 泄漏）。Balanced 是默认值。
+3. 自定义模板选择一份 Lattix 中立 YAML 或 ACL4SSR INI，或直接选用内置只读模板 `Perfect-Rules 完美分流` / `Perfect-Rules 精简版`。Mihomo、sing-box、Quantumult X 原生模板可作为单客户端覆盖。
 4. 保存设置后一次生成所有格式，写入不可变 snapshot，再原子切换该用户的 published 指针。
 5. 用户访问订阅地址时只读取 published snapshot，不执行模板下载、规则下载或配置编译。
 
@@ -140,7 +140,7 @@ POST 只写用户级槽位：面板侧各级配置不受影响；错误返回 `{
 
 新增或编辑 GitHub 模板时会立即下载并校验模板及所有引用规则，成功后才在一个事务中保存完整缓存；任一步失败都不会留下半成品或覆盖上一份可用缓存。启动时执行一次刷新，之后每 6 小时巡检，也可在面板手动刷新。后续刷新遵循相同的原子替换规则，失败只记录 `last_error`，继续使用上一份完整缓存。刷新模板缓存绝不修改已发布用户 snapshot。
 
-内置和社区来源模板只读。编辑前需克隆为本地模板。
+内置规则模板（`origin = builtin`，如 `Perfect-Rules 完美分流`、`Perfect-Rules 精简版`）正文随面板代码内嵌并写入数据库，无需从 GitHub 下载即可立即指派生效；启动初始化时随版本更新同步。内置和社区来源模板只读。编辑前需克隆为本地模板。
 
 ## 5. 中立 YAML
 
@@ -211,7 +211,7 @@ Quantumult X 原生模板必须包含 `__LATTIX_SERVERS__`，发布时替换为 
 
 普通 subconverter 输入、重命名和订阅合并参数不会影响 Lattix 路由，因而忽略。未知且名称包含 `rule` 或 `proxy_group` 的指令会带原始行号拒绝，防止静默漏掉路由语义。
 
-规则制品支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、DOMAIN-REGEX、IP-CIDR、IP-CIDR6、SRC-IP-CIDR、GEOIP、GEOSITE、PROCESS-NAME、PROCESS-PATH、USER-AGENT、URL-REGEX、DST-PORT、SRC-PORT 和 IP-ASN。sing-box 没有等价的 URL 层正则，`URL-REGEX` 会降级为 `domain_regex`。
+规则制品与中立内联规则支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、DOMAIN-REGEX、IP-CIDR、IP-CIDR6、SRC-IP-CIDR、GEOIP、GEOSITE、PROCESS-NAME、PROCESS-NAME-WILDCARD、PROCESS-PATH、USER-AGENT、URL-REGEX、DST-PORT、SRC-PORT 和 IP-ASN。sing-box 没有等价的 URL 层正则，`URL-REGEX` 会降级为 `domain_regex`，`PROCESS-NAME-WILDCARD` 转为大小写不敏感 `process_path_regex`；Quantumult X 不支持进程类规则，输出时自动跳过。
 
 ## 8. 安全限制
 
@@ -224,9 +224,10 @@ Quantumult X 原生模板必须包含 `__LATTIX_SERVERS__`，发布时替换为 
 
 ## 9. 归属
 
-内置社区源直接引用作者公开仓库，不包含或复制其项目代码：
+内置社区源直接引用作者公开仓库，不包含或复制其项目代码；内置 `Perfect-Rules` 中立策略参考其规则分组与分流顺序编排：
 
 - [ACL4SSR/ACL4SSR](https://github.com/ACL4SSR/ACL4SSR)，CC BY-SA 4.0；
-- [Aethersailor/Custom_OpenClash_Rules](https://github.com/Aethersailor/Custom_OpenClash_Rules)，CC BY-SA 4.0。
+- [Aethersailor/Custom_OpenClash_Rules](https://github.com/Aethersailor/Custom_OpenClash_Rules)，CC BY-SA 4.0；
+- [n0de-sudo/Perfect-Rules](https://github.com/n0de-sudo/Perfect-Rules)（分流分组与规则优先级参考）。
 
 面板记录每个模板的来源 URL、许可证、正文 SHA-256、抓取时间和最后错误。发布配置头部也标明由 Lattix 生成。
