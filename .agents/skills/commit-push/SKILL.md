@@ -65,11 +65,18 @@ Commit everything, tag the latest commit with the next patch version, push, and 
 
 - `git push origin vX.Y.Z` (plain `git push` does not push tags; main was already pushed in step 4).
 
-### 7. Wait for the release build
+### 7. Wait for the release build job
 
 - Find the run for the pushed tag: `gh run list --commit <sha> --limit 1`.
-- Watch it: `gh run watch <run-id> --exit-status` (non-zero exit means failure).
-- Success -> report and stop.
+- Watch **only the run's `build` job** until it completes — do **not** wait for the whole run. `gh run watch` has no job filter, so poll the job instead:
+  ```bash
+  while [ "$(gh run view <run-id> --json jobs --jq '.jobs[] | select(.name == "build") | .status')" != "completed" ]; do
+    sleep 5
+  done
+  gh run view <run-id> --json jobs --jq '.jobs[] | select(.name == "build") | .conclusion'
+  ```
+- `build` success -> report and stop. The remaining e2e / release / Docker image jobs keep running in the background; a green build almost always means Docker succeeds, and the multi-arch image build is slow, so there is no need to keep watching it.
+- `build` failure -> pull failed logs (`gh run view <run-id> --log-failed`), fix, and go to step 8.
 
 ### 8. Fix on failure (loop)
 
@@ -77,7 +84,7 @@ Commit everything, tag the latest commit with the next patch version, push, and 
 - Commit the fix (workflow step 2), push main, wait for its ci run to pass (step 4), then **move the tag to the fixed commit**:
   - `git tag -f vX.Y.Z <fixed-sha>` (or HEAD after the fix commit)
   - `git push --force origin vX.Y.Z` (force-move, never delete: deleting and re-pushing the tag turns an existing release into a draft)
-- Repeat step 7. Loop until the build passes.
+- Repeat step 7. Loop until the build job passes.
 
 ## Common Mistakes
 
@@ -96,5 +103,6 @@ Commit everything, tag the latest commit with the next patch version, push, and 
 | Tagging with stale docs after doc updates | Commit doc updates first; tag only when the tree is clean again |
 | Tag not pushed | `git push origin vX.Y.Z` explicitly |
 | Watching an unrelated run | Filter by the pushed commit sha |
+| Waiting for the whole release workflow (e2e / release / Docker image) | Stop once the release run's `build` job succeeds; Docker image usually succeeds and is slow |
 | Old tag left on failed commit | Force-move the tag before the next build |
 | Generic commit messages | Message must describe the actual diff (Conventional Commits) |
