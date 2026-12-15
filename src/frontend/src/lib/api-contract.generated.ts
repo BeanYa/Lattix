@@ -313,6 +313,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/server/reorder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 按给定 server_ids 持久化服务器卡片显示顺序；仅重排传入 ID 占据的槽位，未包含的服务器保持原有相对顺序。 */
+        post: operations["serverReorder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/server/confirm-renewal": {
         parameters: {
             query?: never;
@@ -2240,6 +2257,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        ServerReorderRequest: {
+            /** @description Ordered list of server IDs whose display positions should be updated. */
+            server_ids: number[];
+        };
         /** @description Reference to one chain hop server. Response-side chain hops carry the same address field (empty string means following the server default address). */
         ChainHopRef: {
             server_id: number;
@@ -2775,6 +2796,28 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ServerUpdateRequest"];
+            };
+        };
+        responses: {
+            200: components["responses"]["RPCResponse"];
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
+    serverReorder: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound token returned by `/api/auth/login` and `/api/auth/me`. */
+                "X-CSRF-Token": components["parameters"]["CSRFToken"];
+                /** @description Client-generated key scoped to the authenticated operator and RPC route. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerReorderRequest"];
             };
         };
         responses: {
@@ -4623,6 +4666,7 @@ export const rpcOperations = {
   serverParseLink: { method: 'POST', path: '/api/server/parse-link' },
   serverCreate: { method: 'POST', path: '/api/server/create' },
   serverUpdate: { method: 'POST', path: '/api/server/update' },
+  serverReorder: { method: 'POST', path: '/api/server/reorder' },
   serverConfirmRenewal: { method: 'POST', path: '/api/server/confirm-renewal' },
   billingStats: { method: 'GET', path: '/api/billing/stats' },
   billingStatsEstimated: { method: 'GET', path: '/api/billing/stats/estimated' },

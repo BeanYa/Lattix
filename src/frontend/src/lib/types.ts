@@ -282,6 +282,7 @@ export interface Server {
   billing: BillingProfile
   traffic_plan: TrafficPlan
   ban_watch?: ServerBanWatch | null // Ban 告警观察（§告警分类），null/缺省 = 从未进入观察
+  sort_order?: number
   created_at: string
 }
 

@@ -22,6 +22,9 @@ var ErrStateTransition = errors.New("store: state transition not allowed")
 // ErrChainStatusChanged 表示链状态 CAS 写入失败：读取与写入之间链状态已被并发修改。
 var ErrChainStatusChanged = errors.New("store: chain status changed concurrently")
 
+// ErrInvalidServerOrder 表示服务器排序请求包含空列表、非法 ID 或重复 ID。
+var ErrInvalidServerOrder = errors.New("store: invalid server order")
+
 // 机器类型（§21 NAT 两档）：direct = 独立 IP；nat = NAT（allowed_ports 非空 = 受限直连，
 // 留空 = 仅出口档）。
 const (
@@ -79,18 +82,19 @@ type Server struct {
 	ServerSettingsRevision   int64
 	ServerSettingsError      string
 	ServerSettingsReportedAt *time.Time
+	SortOrder                int
 	CreatedAt                time.Time
 }
 
 // serverCols 是 Server 各字段对应的列清单。
-const serverCols = `id, alias, token, last_seen_at, xray_version, agent_version, address, addresses, address_mode, learned_addr, nic_addresses, config_drift, machine_type, allowed_ports, tags, country_code, location, non_direct, kind, external_link, external_config, panel_latency_ms, panel_probed_at, credential_epoch, credential_committed, credential_pending_token, credential_exchange_id, last_connected_at, last_disconnected_at, last_reconnected_at, reconnect_count, last_disconnect_reason, agent_settings_revision, agent_settings_error, agent_settings_reported_at, custom_settings, server_settings_revision, server_settings_error, server_settings_reported_at, created_at`
+const serverCols = `id, alias, token, last_seen_at, xray_version, agent_version, address, addresses, address_mode, learned_addr, nic_addresses, config_drift, machine_type, allowed_ports, tags, country_code, location, non_direct, kind, external_link, external_config, panel_latency_ms, panel_probed_at, credential_epoch, credential_committed, credential_pending_token, credential_exchange_id, last_connected_at, last_disconnected_at, last_reconnected_at, reconnect_count, last_disconnect_reason, agent_settings_revision, agent_settings_error, agent_settings_reported_at, custom_settings, server_settings_revision, server_settings_error, server_settings_reported_at, sort_order, created_at`
 
 func scanServer(row interface{ Scan(...any) error }) (*Server, error) {
 	var srv Server
 	var lastSeen, lastConnected, lastDisconnected, lastReconnected, settingsReported, serverSettingsReported, panelProbed sql.NullTime
 	var panelLatency sql.NullInt64
 	var xrayVer, agentVer sql.NullString
-	err := row.Scan(&srv.ID, &srv.Alias, &srv.Token, &lastSeen, &xrayVer, &agentVer, &srv.Address, &srv.Addresses, &srv.AddressMode, &srv.LearnedAddr, &srv.NICAddresses, &srv.ConfigDrift, &srv.MachineType, &srv.AllowedPorts, &srv.Tags, &srv.CountryCode, &srv.Location, &srv.NonDirect, &srv.Kind, &srv.ExternalLink, &srv.ExternalConfig, &panelLatency, &panelProbed, &srv.CredentialEpoch, &srv.CredentialCommitted, &srv.CredentialPendingToken, &srv.CredentialExchangeID, &lastConnected, &lastDisconnected, &lastReconnected, &srv.ReconnectCount, &srv.LastDisconnectReason, &srv.AgentSettingsRevision, &srv.AgentSettingsError, &settingsReported, &srv.CustomSettings, &srv.ServerSettingsRevision, &srv.ServerSettingsError, &serverSettingsReported, &srv.CreatedAt)
+	err := row.Scan(&srv.ID, &srv.Alias, &srv.Token, &lastSeen, &xrayVer, &agentVer, &srv.Address, &srv.Addresses, &srv.AddressMode, &srv.LearnedAddr, &srv.NICAddresses, &srv.ConfigDrift, &srv.MachineType, &srv.AllowedPorts, &srv.Tags, &srv.CountryCode, &srv.Location, &srv.NonDirect, &srv.Kind, &srv.ExternalLink, &srv.ExternalConfig, &panelLatency, &panelProbed, &srv.CredentialEpoch, &srv.CredentialCommitted, &srv.CredentialPendingToken, &srv.CredentialExchangeID, &lastConnected, &lastDisconnected, &lastReconnected, &srv.ReconnectCount, &srv.LastDisconnectReason, &srv.AgentSettingsRevision, &srv.AgentSettingsError, &settingsReported, &srv.CustomSettings, &srv.ServerSettingsRevision, &srv.ServerSettingsError, &serverSettingsReported, &srv.SortOrder, &srv.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +200,7 @@ func (s *Store) createServer(ctx context.Context, exec contextExecer, draft Serv
 		allowedPorts = ""
 	}
 	res, err := exec.ExecContext(ctx,
-		`INSERT INTO servers (alias, address, addresses, address_mode, token, machine_type, allowed_ports, tags, country_code, location, non_direct, kind, external_link, external_config, credential_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO servers (alias, address, addresses, address_mode, token, machine_type, allowed_ports, tags, country_code, location, non_direct, kind, external_link, external_config, credential_epoch, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) FROM servers), 0) + 1)`,
 		draft.Alias, draft.Address, addresses, addressMode, draft.BootstrapToken, machineType, allowedPorts, draft.Tags, draft.CountryCode, draft.Location, draft.NonDirect, kind, draft.ExternalLink, draft.ExternalConfig, epoch)
 	if err != nil {
 		return 0, fmt.Errorf("insert server: %w", err)
@@ -316,9 +320,9 @@ func (s *Store) ServerByID(ctx context.Context, id int64) (*Server, error) {
 	return srv, nil
 }
 
-// ListServers 列出全部服务器（按 id 升序）。
+// ListServers 列出全部服务器（按 sort_order 升序、id 升序回退）。
 func (s *Store) ListServers(ctx context.Context) ([]Server, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+serverCols+` FROM servers ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+serverCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list servers: %w", err)
 	}
@@ -332,6 +336,86 @@ func (s *Store) ListServers(ctx context.Context) ([]Server, error) {
 		out = append(out, *srv)
 	}
 	return out, rows.Err()
+}
+
+// ReorderServers 按给定 server_ids 顺序持久化服务器卡片显示顺序：
+// 仅重排 orderedIDs 所占据的原槽位，未出现在 orderedIDs 中的服务器（例如另一面板分组、
+// 筛选态下隐藏项或并发新建服务器）保持原有相对位置不变，随后统一重编号为 1..N。
+func (s *Store) ReorderServers(ctx context.Context, orderedIDs []int64) error {
+	if len(orderedIDs) == 0 {
+		return fmt.Errorf("%w: server_ids 不能为空", ErrInvalidServerOrder)
+	}
+	seen := make(map[int64]bool, len(orderedIDs))
+	for _, id := range orderedIDs {
+		if id <= 0 {
+			return fmt.Errorf("%w: invalid server id %d", ErrInvalidServerOrder, id)
+		}
+		if seen[id] {
+			return fmt.Errorf("%w: duplicate server id %d", ErrInvalidServerOrder, id)
+		}
+		seen[id] = true
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reorder servers: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM servers ORDER BY sort_order ASC, id ASC`)
+	if err != nil {
+		return fmt.Errorf("query existing server order: %w", err)
+	}
+	var existing []int64
+	existingSet := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan server id: %w", err)
+		}
+		existing = append(existing, id)
+		existingSet[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate server ids: %w", err)
+	}
+	rows.Close()
+
+	for _, id := range orderedIDs {
+		if !existingSet[id] {
+			return fmt.Errorf("%w: server %d", ErrNotFound, id)
+		}
+	}
+
+	merged := make([]int64, len(existing))
+	cursor := 0
+	for i, id := range existing {
+		if seen[id] {
+			merged[i] = orderedIDs[cursor]
+			cursor++
+		} else {
+			merged[i] = id
+		}
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `UPDATE servers SET sort_order = ? WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare update server sort_order: %w", err)
+	}
+	defer stmt.Close()
+
+	for i, id := range merged {
+		if _, err := stmt.ExecContext(ctx, i+1, id); err != nil {
+			return fmt.Errorf("update sort_order for server %d: %w", id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit reorder servers: %w", err)
+	}
+	return nil
 }
 
 // RotateServerToken 重写服务器 token：session.open 成功后 bootstrap token 换发为长期凭证（§11）。

@@ -420,6 +420,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodPost, "/api/server/update",
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"server_id"}},
 		s.handleUpdateServer)
+	s.registerRPC(mux, http.MethodPost, "/api/server/reorder", write, s.handleReorderServers)
 	s.registerRPC(mux, http.MethodPost, "/api/server/delete",
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"server_id"}},
 		s.handleDeleteServer)

@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS servers (
     server_settings_revision INTEGER NOT NULL DEFAULT 0, -- agent 上报的已应用 effective revision
     server_settings_error TEXT   NOT NULL DEFAULT '',    -- agent 应用错误信息（透出给列表状态）
     server_settings_reported_at DATETIME,                -- 最近一次上报时间
+    sort_order   INTEGER NOT NULL DEFAULT 0, -- 服务器卡片显示顺序（升序；0 回退按 id 升序）
     created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

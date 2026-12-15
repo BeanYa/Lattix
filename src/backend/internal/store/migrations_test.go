@@ -130,7 +130,7 @@ func TestOpenMigratesLegacySchemaAndPreservesData(t *testing.T) {
 	if addressMode != "manual" {
 		t.Fatalf("address_mode = %q, want manual", addressMode)
 	}
-	assertColumns(t, st.db, "servers", "credential_epoch", "agent_settings_revision", "agent_settings_error", "agent_settings_reported_at", "address_mode")
+	assertColumns(t, st.db, "servers", "credential_epoch", "agent_settings_revision", "agent_settings_error", "agent_settings_reported_at", "address_mode", "sort_order")
 	assertColumns(t, st.db, "server_metrics", "load5", "load15", "disk_total", "network_interface", "latency_ms")
 	assertColumns(t, st.db, "server_metric_history", "latency_probe_active")
 	assertColumns(t, st.db, "chains", "service_node_id", "published_revision_id", "desired_revision_id", "traffic_multiplier_milli", "deleted_at", "updated_at")
@@ -614,6 +614,75 @@ func TestMigrateV18ServiceEndpointID(t *testing.T) {
 	}
 	if serviceEndpointID != 0 {
 		t.Fatalf("存量行应为 0: %d", serviceEndpointID)
+	}
+}
+
+// TestMigrateV37ServerSortOrder 验证 v37 存量库升级到 v38 后补齐 servers.sort_order，
+// 存量行按 id 回填且新建服务器自动追加在末尾。
+func TestMigrateV37ServerSortOrder(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v37.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, err := st.CreateServer(ctx, ServerDraft{Alias: "srv-1", BootstrapToken: "tok-1", MachineType: MachineTypeDirect, CountryCode: "JP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := st.CreateServer(ctx, ServerDraft{Alias: "srv-2", BootstrapToken: "tok-2", MachineType: MachineTypeDirect, CountryCode: "SG"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id3, err := st.CreateServer(ctx, ServerDraft{Alias: "srv-3", BootstrapToken: "tok-3", MachineType: MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`ALTER TABLE servers DROP COLUMN sort_order; PRAGMA user_version = 37;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var version int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
+	}
+	assertColumns(t, st.db, "servers", "sort_order")
+
+	servers, err := st.ListServers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 3 || servers[0].ID != id1 || servers[1].ID != id2 || servers[2].ID != id3 {
+		t.Fatalf("unexpected migrated server order: %+v", servers)
+	}
+	for _, srv := range servers {
+		if srv.SortOrder != int(srv.ID) {
+			t.Fatalf("server %d sort_order = %d, want %d", srv.ID, srv.SortOrder, srv.ID)
+		}
+	}
+
+	id4, err := st.CreateServer(ctx, ServerDraft{Alias: "srv-4", BootstrapToken: "tok-4", MachineType: MachineTypeDirect, CountryCode: "DE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, err = st.ListServers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 4 || servers[3].ID != id4 || servers[3].SortOrder != int(id3)+1 {
+		t.Fatalf("newly created server after migration = %+v", servers)
 	}
 }
 
