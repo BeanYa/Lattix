@@ -169,6 +169,20 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/ServerUpdateRequest'}
       responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
+  /api/server/reorder:
+    post:
+      operationId: serverReorder
+      description: |
+        按给定 server_ids 持久化服务器卡片显示顺序；仅重排传入 ID 占据的槽位，未包含的服务器保持原有相对顺序。
+      parameters:
+        - {$ref: '#/components/parameters/CSRFToken'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServerReorderRequest'}
+      responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
   /api/server/confirm-renewal:
     post:
       operationId: serverConfirmRenewal
@@ -1446,6 +1460,16 @@ components:
         custom_settings:
           type: object
           additionalProperties: true
+    ServerReorderRequest:
+      type: object
+      additionalProperties: false
+      required: [server_ids]
+      properties:
+        server_ids:
+          type: array
+          minItems: 1
+          items: {type: integer, format: int64, minimum: 1}
+          description: Ordered list of server IDs whose display positions should be updated.
     ChainHopRef:
       type: object
       description: Reference to one chain hop server. Response-side chain hops carry the same address field (empty string means following the server default address).

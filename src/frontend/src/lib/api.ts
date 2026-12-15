@@ -294,6 +294,12 @@ export const api = {
     }),
   deleteServer: (serverId: number, purge: 'xray' | 'agent') =>
     requester.post<void>('/api/server/delete', { server_id: serverId, purge }),
+  reorderServers: (serverIds: number[], options?: RequestOptions) =>
+    requester.post<{ server_ids: number[] }>(
+      '/api/server/reorder',
+      { server_ids: serverIds },
+      options,
+    ),
   confirmServerRenewal: (serverId: number, nextRenewalOn: string) =>
     requester.post<{ status: string; next_renewal_on: string }>('/api/server/confirm-renewal', {
       server_id: serverId,

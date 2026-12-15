@@ -102,6 +102,7 @@ type serverDTO struct {
 	Billing                      *billingDTO            `json:"billing"`
 	TrafficPlan                  trafficPlanDTO         `json:"traffic_plan"`
 	BanWatch                     *serverBanWatchDTO     `json:"ban_watch"` // Ban 告警观察（§告警分类），null = 从未进入观察
+	SortOrder                    int                    `json:"sort_order"`
 	CreatedAt                    time.Time              `json:"created_at"`
 }
 
@@ -191,6 +192,7 @@ func (s *Server) toServerDTO(srv store.Server) serverDTO {
 		AgentSettingsDesiredRevision: desiredRevision,
 		AgentSettingsError:           srv.AgentSettingsError,
 		AgentSettingsReportedAt:      srv.AgentSettingsReportedAt,
+		SortOrder:                    srv.SortOrder,
 		CreatedAt:                    srv.CreatedAt,
 	}
 }
@@ -355,6 +357,30 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		out = append(out, dto)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleReorderServers 处理 POST /api/server/reorder：按给定 server_ids 持久化服务器卡片显示顺序。
+func (s *Server) handleReorderServers(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ServerIDs []int64 `json:"server_ids"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeProtocolError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := s.st.ReorderServers(r.Context(), req.ServerIDs); err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidServerOrder):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "包含不存在的服务器")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	s.audit(r, "server.reorder", nil, nil, map[string]any{"server_ids": req.ServerIDs})
+	writeJSON(w, http.StatusOK, map[string]any{"server_ids": req.ServerIDs})
 }
 
 // requireManagedServer 加载服务器并拒绝针对未托管外部直链节点的 Agent 动作

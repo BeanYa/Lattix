@@ -5,6 +5,7 @@ import { Link } from 'wouter'
 import { CopyButton } from '@/components/CopyButton'
 import { Notice, Page, PageHeader } from '@/components/PagePrimitives'
 import { ServerMonitorGrid } from '@/components/ServerMonitor'
+import { applyServerSubsetOrder, sameIdOrder } from '@/components/server-card-order'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -60,6 +61,8 @@ export default function Servers() {
   const [probes, setProbes] = useState<CatalogProbeStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [reordering, setReordering] = useState(false)
+  const [reorderError, setReorderError] = useState('')
   const [exchangeNotice, setExchangeNotice] = useState<{
     serverAlias: string
     summary: ServerExchangeSummary
@@ -141,6 +144,18 @@ export default function Servers() {
     }
   }
   const serverListRequest = useRef(0)
+  const serversRef = useRef<Server[]>([])
+  const pendingOrderRef = useRef<number[] | null>(null)
+  const queuedOrderRef = useRef<number[] | null>(null)
+  const reorderInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const load = useCallback(async (silent = false, signal?: AbortSignal) => {
     const request = ++serverListRequest.current
@@ -152,7 +167,11 @@ export default function Servers() {
     try {
       const nextServers = await api.servers(options)
       if (signal?.aborted || request !== serverListRequest.current) return
-      setServers(nextServers)
+      const resolved = pendingOrderRef.current
+        ? applyServerSubsetOrder(nextServers, pendingOrderRef.current)
+        : nextServers
+      serversRef.current = resolved
+      setServers(resolved)
     } catch (err) {
       if (signal?.aborted || request !== serverListRequest.current) return
       setError(errorMessage(err))
@@ -160,6 +179,53 @@ export default function Servers() {
       if (!signal?.aborted && request === serverListRequest.current) setLoading(false)
     }
   }, [])
+
+  const onReorderServers = useCallback(
+    async (orderedSubsetIds: number[]) => {
+      const currentServers = serversRef.current
+      const nextServers = applyServerSubsetOrder(currentServers, orderedSubsetIds)
+      const currentIds = currentServers.map((server) => server.id)
+      const fullIds = nextServers.map((server) => server.id)
+      if (sameIdOrder(currentIds, fullIds)) return
+
+      serversRef.current = nextServers
+      setServers(nextServers)
+      setReorderError('')
+      pendingOrderRef.current = fullIds
+      serverListRequest.current += 1
+
+      if (reorderInFlightRef.current) {
+        queuedOrderRef.current = fullIds
+        return
+      }
+
+      reorderInFlightRef.current = true
+      setReordering(true)
+      let nextToSave: number[] | null = fullIds
+      try {
+        while (nextToSave !== null) {
+          await api.reorderServers(nextToSave)
+          serverListRequest.current += 1
+          nextToSave = queuedOrderRef.current
+          queuedOrderRef.current = null
+        }
+        pendingOrderRef.current = null
+      } catch (err) {
+        pendingOrderRef.current = null
+        queuedOrderRef.current = null
+        if (mountedRef.current) {
+          setReorderError(errorMessage(err))
+          void load(true)
+        }
+      } finally {
+        reorderInFlightRef.current = false
+        if (mountedRef.current) {
+          setReordering(false)
+        }
+      }
+    },
+    [load],
+  )
 
   const loadProviders = useCallback(
     () =>
@@ -517,6 +583,20 @@ export default function Servers() {
         </Notice>
       )}
 
+      {reorderError && (
+        <Notice
+          tone="danger"
+          title="保存排序失败"
+          actions={
+            <button type="button" className="cg-button is-sm" onClick={() => setReorderError('')}>
+              关闭
+            </button>
+          }
+        >
+          {reorderError}
+        </Notice>
+      )}
+
       {exchangeNotice && (
         <Notice
           tone={exchangeNotice.summary.failed > 0 ? 'warning' : 'success'}
@@ -571,6 +651,8 @@ export default function Servers() {
         probes={probes}
         loading={loading}
         timezone={timezone}
+        reordering={reordering}
+        onReorder={onReorderServers}
         onEdit={editForm.openEdit}
         onRepair={onRepair}
         onCleanupXray={onCleanupXray}

@@ -32,7 +32,8 @@ import (
 // 存量库首次启动时补建（空表无数据成本，线上 87 万桶约 1s）。
 // v36: versioned orchestration templates, bindings and durable synchronization.
 // v37: shared endpoints persist the command ID of their latest apply result.
-const schemaVersion = 37
+// v38: servers.sort_order persists customizable server card display order.
+const schemaVersion = 38
 
 type columnMigration struct {
 	name       string
@@ -119,9 +120,16 @@ func migrateSchema(tx *sql.Tx) error {
 		{"external_config", "TEXT NOT NULL DEFAULT ''"},
 		{"panel_latency_ms", "INTEGER"},
 		{"panel_probed_at", "DATETIME"},
+		{"sort_order", "INTEGER NOT NULL DEFAULT 0"},
 	})
 	if err != nil {
 		return err
+	}
+	if serversAdded["sort_order"] {
+		// 存量服务器按 id 升序初始化 sort_order，保持迁移前后显示顺序完全一致。
+		if _, err := tx.Exec(`UPDATE servers SET sort_order = id WHERE sort_order = 0`); err != nil {
+			return fmt.Errorf("backfill servers.sort_order: %w", err)
+		}
 	}
 	if serversAdded["addresses"] {
 		// 存量服务器的当前公网地址作为地址列表唯一条目（默认地址仍由 address 列表达）。

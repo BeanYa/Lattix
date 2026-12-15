@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactNode,
+} from 'react'
+import { createPortal } from 'react-dom'
 import { useSearch } from 'wouter'
 import {
   ActivityIcon,
@@ -17,6 +28,7 @@ import {
   ExternalLinkIcon,
   GaugeIcon,
   Globe2Icon,
+  GripVerticalIcon,
   HardDriveIcon,
   LoaderCircleIcon,
   Maximize2Icon,
@@ -69,6 +81,7 @@ import { formatPortRange } from '@/lib/ports'
 import { providerWebsiteUrl } from '@/lib/provider-website'
 import { isServerOnline, serverConnectionLabel, supportsAgentActions } from '@/lib/server-state'
 import { cn } from '@/lib/utils'
+import { useSortableGrid } from './use-sortable-grid'
 import { EXTERNAL_PROTOCOL_LABELS } from '@/pages/servers/external-exit-form'
 import { externalExitTarget, externalTransportSummary } from '@/pages/servers/server-form-utils'
 import type {
@@ -96,6 +109,70 @@ interface ServerMonitorProps {
   onUpgrade: (server: Server, kind: 'xray' | 'agent') => void
   onRenew: (server: Server) => void
   onDelete: (server: Server) => void
+  onReorder?: (orderedServerIds: number[]) => void
+  reordering?: boolean
+}
+
+interface CardDragProps {
+  showDragHandle?: boolean
+  dragDisabled?: boolean
+  dragDisabledReason?: string
+  isDragPlaceholder?: boolean
+  isDragOverlay?: boolean
+  cardRef?: (element: HTMLElement | null) => void
+  handleRef?: (element: HTMLButtonElement | null) => void
+  onDragHandlePointerDown?: (event: PointerEvent<HTMLButtonElement>) => void
+  onDragHandleKeyDown?: (event: KeyboardEvent<HTMLButtonElement>) => void
+  onDragHandleClick?: (event: MouseEvent<HTMLButtonElement>) => void
+}
+
+function DragHandle({
+  alias,
+  disabled,
+  disabledReason,
+  isOverlay,
+  handleRef,
+  onPointerDown,
+  onKeyDown,
+  onClick,
+}: {
+  alias: string
+  disabled?: boolean
+  disabledReason?: string
+  isOverlay?: boolean
+  handleRef?: (element: HTMLButtonElement | null) => void
+  onPointerDown?: (event: PointerEvent<HTMLButtonElement>) => void
+  onKeyDown?: (event: KeyboardEvent<HTMLButtonElement>) => void
+  onClick?: (event: MouseEvent<HTMLButtonElement>) => void
+}) {
+  if (isOverlay) {
+    return (
+      <span className="sv-drag-handle is-overlay" aria-hidden="true">
+        <GripVerticalIcon />
+      </span>
+    )
+  }
+  const label = disabled
+    ? (disabledReason ?? `暂不可拖动排序 ${alias}`)
+    : `拖动排序 ${alias}（可用方向键调整顺序）`
+  return (
+    <button
+      ref={handleRef}
+      type="button"
+      className="sv-drag-handle"
+      disabled={disabled}
+      title={label}
+      aria-label={label}
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
+      onClick={(event) => {
+        event.stopPropagation()
+        onClick?.(event)
+      }}
+    >
+      <GripVerticalIcon />
+    </button>
+  )
 }
 
 function formatTrafficBytes(bytes: number): string {
@@ -151,7 +228,10 @@ function ServerActions({
   onUpgrade,
   onRenew,
   onDelete,
-}: Omit<ServerMonitorProps, 'servers' | 'samples' | 'probes' | 'loading' | 'timezone'> & {
+}: Omit<
+  ServerMonitorProps,
+  'servers' | 'samples' | 'probes' | 'loading' | 'timezone' | 'onReorder' | 'reordering'
+> & {
   server: Server
 }) {
   // 未托管外部直链节点没有 Agent：相关动作整组隐藏（后端对这些动作一律返回 400）。
@@ -650,17 +730,31 @@ function ServerCard({
   timezone,
   onSelect,
   onOpenDetail,
+  showDragHandle = false,
+  dragDisabled = false,
+  dragDisabledReason,
+  isDragPlaceholder = false,
+  isDragOverlay = false,
+  cardRef,
+  handleRef,
+  onDragHandlePointerDown,
+  onDragHandleKeyDown,
+  onDragHandleClick,
   ...actions
-}: Omit<ServerMonitorProps, 'servers' | 'samples' | 'probes' | 'loading' | 'timezone'> & {
-  server: Server
-  probeRows: CatalogProbeRow[]
-  probeTitle: string | null
-  samples: ServerMetrics[]
-  selected: boolean
-  timezone?: string
-  onSelect: () => void
-  onOpenDetail: () => void
-}) {
+}: Omit<
+  ServerMonitorProps,
+  'servers' | 'samples' | 'probes' | 'loading' | 'timezone' | 'onReorder' | 'reordering'
+> &
+  CardDragProps & {
+    server: Server
+    probeRows: CatalogProbeRow[]
+    probeTitle: string | null
+    samples: ServerMetrics[]
+    selected: boolean
+    timezone?: string
+    onSelect: () => void
+    onOpenDetail: () => void
+  }) {
   const metrics = server.metrics
   const online = isServerOnline(server)
   const updating = server.connection_state === 'updating'
@@ -697,16 +791,32 @@ function ServerCard({
     ) : null
   return (
     <article
+      ref={cardRef}
       className={cn(
         'sv-card',
         selected && 'is-selected',
         !online && !external && !updating && 'is-offline',
+        isDragPlaceholder && 'is-drag-placeholder',
+        isDragOverlay && 'is-drag-overlay',
       )}
       data-state={selected ? 'selected' : undefined}
-      aria-selected={selected}
-      onClick={onSelect}
+      aria-selected={isDragOverlay ? undefined : selected}
+      aria-hidden={isDragOverlay ? true : undefined}
+      onClick={isDragOverlay ? undefined : onSelect}
     >
       <header className="sv-card-head">
+        {showDragHandle ? (
+          <DragHandle
+            alias={server.alias}
+            disabled={dragDisabled}
+            disabledReason={dragDisabledReason}
+            isOverlay={isDragOverlay}
+            handleRef={handleRef}
+            onPointerDown={onDragHandlePointerDown}
+            onKeyDown={onDragHandleKeyDown}
+            onClick={onDragHandleClick}
+          />
+        ) : null}
         {transitioning ? (
           <LoaderCircleIcon
             className="sv-spin sv-card-conn"
@@ -1433,7 +1543,17 @@ export function ExternalServerCard({
   onEdit,
   onDelete,
   onOpenTrafficStats,
-}: {
+  showDragHandle = false,
+  dragDisabled = false,
+  dragDisabledReason,
+  isDragPlaceholder = false,
+  isDragOverlay = false,
+  cardRef,
+  handleRef,
+  onDragHandlePointerDown,
+  onDragHandleKeyDown,
+  onDragHandleClick,
+}: CardDragProps & {
   server: Server
   onEdit: (server: Server) => void
   onDelete: (server: Server) => void
@@ -1444,8 +1564,29 @@ export function ExternalServerCard({
   const probed = Boolean(server.panel_probed_at)
   const externalLink = server.external_link?.trim() ?? ''
   return (
-    <article className="sv-ext-card" aria-label={'外部直链 ' + server.alias}>
+    <article
+      ref={cardRef}
+      className={cn(
+        'sv-ext-card',
+        isDragPlaceholder && 'is-drag-placeholder',
+        isDragOverlay && 'is-drag-overlay',
+      )}
+      aria-label={isDragOverlay ? undefined : '外部直链 ' + server.alias}
+      aria-hidden={isDragOverlay ? true : undefined}
+    >
       <header className="sv-ext-head">
+        {showDragHandle ? (
+          <DragHandle
+            alias={server.alias}
+            disabled={dragDisabled}
+            disabledReason={dragDisabledReason}
+            isOverlay={isDragOverlay}
+            handleRef={handleRef}
+            onPointerDown={onDragHandlePointerDown}
+            onKeyDown={onDragHandleKeyDown}
+            onClick={onDragHandleClick}
+          />
+        ) : null}
         <span className="sv-flag is-external">外部直链</span>
         {server.country_code ? <CountryFlag code={server.country_code} /> : null}
         <strong className="sv-ext-title">{server.alias}</strong>
@@ -1609,6 +1750,23 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
     null
   const detailServer = props.servers.find((server) => server.id === detailServerID) ?? null
 
+  const isFiltered = query.trim() !== '' || filter !== 'all'
+  const canReorderManaged = Boolean(props.onReorder) && managedServers.length > 1
+  const canReorderExternal = Boolean(props.onReorder) && externalServers.length > 1
+
+  const managedSort = useSortableGrid({
+    items: filteredServers,
+    disabled: isFiltered || !canReorderManaged,
+    onReorder: props.onReorder,
+    getLabel: (server) => server.alias,
+  })
+  const externalSort = useSortableGrid({
+    items: externalServers,
+    disabled: !canReorderExternal,
+    onReorder: props.onReorder,
+    getLabel: (server) => server.alias,
+  })
+
   const openTrafficStats = (server: Server) => {
     setTrafficStatsError('')
     trafficStatsDialog.open({ kind: 'server', serverId: server.id, serverName: server.alias })
@@ -1662,16 +1820,29 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
             外部直链没有 Agent：不做三网测速与性能监控，仅展示面板到节点的 TCP 延迟；
             节点只能作为链路的最后一跳出口。
           </p>
-          <div className="sv-ext-grid">
-            {externalServers.map((server) => (
-              <ExternalServerCard
-                key={server.id}
-                server={server}
-                onEdit={props.onEdit}
-                onDelete={props.onDelete}
-                onOpenTrafficStats={openTrafficStats}
-              />
-            ))}
+          <div
+            ref={externalSort.gridRef}
+            className={cn('sv-ext-grid', externalSort.isDragging && 'is-dragging')}
+          >
+            {externalSort.orderedItems.map((server) => {
+              const handleProps = externalSort.getHandleProps(server)
+              return (
+                <ExternalServerCard
+                  key={server.id}
+                  server={server}
+                  onEdit={props.onEdit}
+                  onDelete={props.onDelete}
+                  onOpenTrafficStats={openTrafficStats}
+                  showDragHandle={canReorderExternal}
+                  isDragPlaceholder={externalSort.activeDrag?.id === server.id}
+                  cardRef={externalSort.setCardRef(server.id)}
+                  handleRef={externalSort.setHandleRef(server.id)}
+                  onDragHandlePointerDown={handleProps.onPointerDown}
+                  onDragHandleKeyDown={handleProps.onKeyDown}
+                  onDragHandleClick={handleProps.onClick}
+                />
+              )
+            })}
           </div>
         </section>
       ) : null}
@@ -1682,6 +1853,7 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
           <span className="sv-board-meta">
             {onlineCount} 在线 / {managedServers.length} 台
             {updatingCount > 0 ? ` · ${updatingCount} 更新中` : null}
+            {props.reordering ? ' · 保存排序中…' : null}
           </span>
         </header>
         <div className="sv-board-toolbar">
@@ -1718,6 +1890,9 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
               </button>
             ))}
           </div>
+          {isFiltered && canReorderManaged ? (
+            <span className="sv-sort-hint">筛选中已暂停拖动排序</span>
+          ) : null}
         </div>
         {managedServers.length === 0 ? (
           <EmptyState
@@ -1733,18 +1908,67 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
             description="尝试调整搜索词或切换上方状态筛选"
           />
         ) : (
-          <div className="sv-cards">
-            {filteredServers.map((server) => (
+          <div
+            ref={managedSort.gridRef}
+            className={cn('sv-cards', managedSort.isDragging && 'is-dragging')}
+          >
+            {managedSort.orderedItems.map((server) => {
+              const handleProps = managedSort.getHandleProps(server)
+              return (
+                <ServerCard
+                  key={server.id}
+                  server={server}
+                  probeRows={probesByServer.get(server.id) ?? []}
+                  probeTitle={probeTitle}
+                  samples={samplesByServer.get(server.id) ?? []}
+                  selected={selected?.id === server.id}
+                  timezone={props.timezone}
+                  onSelect={() => setSelectedID(server.id)}
+                  onOpenDetail={() => setDetailServerID(server.id)}
+                  onEdit={props.onEdit}
+                  onRepair={props.onRepair}
+                  onCleanupXray={props.onCleanupXray}
+                  onRebuildXray={props.onRebuildXray}
+                  onRotateToken={props.onRotateToken}
+                  onUpgrade={props.onUpgrade}
+                  onRenew={props.onRenew}
+                  onDelete={props.onDelete}
+                  showDragHandle={canReorderManaged}
+                  dragDisabled={isFiltered}
+                  dragDisabledReason="搜索或筛选状态下暂不支持拖动排序，清除筛选后可调整顺序"
+                  isDragPlaceholder={managedSort.activeDrag?.id === server.id}
+                  cardRef={managedSort.setCardRef(server.id)}
+                  handleRef={managedSort.setHandleRef(server.id)}
+                  onDragHandlePointerDown={handleProps.onPointerDown}
+                  onDragHandleKeyDown={handleProps.onKeyDown}
+                  onDragHandleClick={handleProps.onClick}
+                />
+              )
+            })}
+          </div>
+        )}
+      </section>
+      <span className="sr-only" aria-live="polite">
+        {managedSort.announcement || externalSort.announcement}
+      </span>
+      {typeof document !== 'undefined' && managedSort.activeDrag
+        ? createPortal(
+            <div
+              ref={managedSort.overlayRef}
+              className="sv-drag-overlay"
+              style={{
+                width: managedSort.activeDrag.width > 0 ? managedSort.activeDrag.width : undefined,
+              }}
+            >
               <ServerCard
-                key={server.id}
-                server={server}
-                probeRows={probesByServer.get(server.id) ?? []}
+                server={managedSort.activeDrag.item}
+                probeRows={probesByServer.get(managedSort.activeDrag.item.id) ?? []}
                 probeTitle={probeTitle}
-                samples={samplesByServer.get(server.id) ?? []}
-                selected={selected?.id === server.id}
+                samples={samplesByServer.get(managedSort.activeDrag.item.id) ?? []}
+                selected={selected?.id === managedSort.activeDrag.item.id}
                 timezone={props.timezone}
-                onSelect={() => setSelectedID(server.id)}
-                onOpenDetail={() => setDetailServerID(server.id)}
+                onSelect={() => {}}
+                onOpenDetail={() => {}}
                 onEdit={props.onEdit}
                 onRepair={props.onRepair}
                 onCleanupXray={props.onCleanupXray}
@@ -1753,11 +1977,35 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
                 onUpgrade={props.onUpgrade}
                 onRenew={props.onRenew}
                 onDelete={props.onDelete}
+                showDragHandle={canReorderManaged}
+                isDragOverlay
               />
-            ))}
-          </div>
-        )}
-      </section>
+            </div>,
+            document.body,
+          )
+        : null}
+      {typeof document !== 'undefined' && externalSort.activeDrag
+        ? createPortal(
+            <div
+              ref={externalSort.overlayRef}
+              className="sv-drag-overlay"
+              style={{
+                width:
+                  externalSort.activeDrag.width > 0 ? externalSort.activeDrag.width : undefined,
+              }}
+            >
+              <ExternalServerCard
+                server={externalSort.activeDrag.item}
+                onEdit={props.onEdit}
+                onDelete={props.onDelete}
+                onOpenTrafficStats={openTrafficStats}
+                showDragHandle={canReorderExternal}
+                isDragOverlay
+              />
+            </div>,
+            document.body,
+          )
+        : null}
       <TrafficStatsDialog controller={trafficStatsDialog} />
       <DetailDialog
         server={detailServer}

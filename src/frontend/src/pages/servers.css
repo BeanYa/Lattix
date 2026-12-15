@@ -2079,3 +2079,115 @@
     scroll-behavior: auto;
   }
 }
+
+/* ============================================================
+   服务器卡片拖动排序（手把 + 占位框 + 浮层 + 光标）
+   ============================================================ */
+
+.sv-drag-handle {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: -4px;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--panel-ink-3);
+  cursor: grab;
+  touch-action: none;
+  transition:
+    background-color 140ms var(--ease-standard),
+    border-color 140ms var(--ease-standard),
+    color 140ms var(--ease-standard);
+}
+
+.sv-drag-handle svg {
+  width: 14px;
+  height: 14px;
+}
+
+.sv-drag-handle:hover:not(:disabled) {
+  border-color: var(--panel-rule);
+  background: var(--panel-hover);
+  color: var(--panel-ink);
+}
+
+.sv-drag-handle:focus-visible {
+  outline: 2px solid var(--panel-focus);
+  outline-offset: 1px;
+  color: var(--panel-ink);
+}
+
+.sv-drag-handle:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.sv-drag-handle.is-overlay {
+  border-color: transparent;
+  background: transparent;
+  color: var(--panel-signal);
+  cursor: grabbing;
+}
+
+.sv-cards.is-dragging,
+.sv-ext-grid.is-dragging {
+  user-select: none;
+}
+
+.sv-card.is-drag-placeholder,
+.sv-ext-card.is-drag-placeholder {
+  border: 1.5px dashed color-mix(in srgb, var(--panel-signal) 65%, var(--panel-rule));
+  background: var(--panel-signal-soft);
+  box-shadow: none;
+  cursor: grabbing;
+}
+
+.sv-card.is-drag-placeholder > *,
+.sv-ext-card.is-drag-placeholder > * {
+  opacity: 0.16;
+  pointer-events: none;
+}
+
+.sv-drag-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 60;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.sv-card.is-drag-overlay,
+.sv-ext-card.is-drag-overlay {
+  background: var(--panel-dialog);
+  border-color: var(--panel-signal);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--panel-signal) 45%, transparent),
+    var(--panel-shadow-overlay);
+  transform: scale(1.02);
+  transform-origin: center center;
+  cursor: grabbing;
+}
+
+.sv-sort-hint {
+  color: var(--panel-ink-3);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+body.sv-dragging-cursor,
+body.sv-dragging-cursor * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sv-card.is-drag-overlay,
+  .sv-ext-card.is-drag-overlay {
+    transform: none;
+  }
+}
