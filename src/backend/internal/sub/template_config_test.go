@@ -31,14 +31,47 @@ func startTemplateConfigServer(t *testing.T) (*store.Store, *Server) {
 
 func upsertTemplateConfigTemplate(t *testing.T, st *store.Store, id, name, kind string) {
 	t.Helper()
+	upsertTemplateConfigTemplateWithContent(t, st, id, name, kind,
+		"name: Cached\ngroups:\n  - name: Proxy\n    type: select\n    options: [DIRECT]\nrules: []\nfinal: Proxy\n")
+}
+
+func upsertTemplateConfigTemplateWithContent(t *testing.T, st *store.Store, id, name, kind, content string) {
+	t.Helper()
 	if err := st.UpsertSubscriptionTemplate(context.Background(), store.SubscriptionTemplate{
 		ID: id, Name: name, Kind: kind, Origin: "local",
-		Content:       "name: Cached\ngroups:\n  - name: Proxy\n    type: select\n    options: [DIRECT]\nrules: []\nfinal: Proxy\n",
+		Content:       content,
 		ContentSHA256: "sha-" + id,
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
+
+const multiGroupTemplateContent = `name: Multi
+groups:
+  - name: Main
+    type: select
+    options: [DIRECT]
+  - name: "🤖 AI 服务"
+    type: select
+    options: [Main, DIRECT]
+  - name: "📺 油管视频"
+    type: select
+    options: [Main, DIRECT]
+  - name: "🛑 广告拦截"
+    type: select
+    options: [REJECT, DIRECT]
+rules:
+  - kind: GEOSITE
+    value: category-ai-!cn
+    outbound: "🤖 AI 服务"
+  - kind: GEOSITE
+    value: youtube
+    outbound: "📺 油管视频"
+  - kind: GEOSITE
+    value: category-ads-all
+    outbound: "🛑 广告拦截"
+final: Main
+`
 
 func subConfigRequest(t *testing.T, server *Server, method, token, body string) (int, SubTemplateConfigResponse) {
 	t.Helper()
@@ -211,6 +244,130 @@ func containsTemplate(templates []SubTemplateOption, id string) bool {
 		}
 	}
 	return false
+}
+
+func TestSubTemplateConfigListsTemplateRoutingGroups(t *testing.T) {
+	st, server := startTemplateConfigServer(t)
+	upsertTemplateConfigTemplateWithContent(t, st, "tpl-multi", "Multi", "portable", multiGroupTemplateContent)
+	if _, err := st.InsertUser(context.Background(), "group-cat", "00000000-0000-0000-0000-0000000000a1", "group-cat-token", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	status, resp := subConfigRequest(t, server, http.MethodGet, "group-cat-token", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET status = %d", status)
+	}
+	var found *SubTemplateOption
+	for index := range resp.Templates {
+		if resp.Templates[index].ID == "tpl-multi" {
+			found = &resp.Templates[index]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("tpl-multi missing from template catalog")
+	}
+	wantLabels := []string{"🤖 AI 服务", "📺 油管视频", "🛑 广告拦截"}
+	if len(found.Groups) != len(wantLabels) {
+		t.Fatalf("template groups = %+v, want %d labels", found.Groups, len(wantLabels))
+	}
+	for index, want := range wantLabels {
+		if found.Groups[index].Label != want || found.Groups[index].ID == "" {
+			t.Fatalf("group[%d] = %+v, want label %q with id", index, found.Groups[index], want)
+		}
+	}
+}
+
+func TestSubTemplateConfigFiltersCustomTemplateRoutingGroups(t *testing.T) {
+	st, server := startTemplateConfigServer(t)
+	upsertTemplateConfigTemplateWithContent(t, st, "tpl-multi", "Multi", "portable", multiGroupTemplateContent)
+	ctx := context.Background()
+	userID, err := st.InsertUser(ctx, "group-filter", "00000000-0000-0000-0000-0000000000a2", "group-filter-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, resp := subConfigRequest(t, server, http.MethodGet, "group-filter-token", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET status = %d", status)
+	}
+	var option *SubTemplateOption
+	for index := range resp.Templates {
+		if resp.Templates[index].ID == "tpl-multi" {
+			option = &resp.Templates[index]
+			break
+		}
+	}
+	if option == nil {
+		t.Fatal("tpl-multi missing from template catalog")
+	}
+	var aiID string
+	for _, group := range option.Groups {
+		if group.Label == "🤖 AI 服务" {
+			aiID = group.ID
+		}
+	}
+	if aiID == "" {
+		t.Fatalf("AI group missing: %+v", option.Groups)
+	}
+	rawCategories, err := json.Marshal([]string{aiID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, resp = subConfigRequest(t, server, http.MethodPost, "group-filter-token",
+		`{"mode":"template","portable_template_id":"tpl-multi","categories":`+string(rawCategories)+`}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST status = %d", status)
+	}
+	if resp.Effective.Mode != store.SubscriptionModeTemplate || resp.Effective.PortableTemplateID != "tpl-multi" {
+		t.Fatalf("effective template = %+v", resp.Effective)
+	}
+	profile, err := st.UserSubscriptionProfile(ctx, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.CategoriesJSON != string(rawCategories) {
+		t.Fatalf("saved template groups = %s, want %s", profile.CategoriesJSON, rawCategories)
+	}
+	awaitTemplateConfigSnapshot(t, st, userID)
+	file, err := st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clash := string(file.Content)
+	if !strings.Contains(clash, "AI 服务") || !strings.Contains(clash, "category-ai-!cn") {
+		t.Fatalf("selected template group missing from subscription:\n%s", clash)
+	}
+	if strings.Contains(clash, "油管视频") || strings.Contains(clash, "广告拦截") ||
+		strings.Contains(clash, "GEOSITE,youtube") || strings.Contains(clash, "category-ads-all") {
+		t.Fatalf("unselected template groups leaked into subscription:\n%s", clash)
+	}
+}
+
+func TestPublishUserTemplateWithLegacyCategoriesKeepsAllGroups(t *testing.T) {
+	st, server := startTemplateConfigServer(t)
+	upsertTemplateConfigTemplateWithContent(t, st, "tpl-multi", "Multi", "portable", multiGroupTemplateContent)
+	ctx := context.Background()
+	userID, err := st.InsertUser(ctx, "legacy-template", "00000000-0000-0000-0000-0000000000a3", "legacy-template-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSubscriptionProfile(ctx, store.SubscriptionProfile{
+		UserID: userID, Mode: store.SubscriptionModeTemplate, Preset: "balanced",
+		CategoriesJSON: `["ai"]`, PortableTemplateID: "tpl-multi",
+		UserConfigured: true, GenerationStatus: store.SubscriptionGenerationMissing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.PublishUser(ctx, userID, "https://panel.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clash := string(result.Files["clash"])
+	for _, want := range []string{"AI 服务", "油管视频", "广告拦截"} {
+		if !strings.Contains(clash, want) {
+			t.Fatalf("legacy template selection dropped group %q:\n%s", want, clash)
+		}
+	}
 }
 
 func TestSubTemplateConfigEffectiveSourceAndReset(t *testing.T) {

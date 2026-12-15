@@ -131,6 +131,102 @@ describe('formValuesOf', () => {
     )
     expect(values.mihomoId).toBe('tpl-user-mihomo')
   })
+
+  it('defaults to all template routing groups when no template selection was saved', () => {
+    const values = formValuesOf(
+      config({
+        user_configured: true,
+        user: {
+          ...config({}).user,
+          mode: 'template',
+          portable_template_id: 'tpl-multi',
+          categories: [],
+        },
+        effective: {
+          ...config({}).effective,
+          mode: 'template',
+          portable_template_id: 'tpl-multi',
+          categories: [],
+        },
+        templates: [
+          {
+            id: 'tpl-multi',
+            name: 'Multi',
+            kind: 'portable',
+            groups: [
+              { id: 'group:tpl-multi:🤖 AI 服务', label: '🤖 AI 服务' },
+              { id: 'group:tpl-multi:📺 油管视频', label: '📺 油管视频' },
+            ],
+          },
+        ],
+      }),
+    )
+    expect(values.categories).toEqual(['group:tpl-multi:🤖 AI 服务', 'group:tpl-multi:📺 油管视频'])
+  })
+
+  it('keeps saved template routing groups', () => {
+    const values = formValuesOf(
+      config({
+        user_configured: true,
+        user: {
+          ...config({}).user,
+          mode: 'template',
+          portable_template_id: 'tpl-multi',
+          categories: ['group:tpl-multi:📺 油管视频'],
+        },
+        effective: {
+          ...config({}).effective,
+          mode: 'template',
+          portable_template_id: 'tpl-multi',
+          categories: ['group:tpl-multi:📺 油管视频'],
+        },
+        templates: [
+          {
+            id: 'tpl-multi',
+            name: 'Multi',
+            kind: 'portable',
+            groups: [
+              { id: 'group:tpl-multi:🤖 AI 服务', label: '🤖 AI 服务' },
+              { id: 'group:tpl-multi:📺 油管视频', label: '📺 油管视频' },
+            ],
+          },
+        ],
+      }),
+    )
+    expect(values.categories).toEqual(['group:tpl-multi:📺 油管视频'])
+  })
+
+  it('falls back to all template routing groups for legacy category ids', () => {
+    const values = formValuesOf(
+      config({
+        user_configured: true,
+        user: {
+          ...config({}).user,
+          mode: 'template',
+          portable_template_id: 'tpl-multi',
+          categories: ['ai'],
+        },
+        effective: {
+          ...config({}).effective,
+          mode: 'template',
+          portable_template_id: 'tpl-multi',
+          categories: ['ai'],
+        },
+        templates: [
+          {
+            id: 'tpl-multi',
+            name: 'Multi',
+            kind: 'portable',
+            groups: [
+              { id: 'group:tpl-multi:🤖 AI 服务', label: '🤖 AI 服务' },
+              { id: 'group:tpl-multi:📺 油管视频', label: '📺 油管视频' },
+            ],
+          },
+        ],
+      }),
+    )
+    expect(values.categories).toEqual(['group:tpl-multi:🤖 AI 服务', 'group:tpl-multi:📺 油管视频'])
+  })
 })
 
 describe('preset helpers', () => {

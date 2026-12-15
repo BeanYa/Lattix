@@ -8,6 +8,8 @@ import {
   categoriesForPreset,
   effectiveSummary,
   formValuesOf,
+  templateGroupIds,
+  templateGroupsFor,
   type FormValues,
   type PresetId,
   type SubTemplateConfig,
@@ -110,8 +112,14 @@ export function TemplateConfigCard({
   const locked = config.forced_portable
   const form = draft ?? formValuesOf(config)
   const { mode, preset, categories, portableId, mihomoId, singboxId, quanxId, regionGroups } = form
+  const templateGroups = mode === 'template' ? templateGroupsFor(config, portableId) : []
   const updateForm = (changes: Partial<FormValues>) => {
     setDraft((previous) => ({ ...(previous ?? form), ...changes }))
+  }
+  const toggleCategory = (id: string, checked: boolean) => {
+    updateForm({
+      categories: checked ? [...categories, id] : categories.filter((item) => item !== id),
+    })
   }
   const submit = async (action: 'save' | 'reset') => {
     if (submitting) return
@@ -196,7 +204,9 @@ export function TemplateConfigCard({
               <button
                 type="button"
                 aria-pressed={mode === 'template'}
-                onClick={() => updateForm({ mode: 'template' })}
+                onClick={() =>
+                  updateForm({ mode: 'template', categories: templateGroupIds(config, portableId) })
+                }
               >
                 自定义模板
               </button>
@@ -236,13 +246,7 @@ export function TemplateConfigCard({
                       <input
                         type="checkbox"
                         checked={categories.includes(category.id)}
-                        onChange={(event) =>
-                          updateForm({
-                            categories: event.target.checked
-                              ? [...categories, category.id]
-                              : categories.filter((id) => id !== category.id),
-                          })
-                        }
+                        onChange={(event) => toggleCategory(category.id, event.target.checked)}
                       />
                       <span aria-hidden="true">{category.icon}</span>
                       <span>{category.label}</span>
@@ -252,24 +256,49 @@ export function TemplateConfigCard({
               </fieldset>
             </>
           ) : (
-            <div className="sub-cfg-row">
-              <label className="sub-field-label" htmlFor="sub-cfg-portable">
-                中立 / ACL4SSR 模板
-              </label>
-              <select
-                id="sub-cfg-portable"
-                className="sub-select"
-                value={portableId}
-                onChange={(event) => updateForm({ portableId: event.target.value })}
-              >
-                <option value="">选择模板</option>
-                {portable.map((template) => (
-                  <option key={template.id} value={template.id}>
-                    {template.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <>
+              <div className="sub-cfg-row">
+                <label className="sub-field-label" htmlFor="sub-cfg-portable">
+                  中立 / ACL4SSR 模板
+                </label>
+                <select
+                  id="sub-cfg-portable"
+                  className="sub-select"
+                  value={portableId}
+                  onChange={(event) => {
+                    const nextId = event.target.value
+                    updateForm({
+                      portableId: nextId,
+                      categories: templateGroupIds(config, nextId),
+                    })
+                  }}
+                >
+                  <option value="">选择模板</option>
+                  {portable.map((template) => (
+                    <option key={template.id} value={template.id}>
+                      {template.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {templateGroups.length > 0 && (
+                <fieldset className="sub-cfg-fieldset">
+                  <legend className="sub-field-label">生效分组</legend>
+                  <div className="sub-cfg-cats">
+                    {templateGroups.map((group) => (
+                      <label key={group.id} className="sub-cfg-cat">
+                        <input
+                          type="checkbox"
+                          checked={categories.includes(group.id)}
+                          onChange={(event) => toggleCategory(group.id, event.target.checked)}
+                        />
+                        <span>{group.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              )}
+            </>
           )}
 
           <details className="sub-cfg-native">
@@ -357,7 +386,8 @@ export function TemplateConfigCard({
               className="cg-button is-primary"
               disabled={
                 submitting !== null ||
-                (mode === 'template' && !portableId) ||
+                (mode === 'template' &&
+                  (!portableId || (templateGroups.length > 0 && categories.length === 0))) ||
                 (mode === 'suggested' && categories.length === 0)
               }
               onClick={() => submit('save')}

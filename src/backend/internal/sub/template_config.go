@@ -23,9 +23,16 @@ type SubRoutingConfig struct {
 
 // SubTemplateOption 是订阅页可选的模板项（仅含有缓存内容的模板）。
 type SubTemplateOption struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Kind string `json:"kind"`
+	ID     string                   `json:"id"`
+	Name   string                   `json:"name"`
+	Kind   string                   `json:"kind"`
+	Groups []SubTemplateGroupOption `json:"groups,omitempty"`
+}
+
+// SubTemplateGroupOption 是自定义模板中可通过「生效分组」勾选启用的分流组。
+type SubTemplateGroupOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
 }
 
 // SubTemplateConfigResponse 是 GET/POST /api/sub/{token}/template-config 的响应。
@@ -173,11 +180,151 @@ func (s *Server) templateConfigResponse(r *http.Request, user *store.User) (SubT
 		if strings.TrimSpace(template.Content) == "" {
 			continue
 		}
-		resp.Templates = append(resp.Templates, SubTemplateOption{
-			ID: template.ID, Name: template.Name, Kind: template.Kind,
-		})
+		option := SubTemplateOption{ID: template.ID, Name: template.Name, Kind: template.Kind}
+		if template.Kind == "portable" || template.Kind == "acl4ssr" {
+			if policy, parseErr := routingPolicyForTemplate(template); parseErr == nil {
+				option.Groups = templateGroupOptions(template.ID, policy)
+			}
+		}
+		resp.Templates = append(resp.Templates, option)
 	}
 	return resp, nil
+}
+
+const templateGroupIDPrefix = "group:"
+
+func templateGroupOptionID(templateID, groupName string) string {
+	return templateGroupIDPrefix + templateID + ":" + groupName
+}
+
+// routableGroupNames 返回模板中被规则引用的分流组名（按模板声明顺序），
+// 排除 final 组与 DIRECT/REJECT：final 组是兜底出口，不应被当成可停用的分流组。
+func routableGroupNames(policy portablePolicy) []string {
+	referenced := map[string]bool{}
+	for _, rule := range policy.Rules {
+		referenced[rule.Outbound] = true
+	}
+	for _, rule := range policy.RemoteRule {
+		referenced[rule.Outbound] = true
+	}
+	names := make([]string, 0)
+	seen := map[string]bool{}
+	for _, group := range policy.Groups {
+		if !referenced[group.Name] || group.Name == policy.Final ||
+			group.Name == "DIRECT" || group.Name == "REJECT" || seen[group.Name] {
+			continue
+		}
+		seen[group.Name] = true
+		names = append(names, group.Name)
+	}
+	return names
+}
+
+func templateGroupOptions(templateID string, policy portablePolicy) []SubTemplateGroupOption {
+	names := routableGroupNames(policy)
+	options := make([]SubTemplateGroupOption, 0, len(names))
+	for _, name := range names {
+		options = append(options, SubTemplateGroupOption{
+			ID: templateGroupOptionID(templateID, name), Label: name,
+		})
+	}
+	return options
+}
+
+// normalizeTemplateGroupSelection 把用户提交的分组选择收敛为该模板当前存在的分流组：
+// 无匹配（含旧版建议规则分类 id 与空选择）时保存为空数组 = 启用全部分流组，
+// 保证模板切换或历史数据回退时不会误删模板分组。
+func (s *Server) normalizeTemplateGroupSelection(ctx context.Context, profile store.SubscriptionProfile) (store.SubscriptionProfile, error) {
+	template, err := s.st.SubscriptionTemplateByID(ctx, profile.PortableTemplateID)
+	if err != nil {
+		return store.SubscriptionProfile{}, err
+	}
+	policy, err := routingPolicyForTemplate(template)
+	if err != nil {
+		return store.SubscriptionProfile{}, err
+	}
+	requested := map[string]bool{}
+	for _, id := range jsonCategories(profile.CategoriesJSON) {
+		requested[id] = true
+	}
+	ordered := make([]string, 0)
+	for _, option := range templateGroupOptions(template.ID, policy) {
+		if requested[option.ID] {
+			ordered = append(ordered, option.ID)
+		}
+	}
+	raw, err := json.Marshal(ordered)
+	if err != nil {
+		return store.SubscriptionProfile{}, err
+	}
+	profile.CategoriesJSON = string(raw)
+	return profile, nil
+}
+
+// selectTemplatePolicyGroups 按用户保存的模板分组勾选结果过滤策略：
+// 未选择（空数组/无匹配的旧数据）= 保留模板全部分流组；否则删除未勾选分流组的
+// 分组定义、规则与远程规则，并清理其余分组选项里对被删分组的引用。
+func selectTemplatePolicyGroups(policy portablePolicy, templateID, categoriesJSON string) portablePolicy {
+	options := templateGroupOptions(templateID, policy)
+	if len(options) == 0 {
+		return policy
+	}
+	byID := make(map[string]string, len(options))
+	for _, option := range options {
+		byID[option.ID] = option.Label
+	}
+	selected := map[string]bool{}
+	for _, id := range jsonCategories(categoriesJSON) {
+		if name, ok := byID[id]; ok {
+			selected[name] = true
+		}
+	}
+	if len(selected) == 0 {
+		return policy
+	}
+	disabled := map[string]bool{}
+	for _, option := range options {
+		if !selected[option.Label] {
+			disabled[option.Label] = true
+		}
+	}
+	if len(disabled) == 0 {
+		return policy
+	}
+	rules := policy.Rules[:0]
+	for _, rule := range policy.Rules {
+		if disabled[rule.Outbound] {
+			continue
+		}
+		rules = append(rules, rule)
+	}
+	policy.Rules = rules
+	remote := policy.RemoteRule[:0]
+	for _, rule := range policy.RemoteRule {
+		if disabled[rule.Outbound] {
+			continue
+		}
+		remote = append(remote, rule)
+	}
+	policy.RemoteRule = remote
+	groups := policy.Groups[:0]
+	for _, group := range policy.Groups {
+		if disabled[group.Name] {
+			continue
+		}
+		if len(group.Options) > 0 {
+			kept := group.Options[:0]
+			for _, option := range group.Options {
+				if !disabled[option] {
+					kept = append(kept, option)
+				}
+			}
+			group.Options = kept
+		}
+		groups = append(groups, group)
+	}
+	policy.Groups = groups
+	return policy
 }
 
 // HandleSubTemplateConfig 处理 GET /api/sub/{token}/template-config（仅凭 token 鉴权）。
@@ -250,6 +397,13 @@ func (s *Server) HandleSubUpdateTemplateConfig(w http.ResponseWriter, r *http.Re
 	if err := s.st.ValidateSubscriptionProfileTemplates(r.Context(), profile); err != nil {
 		writeSubError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if profile.Mode == store.SubscriptionModeTemplate {
+		profile, err = s.normalizeTemplateGroupSelection(r.Context(), profile)
+		if err != nil {
+			writeSubError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	baseURL := s.base(r)
 	job, err := s.st.EnqueueSubscriptionTemplate(r.Context(), profile, input.RegionGroupsEnabled, baseURL)

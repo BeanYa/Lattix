@@ -9,10 +9,16 @@ export interface SubRoutingConfig {
   quanx_template_id: string
 }
 
+export interface SubTemplateGroup {
+  id: string
+  label: string
+}
+
 export interface SubTemplateOption {
   id: string
   name: string
   kind: 'portable' | 'acl4ssr' | 'mihomo' | 'singbox' | 'quanx'
+  groups?: SubTemplateGroup[]
 }
 
 export interface SubRuleCategory {
@@ -71,6 +77,19 @@ export function categoriesForPreset(preset: PresetId, categories: SubRuleCategor
     .map((category) => category.id)
 }
 
+/** templateGroupsFor 返回模板可供勾选启用的分流组（仅主策略模板携带）。 */
+export function templateGroupsFor(
+  config: SubTemplateConfig,
+  templateId: string,
+): SubTemplateGroup[] {
+  return config.templates.find((template) => template.id === templateId)?.groups ?? []
+}
+
+/** templateGroupIds 返回模板的全部分流组 id（切换模板时的默认勾选值）。 */
+export function templateGroupIds(config: SubTemplateConfig, templateId: string): string[] {
+  return templateGroupsFor(config, templateId).map((group) => group.id)
+}
+
 export function presetOfCategories(ids: string[], categories: SubRuleCategory[]): PresetId {
   const set = new Set(ids)
   for (const [preset] of PRESET_OPTIONS) {
@@ -97,10 +116,16 @@ export function presetOfCategories(ids: string[], categories: SubRuleCategory[])
 export function formValuesOf(config: SubTemplateConfig): FormValues {
   const source = config.user_configured ? config.user : config.effective
   const native = config.user
+  let categories = source.categories
+  if (source.mode === 'template') {
+    const available = templateGroupIds(config, source.portable_template_id)
+    const selected = categories.filter((id) => available.includes(id))
+    categories = available.length === 0 ? [] : selected.length > 0 ? selected : available
+  }
   return {
     mode: source.mode,
     preset: presetOfCategories(source.categories, config.categories),
-    categories: source.categories,
+    categories,
     portableId: source.portable_template_id,
     mihomoId: native.mihomo_template_id,
     singboxId: native.singbox_template_id,

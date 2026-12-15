@@ -6,7 +6,7 @@
 
 1. 创建或编辑用户时，在“订阅设置”选择建议规则或自定义模板。
 2. 建议规则可选 Minimal、Balanced、Comprehensive，并可继续勾选具体分类（按局域网/广告/网络检测/AI/油管/加密货币/媒体/Steam 下载直连/游戏/谷歌/微软/苹果/国内直连/非中国兜底的优先级编排，IP 类规则统一附带 `no-resolve` 防止 DNS 泄漏）。Balanced 是默认值。
-3. 自定义模板选择一份 Lattix 中立 YAML 或 ACL4SSR INI，或直接选用内置只读模板 `Perfect-Rules 完美分流` / `Perfect-Rules 精简版`。Mihomo、sing-box、Quantumult X 原生模板可作为单客户端覆盖。
+3. 自定义模板选择一份 Lattix 中立 YAML 或 ACL4SSR INI，或直接选用内置只读模板 `Perfect-Rules 完美分流` / `Perfect-Rules 精简版`。Mihomo、sing-box、Quantumult X 原生模板可作为单客户端覆盖。订阅页选择自定义模板时同样展示「生效分组」，列出模板中被规则引用的分流组供用户勾选（final 组不可停用）；保存后发布时裁剪未勾选的分组定义、规则与远程规则，并清理组选项中的悬空引用；旧配置未保存分组选择时按全部启用兼容。
 4. 保存设置后一次生成所有格式，写入不可变 snapshot，再原子切换该用户的 published 指针。
 5. 用户访问订阅地址时只读取 published snapshot，不执行模板下载、规则下载或配置编译。
 

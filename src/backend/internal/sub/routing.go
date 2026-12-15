@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"lattix/backend/internal/store"
 )
@@ -27,16 +28,28 @@ func NormalizeRouting(profile store.SubscriptionProfile, categories []string) (s
 	if profile.Preset != "minimal" && profile.Preset != "balanced" && profile.Preset != "comprehensive" {
 		return store.SubscriptionProfile{}, errors.New("订阅规则预设无效")
 	}
-	knownCategories := map[string]bool{}
-	for _, category := range Categories() {
-		knownCategories[category.ID] = true
-	}
+	trimmed := make([]string, 0, len(categories))
+	seen := map[string]bool{}
 	for _, category := range categories {
-		if !knownCategories[category] {
-			return store.SubscriptionProfile{}, fmt.Errorf("未知订阅规则分类 %q", category)
+		category = strings.TrimSpace(category)
+		if category == "" || seen[category] {
+			continue
+		}
+		seen[category] = true
+		trimmed = append(trimmed, category)
+	}
+	if profile.Mode == store.SubscriptionModeSuggested {
+		knownCategories := map[string]bool{}
+		for _, category := range Categories() {
+			knownCategories[category.ID] = true
+		}
+		for _, category := range trimmed {
+			if !knownCategories[category] {
+				return store.SubscriptionProfile{}, fmt.Errorf("未知订阅规则分类 %q", category)
+			}
 		}
 	}
-	raw, err := json.Marshal(categories)
+	raw, err := json.Marshal(trimmed)
 	if err != nil {
 		return store.SubscriptionProfile{}, err
 	}

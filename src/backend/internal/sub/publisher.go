@@ -253,10 +253,18 @@ func (s *Server) resolvePolicy(ctx context.Context, profile store.SubscriptionPr
 	switch template.Kind {
 	case "portable":
 		policy, err := parsePortablePolicy(template.Content)
-		return policy, template.Name, &template, err
+		if err != nil {
+			return portablePolicy{}, "", nil, err
+		}
+		policy = selectTemplatePolicyGroups(policy, template.ID, profile.CategoriesJSON)
+		return policy, template.Name, &template, nil
 	case "acl4ssr":
 		policy, err := parseACL4SSR(template.Content)
-		return policy, template.Name, &template, err
+		if err != nil {
+			return portablePolicy{}, "", nil, err
+		}
+		policy = selectTemplatePolicyGroups(policy, template.ID, profile.CategoriesJSON)
+		return policy, template.Name, &template, nil
 	default:
 		return portablePolicy{}, "", nil, fmt.Errorf("template %s is not portable", template.Name)
 	}
