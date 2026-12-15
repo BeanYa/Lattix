@@ -711,7 +711,11 @@ func (s *Server) chainSubscriptionItem(ctx context.Context, chain store.Chain, a
 		if err != nil {
 			return nil, fmt.Errorf("链 %d 共享入口不存在", chainID)
 		}
-		if endpoint.Status != store.EndpointStatusActive || len(endpoint.RealizedConfig) == 0 {
+		// 已生效过的共享入口（realized_config 非空且端口有效）在 applying/failed
+		// 期间仍沿用既有生效参数输出订阅（如服务器因流量耗尽离线导致链降级期间触发
+		// 端点重同步、其他链路编辑/删链或用户变更，或新一轮重部署失败），避免客户端
+		// 订阅更新时丢失节点锚定；仅尚未产生有效 realized_config 或处于 pending 时跳过。
+		if endpoint.Status == store.EndpointStatusPending || len(endpoint.RealizedConfig) == 0 {
 			if endpoint.Status == store.EndpointStatusFailed {
 				return nil, fmt.Errorf("链 %d 共享入口部署失败: %s", chainID, endpoint.Error)
 			}
@@ -719,6 +723,9 @@ func (s *Server) chainSubscriptionItem(ctx context.Context, chain store.Chain, a
 		}
 		var rc shared.RealizedConfig
 		if err := json.Unmarshal(endpoint.RealizedConfig, &rc); err != nil || rc.Port == 0 {
+			if endpoint.Status == store.EndpointStatusFailed {
+				return nil, fmt.Errorf("链 %d 共享入口部署失败: %s", chainID, endpoint.Error)
+			}
 			return nil, fmt.Errorf("链 %d 共享入口 realized_config 不可用", chainID)
 		}
 		entrySrv, err := s.st.ServerByID(ctx, endpoint.ServerID)

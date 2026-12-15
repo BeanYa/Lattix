@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -20,6 +21,8 @@ import (
 	"lattix/backend/internal/extsub"
 	"lattix/backend/internal/store"
 	"lattix/backend/internal/sub"
+	"lattix/backend/internal/ws"
+	"lattix/shared"
 )
 
 func TestUserListIncludesSubscriptionStatusReadFailure(t *testing.T) {
@@ -451,4 +454,456 @@ func TestDisableTemplateRegionsRegeneratesDeliveredContent(t *testing.T) {
 			}
 		})
 	}
+}
+
+type onlineAwareRequester struct {
+	mu     sync.Mutex
+	online map[int64]bool
+}
+
+func (r *onlineAwareRequester) Send(_ context.Context, serverID int64, _ shared.Envelope) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.online[serverID] {
+		return ws.ErrOffline
+	}
+	return nil
+}
+
+func (r *onlineAwareRequester) IsOnline(serverID int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.online[serverID]
+}
+
+func (r *onlineAwareRequester) setOnline(serverID int64, online bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.online[serverID] = online
+}
+
+func TestEditingOtherChainPreservesDegradedChainInSubscription(t *testing.T) {
+	setupEnv := func(t *testing.T) (context.Context, *store.Store, *onlineAwareRequester, *Server, int64, int64, int64, int64, createNodeRequest) {
+		t.Helper()
+		ctx := context.Background()
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+
+		s1, err := st.CreateServer(ctx, store.ServerDraft{Alias: "entry1", Address: "entry1.example.com", BootstrapToken: "tok-e1", MachineType: store.MachineTypeDirect, CountryCode: "US"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := st.CreateServer(ctx, store.ServerDraft{Alias: "entry2", Address: "entry2.example.com", BootstrapToken: "tok-e2", MachineType: store.MachineTypeDirect, CountryCode: "SG"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sExit, err := st.CreateServer(ctx, store.ServerDraft{Alias: "exit", Address: "exit.example.com", BootstrapToken: "tok-exit", MachineType: store.MachineTypeDirect, CountryCode: "JP"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := &onlineAwareRequester{online: map[int64]bool{s1: true, s2: true, sExit: true}}
+		srv := &Server{st: st, req: req, subscriptions: sub.New(st, nil, nil)}
+		srv.disp = dispatch.New(st, req, dispatch.Options{}, dispatch.Events{
+			OnNodePublished:     srv.onNodePublished,
+			OnChainPublished:    srv.onChainPublished,
+			OnEndpointPublished: srv.onEndpointPublished,
+		})
+		startTestRegenerator(t, srv.subscriptions)
+
+		userID, err := st.InsertUser(ctx, "Alice", "11111111-1111-1111-1111-111111111111", "alice-tok", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nodeReq := createNodeRequest{
+			ServerID: sExit, Protocol: shared.ProtocolVLESS,
+			ShortID: "0123456789abcdef", Dest: "dl.google.com:443",
+			ServerNames: []string{"dl.google.com"}, Fingerprint: shared.FingerprintChrome,
+			Network: shared.NetworkTCP, Flow: shared.FlowVision,
+		}
+		if err := nodeReq.normalize(); err != nil {
+			t.Fatal(err)
+		}
+		return ctx, st, req, srv, s1, s2, sExit, userID, nodeReq
+	}
+
+	ackOnlineCommands := func(t *testing.T, ctx context.Context, st *store.Store, req *onlineAwareRequester, srv *Server) {
+		t.Helper()
+		for range 20 {
+			progressed := false
+			for _, typ := range []string{shared.TypeApplyNode, shared.TypeApplyChainHop, shared.TypeApplySharedEndpoint} {
+				cmds, err := st.CommandsByType(ctx, typ)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, cmd := range cmds {
+					if cmd.Status != store.CommandStatusSent || !req.IsOnline(cmd.ServerID) {
+						continue
+					}
+					var resp shared.ApplyResultPayload
+					switch cmd.Type {
+					case shared.TypeApplyNode:
+						var p shared.ApplyNodePayload
+						if err := json.Unmarshal(cmd.Data, &p); err != nil {
+							t.Fatal(err)
+						}
+						resp = shared.ApplyResultPayload{
+							NodeID: p.NodeID,
+							RealizedConfig: &shared.RealizedConfig{
+								Port: 20000 + int(p.NodeID), Network: shared.NetworkTCP,
+								PublicKey: "pk-exit", ShortID: "0123456789abcdef", ServerName: "dl.google.com",
+							},
+						}
+					case shared.TypeApplyChainHop:
+						var p shared.ApplyChainHopPayload
+						if err := json.Unmarshal(cmd.Data, &p); err != nil {
+							t.Fatal(err)
+						}
+						resp = shared.ApplyResultPayload{
+							HopID:          p.HopID,
+							Kind:           p.Kind,
+							RealizedConfig: &shared.RealizedConfig{Port: 10000 + int(p.HopID)},
+						}
+					case shared.TypeApplySharedEndpoint:
+						var p shared.ApplySharedEndpointPayload
+						if err := json.Unmarshal(cmd.Data, &p); err != nil {
+							t.Fatal(err)
+						}
+						port := p.Config.Port
+						if port == 0 {
+							port = 443
+						}
+						resp = shared.ApplyResultPayload{
+							EndpointID: p.EndpointID,
+							RealizedConfig: &shared.RealizedConfig{
+								Port: port, Network: shared.NetworkTCP,
+								PublicKey: fmt.Sprintf("pk-ep-%d", p.EndpointID),
+								ShortID:   "0123456789abcdef", ServerName: "dl.google.com",
+							},
+						}
+					}
+					data, err := json.Marshal(resp)
+					if err != nil {
+						t.Fatal(err)
+					}
+					srv.disp.HandleMessage(cmd.ServerID, shared.Envelope{
+						Kind: shared.KindResponse, Type: cmd.Type,
+						RequestID: cmd.RequestID, TraceID: cmd.TraceID,
+						Code: shared.CodeOK, Data: data,
+					})
+					progressed = true
+				}
+			}
+			if !progressed {
+				return
+			}
+		}
+		t.Fatal("ackOnlineCommands exceeded iteration limit")
+	}
+
+	createChain := func(t *testing.T, ctx context.Context, st *store.Store, req *onlineAwareRequester, srv *Server, name string, entryID, exitID int64, nodeReq createNodeRequest) chainDTO {
+		t.Helper()
+		port := 443
+		node := nodeReq
+		node.ServerID = exitID
+		body, err := json.Marshal(createChainRequest{
+			Name:              name,
+			Hops:              []chainHopRef{{ServerID: entryID}, {ServerID: exitID}},
+			Entry:             chainHopRef{ServerID: entryID},
+			Exit:              chainHopRef{ServerID: exitID},
+			EntryPort:         &port,
+			Node:              node,
+			TrafficMultiplier: "1.000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		srv.handleCreateChain(rec, httptest.NewRequest(http.MethodPost, "/api/chain/create", bytes.NewReader(body)))
+		env := decodeRPC(t, rec)
+		if rec.Code != http.StatusOK || env.Code != shared.CodeOK {
+			t.Fatalf("create chain %s failed: http=%d code=%s body=%s", name, rec.Code, env.Code, rec.Body.String())
+		}
+		var dto chainDTO
+		if err := json.Unmarshal(env.Data, &dto); err != nil {
+			t.Fatal(err)
+		}
+		ackOnlineCommands(t, ctx, st, req, srv)
+		return dto
+	}
+
+	assertSubscriptionRetainsDegraded := func(t *testing.T, clashBytes, singboxBytes, linksBytes []byte, degradedName, degradedAddr, degradedUUID, degradedPBK, updatedName, updatedAddr string) {
+		t.Helper()
+		var clashDoc struct {
+			Proxies []struct {
+				Name        string `yaml:"name"`
+				Server      string `yaml:"server"`
+				Port        int    `yaml:"port"`
+				UUID        string `yaml:"uuid"`
+				RealityOpts *struct {
+					PublicKey string `yaml:"public-key"`
+				} `yaml:"reality-opts"`
+			} `yaml:"proxies"`
+		}
+		if err := yaml.Unmarshal(clashBytes, &clashDoc); err != nil {
+			t.Fatalf("unmarshal clash: %v", err)
+		}
+		foundDegraded, foundUpdated := false, false
+		for _, p := range clashDoc.Proxies {
+			switch p.Name {
+			case degradedName:
+				foundDegraded = true
+				if p.Server != degradedAddr || p.Port != 443 || p.UUID != degradedUUID || p.RealityOpts == nil || p.RealityOpts.PublicKey != degradedPBK {
+					t.Fatalf("clash degraded proxy mutated: %+v (want %s:443 uuid=%s pbk=%s)", p, degradedAddr, degradedUUID, degradedPBK)
+				}
+			case updatedName:
+				foundUpdated = true
+				if p.Server != updatedAddr || p.Port != 443 {
+					t.Fatalf("clash updated proxy = %+v, want %s:443", p, updatedAddr)
+				}
+			}
+		}
+		if !foundDegraded || !foundUpdated {
+			t.Fatalf("clash proxies missing degraded(%t) or updated(%t):\n%s", foundDegraded, foundUpdated, clashBytes)
+		}
+
+		var sbDoc struct {
+			Outbounds []struct {
+				Tag        string `json:"tag"`
+				Server     string `json:"server"`
+				ServerPort int    `json:"server_port"`
+				UUID       string `json:"uuid"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal(singboxBytes, &sbDoc); err != nil {
+			t.Fatalf("unmarshal singbox: %v", err)
+		}
+		sbDegraded, sbUpdated := false, false
+		for _, ob := range sbDoc.Outbounds {
+			if ob.Tag == degradedName {
+				sbDegraded = true
+				if ob.Server != degradedAddr || ob.ServerPort != 443 || ob.UUID != degradedUUID {
+					t.Fatalf("singbox degraded outbound mutated: %+v", ob)
+				}
+			}
+			if ob.Tag == updatedName {
+				sbUpdated = true
+				if ob.Server != updatedAddr || ob.ServerPort != 443 {
+					t.Fatalf("singbox updated outbound = %+v, want %s:443", ob, updatedAddr)
+				}
+			}
+		}
+		if !sbDegraded || !sbUpdated {
+			t.Fatalf("singbox outbounds missing degraded(%t) or updated(%t):\n%s", sbDegraded, sbUpdated, singboxBytes)
+		}
+
+		decodedLinks, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(linksBytes)))
+		if err != nil {
+			t.Fatalf("decode links: %v", err)
+		}
+		decoded := string(decodedLinks)
+		if !strings.Contains(decoded, "vless://"+degradedUUID+"@"+degradedAddr+":443") || !strings.Contains(decoded, "#"+url.PathEscape(degradedName)) {
+			t.Fatalf("links missing degraded chain:\n%s", decoded)
+		}
+		if !strings.Contains(decoded, "@"+updatedAddr+":443") || !strings.Contains(decoded, "#"+url.PathEscape(updatedName)) {
+			t.Fatalf("links missing updated chain:\n%s", decoded)
+		}
+	}
+
+	awaitUpdatedSnapshot := func(t *testing.T, st *store.Store, userID, minRev int64, degradedName, updatedName string) store.SubscriptionFile {
+		t.Helper()
+		rev := minRev
+		for {
+			file := awaitSubscriptionFileRevision(t, st, userID, "clash", rev)
+			if !strings.Contains(string(file.Content), degradedName) {
+				t.Fatalf("revision %d dropped degraded chain %q:\n%s", file.Revision, degradedName, file.Content)
+			}
+			if strings.Contains(string(file.Content), updatedName) {
+				return file
+			}
+			rev = file.Revision
+		}
+	}
+
+	t.Run("other_chain_moves_off_shared_offline_endpoint", func(t *testing.T) {
+		ctx, st, req, srv, s1, s2, sExit, userID, nodeReq := setupEnv(t)
+		c1 := createChain(t, ctx, st, req, srv, "Degraded-C1", s1, sExit, nodeReq)
+		c2 := createChain(t, ctx, st, req, srv, "Edited-C2", s1, sExit, nodeReq)
+		if c1.EndpointID == 0 || c1.EndpointID != c2.EndpointID {
+			t.Fatalf("expected shared endpoint E1, got c1=%d c2=%d", c1.EndpointID, c2.EndpointID)
+		}
+		e1ID := c1.EndpointID
+		if _, _, err := st.SetUserChains(ctx, userID, []int64{c1.ID, c2.ID}); err != nil {
+			t.Fatal(err)
+		}
+		assignments, err := st.UserChainAssignments(ctx, userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1AccessUUID := ""
+		for _, a := range assignments {
+			if a.ChainID == c1.ID {
+				c1AccessUUID = a.AccessUUID
+			}
+		}
+		if c1AccessUUID == "" {
+			t.Fatal("missing C1 assignment access_uuid")
+		}
+
+		initial, err := srv.subscriptions.PublishUser(ctx, userID, "https://panel.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(initial.Files["clash"]), "Degraded-C1") || !strings.Contains(string(initial.Files["clash"]), "Edited-C2") {
+			t.Fatalf("initial clash missing chains:\n%s", initial.Files["clash"])
+		}
+
+		// Simulate S1 running out of traffic / going offline -> C1 and C2 degrade.
+		req.setOnline(s1, false)
+		srv.disp.RecomputeChainsByServer(s1)
+		c1Now, err := st.ChainByID(ctx, c1.ID)
+		if err != nil || c1Now.Status != store.ChainStatusDegraded {
+			t.Fatalf("C1 status = %+v err=%v, want degraded", c1Now, err)
+		}
+
+		// Edit C2 to move from offline S1 to online S2 and rename to Edited-C2-New.
+		port443 := 443
+		editBody, err := json.Marshal(editChainRequest{
+			ChainID:           c2.ID,
+			Name:              "Edited-C2-New",
+			Hops:              []chainHopRef{{ServerID: s2}, {ServerID: sExit}},
+			EntryPort:         &port443,
+			Node:              nodeReq,
+			TrafficMultiplier: "1.000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		editRec := httptest.NewRecorder()
+		srv.handleEditChain(editRec, httptest.NewRequest(http.MethodPost, "/api/chain/edit", bytes.NewReader(editBody)))
+		editEnv := decodeRPC(t, editRec)
+		if editRec.Code != http.StatusOK || editEnv.Code != shared.CodeAccepted {
+			t.Fatalf("edit C2 failed: http=%d code=%s body=%s", editRec.Code, editEnv.Code, editRec.Body.String())
+		}
+		ackOnlineCommands(t, ctx, st, req, srv)
+
+		clashFile := awaitUpdatedSnapshot(t, st, userID, initial.Revision, "Degraded-C1", "Edited-C2-New")
+		singboxFile, err := st.PublishedSubscriptionFile(ctx, userID, "singbox")
+		if err != nil {
+			t.Fatal(err)
+		}
+		linksFile, err := st.PublishedSubscriptionFile(ctx, userID, "links")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		e1, err := st.SharedEndpointByID(ctx, e1ID)
+		if err != nil || e1.Status != store.EndpointStatusApplying {
+			t.Fatalf("E1 status = %+v err=%v, want applying", e1, err)
+		}
+		c1Now, err = st.ChainByID(ctx, c1.ID)
+		if err != nil || c1Now.Status != store.ChainStatusDegraded {
+			t.Fatalf("C1 status after edit = %+v err=%v, want degraded", c1Now, err)
+		}
+		if len(clashFile.Warnings) != 0 {
+			t.Fatalf("expected zero warnings, got %v", clashFile.Warnings)
+		}
+		assertSubscriptionRetainsDegraded(
+			t, clashFile.Content, singboxFile.Content, linksFile.Content,
+			"Degraded-C1", "entry1.example.com", c1AccessUUID, fmt.Sprintf("pk-ep-%d", e1ID),
+			"Edited-C2-New", "entry2.example.com",
+		)
+	})
+
+	t.Run("unrelated_chain_edited_after_user_reconcile_on_offline_server", func(t *testing.T) {
+		ctx, st, req, srv, s1, s2, sExit, userID, nodeReq := setupEnv(t)
+		c1 := createChain(t, ctx, st, req, srv, "Degraded-C1", s1, sExit, nodeReq)
+		c2 := createChain(t, ctx, st, req, srv, "Other-C2", s2, sExit, nodeReq)
+		e1ID := c1.EndpointID
+		if _, _, err := st.SetUserChains(ctx, userID, []int64{c1.ID, c2.ID}); err != nil {
+			t.Fatal(err)
+		}
+		assignments, err := st.UserChainAssignments(ctx, userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1AccessUUID := ""
+		for _, a := range assignments {
+			if a.ChainID == c1.ID {
+				c1AccessUUID = a.AccessUUID
+			}
+		}
+
+		initial, err := srv.subscriptions.PublishUser(ctx, userID, "https://panel.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req.setOnline(s1, false)
+		srv.disp.RecomputeChainsByServer(s1)
+		c1Now, err := st.ChainByID(ctx, c1.ID)
+		if err != nil || c1Now.Status != store.ChainStatusDegraded {
+			t.Fatalf("C1 status = %+v err=%v, want degraded", c1Now, err)
+		}
+
+		// User lifecycle change reconciles shared listeners, flipping E1 on offline S1 to applying.
+		srv.reconcileUserEndpoints(ctx, userID)
+		ackOnlineCommands(t, ctx, st, req, srv)
+		e1, err := st.SharedEndpointByID(ctx, e1ID)
+		if err != nil || e1.Status != store.EndpointStatusApplying {
+			t.Fatalf("E1 status after reconcile = %+v err=%v, want applying", e1, err)
+		}
+
+		// Edit unrelated C2 on S2 (rename to Other-C2-Renamed) and publish.
+		port443 := 443
+		editBody, err := json.Marshal(editChainRequest{
+			ChainID:           c2.ID,
+			Name:              "Other-C2-Renamed",
+			Hops:              []chainHopRef{{ServerID: s2}, {ServerID: sExit}},
+			EntryPort:         &port443,
+			Node:              nodeReq,
+			TrafficMultiplier: "1.000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		editRec := httptest.NewRecorder()
+		srv.handleEditChain(editRec, httptest.NewRequest(http.MethodPost, "/api/chain/edit", bytes.NewReader(editBody)))
+		editEnv := decodeRPC(t, editRec)
+		if editRec.Code != http.StatusOK || editEnv.Code != shared.CodeAccepted {
+			t.Fatalf("edit C2 failed: http=%d code=%s body=%s", editRec.Code, editEnv.Code, editRec.Body.String())
+		}
+		ackOnlineCommands(t, ctx, st, req, srv)
+
+		clashFile := awaitUpdatedSnapshot(t, st, userID, initial.Revision, "Degraded-C1", "Other-C2-Renamed")
+		singboxFile, err := st.PublishedSubscriptionFile(ctx, userID, "singbox")
+		if err != nil {
+			t.Fatal(err)
+		}
+		linksFile, err := st.PublishedSubscriptionFile(ctx, userID, "links")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		e1, err = st.SharedEndpointByID(ctx, e1ID)
+		if err != nil || e1.Status != store.EndpointStatusApplying {
+			t.Fatalf("E1 status after C2 edit = %+v err=%v, want applying", e1, err)
+		}
+		c1Now, err = st.ChainByID(ctx, c1.ID)
+		if err != nil || c1Now.Status != store.ChainStatusDegraded {
+			t.Fatalf("C1 status after C2 edit = %+v err=%v, want degraded", c1Now, err)
+		}
+		if len(clashFile.Warnings) != 0 {
+			t.Fatalf("expected zero warnings, got %v", clashFile.Warnings)
+		}
+		assertSubscriptionRetainsDegraded(
+			t, clashFile.Content, singboxFile.Content, linksFile.Content,
+			"Degraded-C1", "entry1.example.com", c1AccessUUID, fmt.Sprintf("pk-ep-%d", e1ID),
+			"Other-C2-Renamed", "entry2.example.com",
+		)
+	})
 }
