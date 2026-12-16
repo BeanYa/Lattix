@@ -585,9 +585,10 @@ export const api = {
       ...options,
     }),
 
-  statsTrafficOverview: () =>
+  statsTrafficOverview: (options?: RequestOptions) =>
     requester.get<TrafficStatsOverview>('/api/stats/traffic/overview', undefined, {
       display: 'silent',
+      ...options,
     }),
   statsTrafficSeries: (p: {
     dim: 'fleet' | 'server' | 'user'
@@ -620,9 +621,10 @@ export const api = {
         display: 'silent',
       },
     ),
-  statsErrorsSummary: () =>
+  statsErrorsSummary: (options?: RequestOptions) =>
     requester.get<{ today_error_count: number }>('/api/stats/errors/summary', undefined, {
       display: 'silent',
+      ...options,
     }),
 
   panelVersion: () => requester.get<PanelVersionInfo>('/api/panel/get-version'),

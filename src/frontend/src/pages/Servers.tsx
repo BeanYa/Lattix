@@ -66,6 +66,7 @@ export default function Servers() {
   const [probes, setProbes] = useContentState<CatalogProbeStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
   const [reordering, setReordering] = useState(false)
   const [reorderError, setReorderError] = useState('')
   const [exchangeNotice, setExchangeNotice] = useState<{
@@ -179,11 +180,11 @@ export default function Servers() {
         const merged = reconcileArray(serversRef.current, resolved, (server) => server.id)
         serversRef.current = merged
         setServers(merged)
-        setError('')
+        setLoadError('')
         return true
       } catch (err) {
         if (signal?.aborted || request !== serverListRequest.current) return true
-        setError(errorMessage(err))
+        setLoadError(errorMessage(err))
         return false
       } finally {
         if (!signal?.aborted && request === serverListRequest.current) setLoading(false)
@@ -589,8 +590,14 @@ export default function Servers() {
         }
       />
 
-      {error && (
+      {loadError && (
         <Notice tone="danger" title="加载失败">
+          {loadError}
+        </Notice>
+      )}
+
+      {error && (
+        <Notice tone="danger" title="操作失败">
           {error}
         </Notice>
       )}

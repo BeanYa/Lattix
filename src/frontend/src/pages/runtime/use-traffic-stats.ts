@@ -59,9 +59,13 @@ export function useTrafficStats({
     async (silent = false, signal?: AbortSignal) => {
       const current = ++request.current
       try {
+        const options = {
+          signal,
+          display: silent ? ('silent' as const) : ('foreground' as const),
+        }
         const [nextOverview, nextErrors] = await Promise.all([
-          api.statsTrafficOverview(),
-          api.statsErrorsSummary(),
+          api.statsTrafficOverview(options),
+          api.statsErrorsSummary(options),
         ])
         if (signal?.aborted || current !== request.current) return true
         setOverview(nextOverview)

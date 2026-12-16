@@ -172,6 +172,37 @@ describe('usePolling', () => {
     await probe.unmount()
   })
 
+  it('resets a queued immediate refresh when the page becomes hidden', async () => {
+    let resolveFirst: (() => void) | null = null
+    const load = vi
+      .fn<PollingLoad>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = () => resolve(true)
+          }),
+      )
+      .mockResolvedValue(true)
+    const probe = await mount(load)
+    expect(load).toHaveBeenCalledTimes(1)
+
+    await setVisibility(true)
+    await setVisibility(false)
+    await setVisibility(true)
+    await act(async () => {
+      resolveFirst?.()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await setVisibility(false)
+    expect(load).toHaveBeenCalledTimes(2)
+
+    await advance(5000)
+    expect(load).toHaveBeenCalledTimes(3)
+    await probe.unmount()
+  })
+
   it('does not poll while disabled and starts immediately when enabled', async () => {
     const load = vi.fn<PollingLoad>(async () => true)
     const host = document.createElement('div')

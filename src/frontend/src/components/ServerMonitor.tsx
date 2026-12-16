@@ -1,7 +1,5 @@
 import {
-  lazy,
   memo,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -61,6 +59,7 @@ import {
   probeRoundTone,
   probeStripRounds,
 } from '@/components/server-probe-strip'
+import { LazyTrafficStatsDialog } from '@/components/traffic-stats/LazyTrafficStatsDialog'
 import { useTrafficStatsDialog } from '@/components/traffic-stats/use-traffic-stats-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -97,13 +96,6 @@ import type {
   ServerMetricSeries,
   TrafficStatPoint,
 } from '@/lib/types'
-
-// 流量统计弹窗内部引入 ECharts：按需懒加载，确保 /servers 首屏不下载/解析图表库。
-const TrafficStatsDialog = lazy(() =>
-  import('@/components/traffic-stats/TrafficStatsDialog').then((module) => ({
-    default: module.TrafficStatsDialog,
-  })),
-)
 
 const EMPTY_PROBE_ROWS: CatalogProbeRow[] = []
 const EMPTY_SAMPLES: ServerMetrics[] = []
@@ -2050,9 +2042,7 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
           )
         : null}
       {trafficStatsDialog.scope !== null ? (
-        <Suspense fallback={null}>
-          <TrafficStatsDialog controller={trafficStatsDialog} />
-        </Suspense>
+        <LazyTrafficStatsDialog controller={trafficStatsDialog} />
       ) : null}
       <DetailDialog
         server={detailServer}

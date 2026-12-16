@@ -59,13 +59,17 @@ export function isSamePanelLifecycleView(
   )
 }
 
-/** 面板更新/启动/重连瞬断窗口：期间轮询队列不刷新且不升级 critical 告警。 */
+/**
+ * 面板更新/启动/重连瞬断窗口：期间轮询队列暂缓且不升级 critical 告警。
+ * 仅覆盖 updating / startup 与有上限的 reconnecting（前 1–2 次失败）；
+ * 一旦进入真实 offline，必须恢复真实告警等级与正常轮询/错误态。
+ */
 export function isPanelTransitionWindow(
   view: Pick<PanelLifecycleView, 'snapshot' | 'connection'>,
 ): boolean {
+  if (view.connection === 'offline') return false
   return (
     view.connection === 'reconnecting' ||
-    view.connection === 'offline' ||
     view.snapshot?.state === 'updating' ||
     view.snapshot?.state === 'startup'
   )

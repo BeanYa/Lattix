@@ -284,9 +284,14 @@ export function deriveBoardItems(
   return items.sort(compareItems)
 }
 
-/** 路由轮询策略：相关页面每 30s 全量刷新；Settings/Logs 等无关页面只 60s 刷新服务器。 */
+/**
+ * 路由轮询策略：
+ * - 控制台/网络/访问域每 30s 全量刷新 servers + chains + users；
+ * - Settings/Logs//run/* 等无关页面每 60s 降频刷新 servers + chains（保留全局告警角标），仅跳过 users。
+ */
 export function boardQueueRoutePolicy(pathname: string): {
-  fullRefresh: boolean
+  fetchChains: boolean
+  fetchUsers: boolean
   intervalMs: number
 } {
   const relevant =
@@ -295,8 +300,8 @@ export function boardQueueRoutePolicy(pathname: string): {
       (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
     )
   return relevant
-    ? { fullRefresh: true, intervalMs: POLL_INTERVAL_MS }
-    : { fullRefresh: false, intervalMs: UNRELATED_POLL_INTERVAL_MS }
+    ? { fetchChains: true, fetchUsers: true, intervalMs: POLL_INTERVAL_MS }
+    : { fetchChains: true, fetchUsers: false, intervalMs: UNRELATED_POLL_INTERVAL_MS }
 }
 
 export interface BoardQueueOptions {
@@ -335,24 +340,26 @@ export function useBoardQueue(options?: BoardQueueOptions): {
   const [error, setError] = useContentState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useContentState<string | null>(null)
   const updatedAtRef = useRef<string | null>(null)
-  const hasFullSnapshotRef = useRef(false)
+  const panelTransitionRef = useRef(panelTransition)
+  panelTransitionRef.current = panelTransition
   const request = useRef(0)
 
   const load = useCallback(
     async (silent = false, signal?: AbortSignal, force = false) => {
-      if (!force && typeof document !== 'undefined' && document.hidden) return true
-      if (panelTransition) return true
       const current = ++request.current
       const policy = boardQueueRoutePolicy(pathname)
-      const full = policy.fullRefresh || force || !hasFullSnapshotRef.current
+      const fetchChains = policy.fetchChains
+      const fetchUsers = policy.fetchUsers || force
       const options = {
         signal,
         display: silent ? ('silent' as const) : ('foreground' as const),
       }
       const [serverResult, chainResult, userResult] = await Promise.allSettled([
         api.servers(options),
-        full ? api.chains(options) : Promise.resolve<Chain[] | null>(null),
-        full ? api.users({ signal, display: 'silent' }) : Promise.resolve<SubUser[] | null>(null),
+        fetchChains ? api.chains(options) : Promise.resolve<Chain[] | null>(null),
+        fetchUsers
+          ? api.users({ signal, display: 'silent' })
+          : Promise.resolve<SubUser[] | null>(null),
       ])
       if (signal?.aborted || current !== request.current) return true
       const failures: string[] = []
@@ -362,12 +369,14 @@ export function useBoardQueue(options?: BoardQueueOptions): {
       } else {
         failures.push(`服务器列表加载失败：${errorMessage(serverResult.reason)}`)
       }
-      if (full) {
+      if (fetchChains) {
         if (chainResult.status === 'fulfilled' && chainResult.value !== null) {
           dataChanged = setChains(chainResult.value) || dataChanged
         } else if (chainResult.status === 'rejected') {
           failures.push(`链路列表加载失败：${errorMessage(chainResult.reason)}`)
         }
+      }
+      if (fetchUsers) {
         if (userResult.status === 'fulfilled' && userResult.value !== null) {
           dataChanged = setUsers(userResult.value) || dataChanged
         } else if (userResult.status === 'rejected') {
@@ -375,14 +384,9 @@ export function useBoardQueue(options?: BoardQueueOptions): {
         }
       }
       if (
-        full &&
-        serverResult.status === 'fulfilled' &&
-        chainResult.status === 'fulfilled' &&
-        userResult.status === 'fulfilled'
+        serverResult.status === 'fulfilled' ||
+        (fetchChains && chainResult.status === 'fulfilled')
       ) {
-        hasFullSnapshotRef.current = true
-      }
-      if (serverResult.status === 'fulfilled' || (full && chainResult.status === 'fulfilled')) {
         if (dataChanged || updatedAtRef.current === null) {
           const timestamp = new Date().toISOString()
           updatedAtRef.current = timestamp
@@ -396,10 +400,12 @@ export function useBoardQueue(options?: BoardQueueOptions): {
       }
       return failures.length === 0
     },
-    [pathname, panelTransition, setServers, setChains, setUsers, setUpdatedAt, setError],
+    [pathname, setServers, setChains, setUsers, setUpdatedAt, setError],
   )
 
-  usePolling(load, request, boardQueueRoutePolicy(pathname).intervalMs)
+  usePolling(load, request, boardQueueRoutePolicy(pathname).intervalMs, {
+    enabled: !panelTransition,
+  })
 
   const allItems = useMemo(
     () => deriveBoardItems(servers, chains, users, panelTransition),
@@ -446,6 +452,7 @@ export function useBoardQueue(options?: BoardQueueOptions): {
   const items = useMemo(() => allItems.slice(0, MAX_ITEMS), [allItems])
 
   const refresh = useCallback(() => {
+    if (panelTransitionRef.current) return
     void load(false, undefined, true)
   }, [load])
 

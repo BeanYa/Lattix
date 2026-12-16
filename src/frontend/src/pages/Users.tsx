@@ -78,6 +78,7 @@ export default function Users() {
   )
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
   const [deleting, setDeleting] = useState<number | null>(null)
   const [toggling, setToggling] = useState<number | null>(null)
 
@@ -130,11 +131,11 @@ export default function Users() {
         setChains(nextChains)
         setRuleCategories(nextCategories)
         setTemplates(nextTemplates)
-        setError('')
+        setLoadError('')
         return true
       } catch (err) {
         if (signal?.aborted || request !== loadRequest.current) return true
-        setError(errorMessage(err))
+        setLoadError(errorMessage(err))
         return false
       } finally {
         if (!signal?.aborted && request === loadRequest.current) setLoading(false)
@@ -394,7 +395,16 @@ export default function Users() {
         }
       />
 
-      {error && <Notice tone="danger">{error}</Notice>}
+      {loadError && (
+        <Notice tone="danger" title="加载失败">
+          {loadError}
+        </Notice>
+      )}
+      {error && (
+        <Notice tone="danger" title="操作失败">
+          {error}
+        </Notice>
+      )}
 
       <Tabs
         value={usersTab}

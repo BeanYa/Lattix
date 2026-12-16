@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { Chain, Server } from '@/lib/types'
+import type { Chain, PanelLifecycleSnapshot, Server } from '@/lib/types'
 import { boardQueueRoutePolicy, deriveBoardItems } from './board-queue'
 import { useBoardQueueContext } from './board-queue-context'
 import { BoardQueueProvider } from './board-queue-provider'
@@ -59,31 +59,43 @@ describe('board-queue derivation', () => {
     expect(transient.every((item) => item.reason.includes('暂缓判定'))).toBe(true)
   })
 
-  it('reduces polling pressure on unrelated routes', () => {
-    expect(boardQueueRoutePolicy('/board')).toEqual({ fullRefresh: true, intervalMs: 30_000 })
+  it('reduces polling pressure on unrelated routes while keeping chains for the global badge', () => {
+    expect(boardQueueRoutePolicy('/board')).toEqual({
+      fetchChains: true,
+      fetchUsers: true,
+      intervalMs: 30_000,
+    })
     expect(boardQueueRoutePolicy('/network/servers')).toEqual({
-      fullRefresh: true,
+      fetchChains: true,
+      fetchUsers: true,
       intervalMs: 30_000,
     })
     expect(boardQueueRoutePolicy('/access/users')).toEqual({
-      fullRefresh: true,
+      fetchChains: true,
+      fetchUsers: true,
       intervalMs: 30_000,
     })
     expect(boardQueueRoutePolicy('/settings/system')).toEqual({
-      fullRefresh: false,
+      fetchChains: true,
+      fetchUsers: false,
       intervalMs: 60_000,
     })
     expect(boardQueueRoutePolicy('/run/logs/operations')).toEqual({
-      fullRefresh: false,
+      fetchChains: true,
+      fetchUsers: false,
       intervalMs: 60_000,
     })
   })
 })
 
 function QueueProbe() {
-  const { loading, summary } = useBoardQueueContext()
+  const { loading, summary, counts } = useBoardQueueContext()
   return (
-    <span data-testid="queue">{`${loading ? 'loading' : 'ready'}:${summary.serversTotal}`}</span>
+    <span
+      data-testid="queue"
+      data-critical={counts.critical}
+      data-warning={counts.warning}
+    >{`${loading ? 'loading' : 'ready'}:${summary.serversTotal}`}</span>
   )
 }
 
@@ -140,7 +152,7 @@ async function advance(ms: number) {
 }
 
 describe('BoardQueueProvider route-aware polling', () => {
-  it('loads full data once but only refreshes servers every 60s on Settings/Logs', async () => {
+  it('refreshes servers and chains every 60s on Settings/Logs (skips users) and refills on console', async () => {
     const calls = { servers: 0, chains: 0, users: 0 }
     vi.stubGlobal('fetch', async (input: string) => {
       const path = new URL(input, 'http://localhost').pathname
@@ -150,7 +162,7 @@ describe('BoardQueueProvider route-aware polling', () => {
       }
       if (path === '/api/chain/list') {
         calls.chains += 1
-        return envelope([])
+        return envelope([failedChain()])
       }
       if (path === '/api/user/list') {
         calls.users += 1
@@ -160,13 +172,25 @@ describe('BoardQueueProvider route-aware polling', () => {
     })
 
     await renderQueue({ pathname: '/settings/system' })
-    expect(calls).toEqual({ servers: 1, chains: 1, users: 1 })
+    expect(calls).toEqual({ servers: 1, chains: 1, users: 0 })
     expect(host.textContent).toContain('ready:1')
+    expect(host.querySelector('[data-testid="queue"]')?.getAttribute('data-critical')).toBe('2')
 
     await advance(59_999)
-    expect(calls).toEqual({ servers: 1, chains: 1, users: 1 })
+    expect(calls).toEqual({ servers: 1, chains: 1, users: 0 })
     await advance(1)
-    expect(calls).toEqual({ servers: 2, chains: 1, users: 1 })
+    expect(calls).toEqual({ servers: 2, chains: 2, users: 0 })
+
+    // 切回控制台视角时立即全量刷新（补上 users）。
+    await act(async () => {
+      root.render(
+        <BoardQueueProvider pathname="/board">
+          <QueueProbe />
+        </BoardQueueProvider>,
+      )
+    })
+    await flush()
+    expect(calls).toEqual({ servers: 3, chains: 3, users: 1 })
   })
 
   it('refreshes the full queue every 30s on console/network routes', async () => {
@@ -218,6 +242,7 @@ describe('BoardQueueProvider route-aware polling', () => {
 
     await renderQueue({ pathname: '/board', panelTransition: true })
     expect(calls).toEqual({ servers: 0, chains: 0, users: 0 })
+    expect(host.textContent).toContain('loading')
 
     await act(async () => {
       root.render(
@@ -228,5 +253,47 @@ describe('BoardQueueProvider route-aware polling', () => {
     })
     await flush()
     expect(calls).toEqual({ servers: 1, chains: 1, users: 1 })
+    expect(host.textContent).toContain('ready:0')
+  })
+
+  it('does not freeze polling or downgrade alerts once the panel is truly OFFLINE', async () => {
+    const calls = { servers: 0, chains: 0, users: 0 }
+    vi.stubGlobal('fetch', async (input: string) => {
+      const path = new URL(input, 'http://localhost').pathname
+      if (path === '/api/server/list') {
+        calls.servers += 1
+        return envelope([offlineServer()])
+      }
+      if (path === '/api/chain/list') {
+        calls.chains += 1
+        return envelope([failedChain()])
+      }
+      if (path === '/api/user/list') {
+        calls.users += 1
+        return envelope([])
+      }
+      throw new Error(`unexpected request: ${path}`)
+    })
+    const updatingSnapshot = {
+      panel_instance_id: 'test-panel',
+      state: 'updating',
+      epoch: 'epoch-1',
+      revision: 1,
+      entered_at: '2026-10-26T00:00:00Z',
+    } as PanelLifecycleSnapshot
+
+    await renderQueue({
+      pathname: '/settings/system',
+      panelState: updatingSnapshot,
+      panelConnection: 'offline',
+    })
+    expect(calls).toEqual({ servers: 1, chains: 1, users: 0 })
+    expect(host.textContent).toContain('ready:1')
+    const probe = host.querySelector('[data-testid="queue"]')
+    expect(probe?.getAttribute('data-critical')).toBe('2')
+    expect(probe?.getAttribute('data-warning')).toBe('0')
+
+    await advance(60_000)
+    expect(calls).toEqual({ servers: 2, chains: 2, users: 0 })
   })
 })

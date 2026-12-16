@@ -71,6 +71,7 @@ export function usePolling(
       if (stopped) return
       if (isDocumentHidden()) {
         clearTimer()
+        pendingImmediate = false
         return
       }
       if (inFlight) {
@@ -106,6 +107,7 @@ export function usePolling(
       if (stopped) return
       if (isDocumentHidden()) {
         clearTimer()
+        pendingImmediate = false
         return
       }
       if (inFlight) {

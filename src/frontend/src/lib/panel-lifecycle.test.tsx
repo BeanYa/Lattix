@@ -124,7 +124,7 @@ describe('panel lifecycle failure grace', () => {
     expect(panelLifecycleSuccess(activeSnapshot).connection).toBe('live')
   })
 
-  it('treats panel updating/startup and reconnecting/offline as transient windows', () => {
+  it('treats updating/startup and bounded reconnecting as transient, but never real offline', () => {
     expect(isPanelTransitionWindow({ snapshot: activeSnapshot, connection: 'live' })).toBe(false)
     expect(
       isPanelTransitionWindow({
@@ -141,7 +141,14 @@ describe('panel lifecycle failure grace', () => {
     expect(isPanelTransitionWindow({ snapshot: activeSnapshot, connection: 'reconnecting' })).toBe(
       true,
     )
-    expect(isPanelTransitionWindow({ snapshot: activeSnapshot, connection: 'offline' })).toBe(true)
+    expect(isPanelTransitionWindow({ snapshot: activeSnapshot, connection: 'offline' })).toBe(false)
+    // 上次快照仍是 updating 时也必须以真实 offline 为准，不能永久冻结/降级。
+    expect(
+      isPanelTransitionWindow({
+        snapshot: { ...activeSnapshot, state: 'updating' },
+        connection: 'offline',
+      }),
+    ).toBe(false)
   })
 
   it('polls with grace: transient failures show reconnecting, third failure turns OFFLINE', async () => {

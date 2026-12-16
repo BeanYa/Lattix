@@ -13,6 +13,7 @@ const h = vi.hoisted(() => {
   let refCursor = 0
   let effectCursor = 0
   let pollingArmed = true
+  let pollingLoad: ((silent?: boolean, signal?: AbortSignal) => Promise<unknown>) | null = null
   const overview = {
     today: { up: 11, down: 22 },
     today_prev: { up: 1, down: 2 },
@@ -41,7 +42,9 @@ const h = vi.hoisted(() => {
       refs.length = 0
       effects.length = 0
       pollingArmed = true
+      pollingLoad = null
     },
+    runPolling: (silent: boolean, signal?: AbortSignal) => pollingLoad?.(silent, signal),
     useState: (init: unknown) => {
       const i = stateCursor++
       if (i >= states.length) {
@@ -79,7 +82,8 @@ const h = vi.hoisted(() => {
     },
     // 真实 usePolling 挂载即全量 load 一次（非 silent）后 60s 定时静默刷新；
     // node 环境无 window 定时器，mock 为仅挂载触发一次。
-    usePolling: (load: (silent?: boolean, signal?: AbortSignal) => Promise<void>) => {
+    usePolling: (load: (silent?: boolean, signal?: AbortSignal) => Promise<unknown>) => {
+      pollingLoad = load
       if (!pollingArmed) return
       pollingArmed = false
       void load(false)
@@ -216,6 +220,29 @@ describe('useTrafficStats', () => {
     })
     expect(h.statsTrafficOverview).not.toHaveBeenCalled()
     expect(t.controller.points).toEqual(h.points)
+  })
+
+  it('overview/errors 请求透传 signal 与 display：静默轮询不触发 AppShell 加载条', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW)
+    const t = setup()
+    await t.settle()
+    expect(h.statsTrafficOverview).toHaveBeenCalledWith(
+      expect.objectContaining({ display: 'foreground', signal: undefined }),
+    )
+    h.statsTrafficOverview.mockClear()
+    h.statsErrorsSummary.mockClear()
+
+    const controller = new AbortController()
+    const result = await h.runPolling(true, controller.signal)
+    expect(result).toBe(true)
+    expect(h.statsTrafficOverview).toHaveBeenCalledWith(
+      expect.objectContaining({ display: 'silent', signal: controller.signal }),
+    )
+    expect(h.statsErrorsSummary).toHaveBeenCalledWith(
+      expect.objectContaining({ display: 'silent', signal: controller.signal }),
+    )
+    // 保持状态引用，避免未使用变量告警；后端错误计数未变化时 setErrors 跳过重渲染。
+    expect(t.controller.errors).toEqual({ today_error_count: 3 })
   })
 
   it('wire 契约：series 查询 from/to 为 Unix 秒（Math.floor(ms/1000)，防毫秒回归）', async () => {
