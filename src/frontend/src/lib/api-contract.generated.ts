@@ -68,6 +68,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * @description 服务端事件流（SSE，text/event-stream）：登录后建立长连接，连接建立立即发送
+         *     当前资源版本快照事件 `snapshot`（data 为各资源域版本号映射），随后资源域
+         *     变更时推送精简 `version` 事件（data 仅 {"topic": "...", "version": N}），
+         *     每 25 秒发送 `: keepalive` 注释心跳防反代断连；绕过 gzip 压缩实时 flush。
+         */
+        get: operations["eventsStream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/server/list": {
         parameters: {
             query?: never;
@@ -75,6 +97,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @description 高频只读列表：响应携带基于 data 计算的弱 ETag；请求头 If-None-Match 命中时
+         *     返回 304 Not Modified 空响应体（与 gzip 压缩兼容）。
+         */
         get: operations["serverList"];
         put?: never;
         post?: never;
@@ -2595,6 +2621,27 @@ export interface operations {
             default: components["responses"]["ProtocolErrorResponse"];
         };
     };
+    eventsStream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE stream of resource version events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
     serverList: {
         parameters: {
             query?: never;
@@ -2605,6 +2652,13 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["RPCResponse"];
+            /** @description Not Modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             default: components["responses"]["ProtocolErrorResponse"];
         };
     };
@@ -4653,6 +4707,7 @@ export const rpcOperations = {
   authLogout: { method: 'POST', path: '/api/auth/logout' },
   authMe: { method: 'GET', path: '/api/auth/me' },
   dashboardGet: { method: 'GET', path: '/api/dashboard/get' },
+  eventsStream: { method: 'GET', path: '/api/events' },
   serverList: { method: 'GET', path: '/api/server/list' },
   serverListMetricSamples: { method: 'GET', path: '/api/server/list-metric-samples' },
   serverGetMetricHistory: { method: 'GET', path: '/api/server/get-metric-history' },

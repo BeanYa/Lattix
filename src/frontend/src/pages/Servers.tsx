@@ -249,7 +249,7 @@ export default function Servers() {
     [],
   )
 
-  usePolling(load, serverListRequest)
+  usePolling(load, serverListRequest, 5000, { topics: ['servers'] })
 
   useEffect(() => {
     loadProviders()

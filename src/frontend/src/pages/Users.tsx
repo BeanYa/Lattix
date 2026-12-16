@@ -144,7 +144,7 @@ export default function Users() {
     [setUsers, setChains, setRuleCategories, setTemplates],
   )
 
-  usePolling(load, loadRequest)
+  usePolling(load, loadRequest, 5000, { topics: ['users', 'chains', 'stats'] })
 
   const createForm = useCreateUserForm({ onSaved: load, showOperation })
   const subSettings = useUserSubSettings({ onSaved: load, showOperation })

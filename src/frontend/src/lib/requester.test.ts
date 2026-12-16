@@ -418,3 +418,124 @@ describe('Requester', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 })
+
+describe('Requester ETag caching', () => {
+  it('attaches If-None-Match and reuses the cached data reference on 304', async () => {
+    const data = { servers: [{ id: 1 }, { id: 2 }] }
+    const fetchMock = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => {
+      if (fetchMock.mock.calls.length === 1) {
+        return Promise.resolve(
+          new Response(JSON.stringify(envelope('OK', data)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', ETag: 'W/"v1"' },
+          }),
+        )
+      }
+      return Promise.resolve(new Response(null, { status: 304, headers: { ETag: 'W/"v1"' } }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = new Requester()
+    const events: RequestLifecycleEvent[] = []
+    client.subscribe((event) => events.push(event))
+
+    const first = await client.get<typeof data>('/api/server/list', undefined, {
+      etag: true,
+      traceId: TRACE_ID,
+    })
+    expect(first).toEqual(data)
+    const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
+    expect(firstHeaders['If-None-Match']).toBeUndefined()
+    expect(fetchMock.mock.calls[0]?.[1]?.cache).toBe('no-store')
+
+    const second = await client.get<typeof data>('/api/server/list', undefined, {
+      etag: true,
+      traceId: TRACE_ID,
+    })
+    expect(second).toBe(first)
+    const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>
+    expect(secondHeaders['If-None-Match']).toBe('W/"v1"')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(events.filter((event) => event.phase === 'finish')).toHaveLength(2)
+    expect(events.every((event) => event.error === undefined)).toBe(true)
+  })
+
+  it('updates the cached ETag and data when the server returns a new 200', async () => {
+    const firstData = { count: 1 }
+    const secondData = { count: 2 }
+    const fetchMock = vi
+      .fn((_input: RequestInfo | URL, _init?: RequestInit) => Promise.resolve(new Response('')))
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(envelope('OK', firstData)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', ETag: 'W/"v1"' },
+          }),
+        ),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(envelope('OK', secondData)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', ETag: 'W/"v2"' },
+          }),
+        ),
+      )
+      .mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 304 })))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = new Requester()
+    const first = await client.get<{ count: number }>('/api/user/list', undefined, { etag: true })
+    const second = await client.get<{ count: number }>('/api/user/list', undefined, { etag: true })
+    expect(first).toEqual(firstData)
+    expect(second).toEqual(secondData)
+    expect(second).not.toBe(first)
+
+    const third = await client.get<{ count: number }>('/api/user/list', undefined, { etag: true })
+    expect(third).toBe(second)
+    const thirdHeaders = fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>
+    expect(thirdHeaders['If-None-Match']).toBe('W/"v2"')
+  })
+
+  it('only sends conditional headers for etag-capable requests and clears on logout', async () => {
+    const fetchMock = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) =>
+      Promise.resolve(
+        new Response(JSON.stringify(envelope('OK', { items: [] })), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"v1"' },
+        }),
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const client = new Requester()
+    await client.get('/api/server/list', undefined, { etag: true })
+
+    await client.get('/api/server/list')
+    const plainHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>
+    expect(plainHeaders['If-None-Match']).toBeUndefined()
+
+    await client.get('/api/server/list', undefined, { etag: true })
+    const cachedHeaders = fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>
+    expect(cachedHeaders['If-None-Match']).toBe('W/"v1"')
+
+    client.clearETagCache()
+    await client.get('/api/server/list', undefined, { etag: true })
+    const clearedHeaders = fetchMock.mock.calls[3]?.[1]?.headers as Record<string, string>
+    expect(clearedHeaders['If-None-Match']).toBeUndefined()
+  })
+
+  it('reports a protocol error when receiving 304 without a local cache entry', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 304 })))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const error = await new Requester()
+      .get('/api/server/list', undefined, { etag: true })
+      .catch((reason: unknown) => reason)
+    expect(error).toBeInstanceOf(RequestError)
+    expect(error).toMatchObject({
+      kind: 'protocol',
+      code: 'HTTP_304',
+      httpStatus: 304,
+    })
+  })
+})
