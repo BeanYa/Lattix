@@ -344,11 +344,11 @@ func TestThreeHopChainPartialFailureRollsBackToLKG(t *testing.T) {
 	if err := json.Unmarshal(restoreCmd.Data, &restorePayload); err != nil {
 		t.Fatal(err)
 	}
-	if restorePayload.NodeID != f.nodeID || restorePayload.Config.Port == newPort {
-		t.Fatalf("restore service payload = %+v（必须恢复旧配置）", restorePayload)
+	if restorePayload.NodeID != f.nodeID || restorePayload.Config.Port != 4433 {
+		t.Fatalf("restore service payload = %+v（必须恢复旧配置并固定旧 realized 端口 4433）", restorePayload)
 	}
-	if !bytes.Equal(restoreCmd.Data, f.oldService) {
-		t.Fatalf("restore payload mismatch:\n got %s\nwant %s", restoreCmd.Data, f.oldService)
+	if bytes.Equal(restoreCmd.Data, f.oldService) {
+		t.Fatalf("restore payload must be rebuilt from published snapshot, not copied from stale command: %s", restoreCmd.Data)
 	}
 	// 受影响节点/跳 realized 状态复位：node 置 failed 供 RetryChain 重新 apply；
 	// 新 revision 已写回的 portal 回执字段清零，避免重试跳过 portal。
@@ -525,7 +525,8 @@ func TestSharedEntryEndpointFailureRollsBackAndRestoresLKG(t *testing.T) {
 	}
 	state, err := st.ChainRollbackByRevision(ctx, newRev.ID)
 	if err != nil || state.TargetRevisionID != oldRev.ID || state.EndpointID != oldEndpoint.ID ||
-		state.Status != store.RollbackStatusCompleted {
+		state.Status != store.RollbackStatusCompleted ||
+		len(state.CleanupEndpointIDs) != 1 || state.CleanupEndpointIDs[0] != newEndpoint.ID {
 		t.Fatalf("endpoint rollback state = %+v, %v", state, err)
 	}
 	// 旧已发布端点被重新 reconcile（恢复 LKG 路由），且不发布新 revision。
@@ -538,9 +539,24 @@ func TestSharedEntryEndpointFailureRollsBackAndRestoresLKG(t *testing.T) {
 	if err := json.Unmarshal(restoreCmd.Data, &restorePayload); err != nil || restorePayload.EndpointID != oldEndpoint.ID {
 		t.Fatalf("expected old endpoint restore apply, got %+v (%v)", restorePayload, err)
 	}
+	// 失败 revision 新增且无其他引用的端点下线清理：保留 failed 状态/错误（不覆盖失败
+	// 原因）并入队 remove_shared_endpoint；保留行供 RetryChain 重新下发；失败 revision
+	// 不再参与 staged 路由集合。
 	newEndpointAfter, err := st.SharedEndpointByID(ctx, newEndpoint.ID)
-	if err != nil || newEndpointAfter.Status != store.EndpointStatusFailed {
+	if err != nil || newEndpointAfter.Status != store.EndpointStatusFailed || newEndpointAfter.Error != "entry bind failed" ||
+		len(newEndpointAfter.RealizedConfig) != 0 {
 		t.Fatalf("new endpoint after rollback = %+v, %v", newEndpointAfter, err)
+	}
+	removeCmds, err := st.CommandsByType(ctx, shared.TypeRemoveSharedEndpoint)
+	if err != nil || len(removeCmds) != 1 {
+		t.Fatalf("cleanup remove_shared_endpoint commands = %+v, %v", removeCmds, err)
+	}
+	var removePayload shared.RemoveSharedEndpointPayload
+	if err := json.Unmarshal(removeCmds[0].Data, &removePayload); err != nil || removePayload.EndpointID != newEndpoint.ID {
+		t.Fatalf("remove_shared_endpoint payload = %+v (%v)", removePayload, err)
+	}
+	if staged, err := st.StagedEntryEndpointRevisions(ctx, newEndpoint.ID); err != nil || len(staged) != 0 {
+		t.Fatalf("failed revision must be excluded from staged endpoints: %+v, %v", staged, err)
 	}
 	// RetryChain 重新下发新端点部署命令。
 	if err := d.RetryChain(ctx, deployment.ChainID); err != nil {

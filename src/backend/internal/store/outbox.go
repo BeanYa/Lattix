@@ -21,8 +21,10 @@ import (
 // 表/索引只在 migrations.go 中幂等创建，绝不写进迁移前执行的 Schema（旧库升级时
 // 依赖新表的语句必须先确保表存在）。
 const (
-	OutboxStatusPending = "pending"
-	OutboxStatusDone    = "done"
+	OutboxStatusPending   = "pending"
+	OutboxStatusDone      = "done"
+	OutboxStatusDead      = "dead"
+	OutboxStatusAbandoned = "abandoned"
 
 	OutboxKindChainPublished    = "chain_published"
 	OutboxKindEndpointPublished = "endpoint_published"
@@ -92,6 +94,8 @@ func migrateChainRollbackTable(tx sqlTx) error {
 		restored_pieces    TEXT    NOT NULL DEFAULT '[]',
 		reset_pieces       TEXT    NOT NULL DEFAULT '[]',
 		endpoint_id        INTEGER NOT NULL DEFAULT 0,
+		service_endpoint_id INTEGER NOT NULL DEFAULT 0,
+		cleanup_endpoint_ids TEXT  NOT NULL DEFAULT '[]',
 		error              TEXT    NOT NULL DEFAULT '',
 		updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`); err != nil {
@@ -262,6 +266,38 @@ func (s *Store) RetryPublishOutbox(ctx context.Context, id int64, attempts int, 
 		errMsg, availableAt.UTC().Format(sqliteTimestampLayout), id, OutboxStatusPending, attempts)
 	if err != nil {
 		return false, fmt.Errorf("retry publish outbox %d: %w", id, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// DeadPublishOutbox 将超过最大尝试次数的 pending 条目转入终态 dead：
+// 终态条目不会被 Due/Pending 查询、Complete 或 Retry 复活（CAS attempts 防并发）。
+func (s *Store) DeadPublishOutbox(ctx context.Context, id int64, attempts int, errMsg string) (bool, error) {
+	result, err := s.conn.ExecContext(ctx,
+		`UPDATE publish_outbox SET status=?, attempts=attempts+1, last_error=?,
+		 updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND attempts=?`,
+		OutboxStatusDead, errMsg, id, OutboxStatusPending, attempts)
+	if err != nil {
+		return false, fmt.Errorf("dead publish outbox %d: %w", id, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// AbandonPublishOutbox 将 pending 条目转入终态 abandoned（目标已失效/被取代的隔离路径）。
+func (s *Store) AbandonPublishOutbox(ctx context.Context, id int64, reason string) (bool, error) {
+	result, err := s.conn.ExecContext(ctx,
+		`UPDATE publish_outbox SET status=?, last_error=?, updated_at=CURRENT_TIMESTAMP
+		 WHERE id=? AND status=?`, OutboxStatusAbandoned, reason, id, OutboxStatusPending)
+	if err != nil {
+		return false, fmt.Errorf("abandon publish outbox %d: %w", id, err)
 	}
 	n, err := result.RowsAffected()
 	if err != nil {

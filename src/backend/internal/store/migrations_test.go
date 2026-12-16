@@ -755,7 +755,8 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 		"available_at", "last_error", "created_at", "updated_at", "done_at")
 	assertColumns(t, st.db, "chain_revision_rollbacks",
 		"revision_id", "target_revision_id", "status", "reason",
-		"dirty_pieces", "restored_pieces", "reset_pieces", "endpoint_id", "error", "updated_at")
+		"dirty_pieces", "restored_pieces", "reset_pieces", "endpoint_id",
+		"service_endpoint_id", "cleanup_endpoint_ids", "error", "updated_at")
 	for _, index := range []string{
 		"idx_publish_outbox_status_available",
 		"idx_publish_outbox_kind_target",

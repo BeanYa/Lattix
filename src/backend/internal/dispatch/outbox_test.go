@@ -133,6 +133,13 @@ func TestPublishOutboxCrashRecoveryOnRestart(t *testing.T) {
 	if err != nil || len(cmdsAfter) != len(cmds) {
 		t.Fatalf("second outbox pass duplicated endpoint command: %d -> %d (%v)", len(cmds), len(cmdsAfter), err)
 	}
+	// 关停：取消 Options.Context 后 worker 应能及时退出（WaitPublishOutbox）。
+	cancel()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelWait()
+	if err := d.WaitPublishOutbox(waitCtx); err != nil {
+		t.Fatalf("outbox worker did not stop on shutdown: %v", err)
+	}
 }
 
 func TestPublishOutboxFailureBackoffAndRetry(t *testing.T) {
@@ -197,5 +204,272 @@ func TestPublishOutboxFailureBackoffAndRetry(t *testing.T) {
 	pending, err = st.PublishOutboxPending(ctx, 10)
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("outbox pending after success = %+v, %v", pending, err)
+	}
+}
+
+// TestNormalPublishCompletesOutboxSynchronously 覆盖 P2-2：第二次及以后正常发布在
+// cleanup 任务入队成功后同步完成 cleanup_published outbox，正常路径 outbox 不残留。
+func TestNormalPublishCompletesOutboxSynchronously(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "exit", Address: "exit.example.com", BootstrapToken: "tok",
+		MachineType: store.MachineTypeDirect, CountryCode: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := json.RawMessage(`{"protocol":"vless","template":{}}`)
+	deployment, err := st.CreateInitialChainDeployment(ctx, store.InitialChainDeployment{
+		Name: "single", ServiceServerID: serverID, ServiceProtocol: shared.ProtocolVLESS,
+		ServiceConfig: config, ServiceUUID: "svc-single", TrafficMultiplierMilli: 1000,
+		Hops: []store.InitialChainHop{{ServerID: serverID, Role: store.HopRoleExit, Transport: "direct", ForwardPort: 443}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &fakeRequester{online: map[int64]bool{serverID: true}}
+	d := New(st, req, Options{}, Events{OnChainPublished: func(context.Context, int64) error { return nil }})
+	if err := d.StartChain(ctx, deployment.ChainID); err != nil {
+		t.Fatal(err)
+	}
+	respondPendingCommand(t, st, d, serverID, shared.TypeApplyNode, shared.CodeOK, "", shared.ApplyResultPayload{
+		NodeID: deployment.NodeID, RealizedConfig: &shared.RealizedConfig{Port: 443, PublicKey: "pk"},
+	})
+	if pending, err := st.PublishOutboxPending(ctx, 100); err != nil || len(pending) != 0 {
+		t.Fatalf("first publish left pending outbox: %+v, %v", pending, err)
+	}
+	oldRev, err := st.PublishedChainRevision(ctx, deployment.ChainID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := oldRev.Snapshot
+	snapshot.Name = "single-v2"
+	rev2, err := st.CreateChainRevision(ctx, deployment.ChainID, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hops, _ := st.ChainHops(ctx, deployment.ChainID)
+	node, _ := st.NodeByID(ctx, deployment.NodeID)
+	d.publishDesiredRevision(ctx, deployment.ChainID, hops, node)
+	chain, _ := st.ChainByID(ctx, deployment.ChainID)
+	if chain.Status != store.ChainStatusActive || chain.PublishedRevisionID != rev2.ID {
+		t.Fatalf("second publish chain = %+v", chain)
+	}
+	if pending, err := st.PublishOutboxPending(ctx, 100); err != nil || len(pending) != 0 {
+		t.Fatalf("normal second publish left pending outbox (cleanup not completed): %+v, %v", pending, err)
+	}
+}
+
+// TestPublishOutboxEndpointActionsAndDedupe 覆盖 P2-3：endpoint_reconcile outbox 区分
+// reconcile 与 cleanup_old；旧越界端点被删除并下发 remove_shared_endpoint，重复消费
+// 借助 HasPendingApplySharedEndpoint 去重不再重复入队 apply。
+func TestPublishOutboxEndpointActionsAndDedupe(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldServer, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "nat-old", Address: "nat.example.com", BootstrapToken: "tok-old",
+		MachineType:  store.MachineTypeNAT,
+		AllowedPorts: `[{"pub_start":20000,"pub_end":20009,"listen_start":30000,"listen_end":30009}]`,
+		CountryCode:  "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newServer, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "entry-new", Address: "new.example.com", BootstrapToken: "tok-new",
+		MachineType: store.MachineTypeDirect, CountryCode: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConfig := json.RawMessage(`{"protocol":"vless","port":40000,"template":{}}`)
+	oldEndpoint, _, err := st.EnsureSharedEndpoint(ctx, oldServer, shared.ProtocolVLESS, 40000, "profile-old", oldConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newConfig := json.RawMessage(`{"protocol":"vless","port":443,"template":{}}`)
+	newEndpoint, _, err := st.EnsureSharedEndpoint(ctx, newServer, shared.ProtocolVLESS, 443, "profile-new", newConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainID, err := st.InsertChain(ctx, "chain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hopID, err := st.InsertChainHop(ctx, chainID, 0, oldServer, store.HopRoleExit, 0, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev1, err := st.CreateChainRevision(ctx, chainID, store.ChainRevisionSnapshot{
+		Name: "chain", ServiceConfig: oldConfig, EndpointID: oldEndpoint.ID,
+		TrafficMultiplierMilli: 1000,
+		Hops:                   []store.ChainRevisionHop{{HopID: hopID, ServerID: oldServer, Role: store.HopRoleExit}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PublishChainRevision(ctx, rev1.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	// 清理 rev1 发布产生的 outbox，聚焦 rev2 的端点动作。
+	pending, err := st.PublishOutboxPending(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range pending {
+		if err := st.CompletePublishOutbox(ctx, entry.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rev2, err := st.CreateChainRevision(ctx, chainID, store.ChainRevisionSnapshot{
+		Name: "chain-v2", ServiceConfig: newConfig, EndpointID: newEndpoint.ID,
+		TrafficMultiplierMilli: 1000,
+		Hops:                   []store.ChainRevisionHop{{HopID: hopID, ServerID: newServer, Role: store.HopRoleExit}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PublishChainRevision(ctx, rev2.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = st.PublishOutboxPending(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := map[int64]string{}
+	var outboxIDs []int64
+	for _, entry := range pending {
+		outboxIDs = append(outboxIDs, entry.ID)
+		if entry.Kind != store.OutboxKindEndpointReconcile {
+			continue
+		}
+		var payload struct {
+			Action string `json:"action"`
+		}
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		actions[entry.TargetID] = payload.Action
+	}
+	if actions[oldEndpoint.ID] != "cleanup_old" || actions[newEndpoint.ID] != "reconcile" {
+		t.Fatalf("endpoint outbox actions = %+v, want old=cleanup_old new=reconcile", actions)
+	}
+	req := &fakeRequester{online: map[int64]bool{oldServer: true, newServer: true}}
+	d := New(st, req, Options{}, Events{})
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SharedEndpointByID(ctx, oldEndpoint.ID); err == nil {
+		t.Fatal("cleanup_old action did not delete replaced out-of-range endpoint")
+	}
+	removeCmds, err := st.CommandsByType(ctx, shared.TypeRemoveSharedEndpoint)
+	if err != nil || len(removeCmds) != 1 {
+		t.Fatalf("remove_shared_endpoint commands = %+v, %v", removeCmds, err)
+	}
+	var removePayload shared.RemoveSharedEndpointPayload
+	if err := json.Unmarshal(removeCmds[0].Data, &removePayload); err != nil || removePayload.EndpointID != oldEndpoint.ID {
+		t.Fatalf("remove_shared_endpoint payload = %+v (%v)", removePayload, err)
+	}
+	applyCmds, err := st.CommandsByType(ctx, shared.TypeApplySharedEndpoint)
+	if err != nil || len(applyCmds) != 1 {
+		t.Fatalf("new endpoint apply commands = %+v, %v", applyCmds, err)
+	}
+	var applyPayload shared.ApplySharedEndpointPayload
+	if err := json.Unmarshal(applyCmds[0].Data, &applyPayload); err != nil || applyPayload.EndpointID != newEndpoint.ID {
+		t.Fatalf("new endpoint apply payload = %+v (%v)", applyPayload, err)
+	}
+	_ = outboxIDs
+	// 模拟 handler 成功但 Complete 前崩溃后重复消费：同 event_key 重置 pending，
+	// HasPendingApplySharedEndpoint 单飞去重，不得重复入队 apply 命令。
+	if err := st.EnqueuePublishOutbox(ctx, "test:endpoint:dedupe", store.OutboxKindEndpointReconcile,
+		newEndpoint.ID, map[string]any{"action": "reconcile"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	applyAfter, err := st.CommandsByType(ctx, shared.TypeApplySharedEndpoint)
+	if err != nil || len(applyAfter) != len(applyCmds) {
+		t.Fatalf("duplicate endpoint outbox consumption enqueued extra apply: %d -> %d (%v)",
+			len(applyCmds), len(applyAfter), err)
+	}
+	if pending, err := st.PublishOutboxPending(ctx, 100); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after dedupe = %+v, %v", pending, err)
+	}
+}
+
+// TestPublishOutboxMaxAttemptsDeadLetter 覆盖 P2-4：超过最大尝试次数的 outbox 条目
+// 转入 dead 终态隔离，不再热重试或复活。
+func TestPublishOutboxMaxAttemptsDeadLetter(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	origMax, origBase := publishOutboxMaxAttempts, publishOutboxRetryBase
+	publishOutboxMaxAttempts = 2
+	publishOutboxRetryBase = time.Hour
+	defer func() {
+		publishOutboxMaxAttempts, publishOutboxRetryBase = origMax, origBase
+	}()
+	if err := st.EnqueuePublishOutbox(ctx, "dead:outbox", store.OutboxKindChainPublished, 77, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := st.PublishOutboxPending(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v, %v", pending, err)
+	}
+	entryID := pending[0].ID
+	var mu sync.Mutex
+	calls := 0
+	d := New(st, &fakeRequester{online: map[int64]bool{}}, Options{}, Events{
+		OnChainPublished: func(context.Context, int64) error {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return context.DeadlineExceeded
+		},
+	})
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := st.PublishOutboxPending(ctx, 10); len(pending) != 1 || pending[0].Attempts != 1 {
+		t.Fatalf("after first failure pending = %+v", pending)
+	}
+	if err := st.ResetPublishOutboxBackoff(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := st.PublishOutboxEntryByID(ctx, entryID)
+	if err != nil || entry.Status != store.OutboxStatusDead || entry.Attempts != 2 || entry.LastError == "" {
+		t.Fatalf("dead outbox entry = %+v, %v", entry, err)
+	}
+	if pending, err := st.PublishOutboxPending(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("dead outbox still pending: %+v, %v", pending, err)
+	}
+	// 再次处理不会调用 handler，也不会复活 dead 条目。
+	if err := st.ResetPublishOutboxBackoff(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("dead outbox handler called %d times, want 2", gotCalls)
 	}
 }

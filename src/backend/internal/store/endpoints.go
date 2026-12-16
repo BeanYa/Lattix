@@ -786,7 +786,9 @@ func (s *Store) StagedEntryEndpointRevisions(ctx context.Context, endpointID int
 	rows, err := s.conn.QueryContext(ctx, `SELECT r.id,r.chain_id,r.revision_no,r.status,r.forced,r.snapshot,r.error,r.created_at,r.published_at
 		FROM chains c JOIN chain_revisions r ON r.id=c.desired_revision_id
 		WHERE c.status IN (?, ?, ?, ?) AND json_extract(r.snapshot,'$.entry_endpoint_staged')=1
-		AND json_extract(r.snapshot,'$.endpoint_id')=?`, ChainStatusApplying, ChainStatusActiveUnconfirmed, ChainStatusActive, ChainStatusDegraded, endpointID)
+		AND json_extract(r.snapshot,'$.endpoint_id')=?
+		AND NOT EXISTS (SELECT 1 FROM chain_revision_rollbacks rb WHERE rb.revision_id=r.id)`,
+		ChainStatusApplying, ChainStatusActiveUnconfirmed, ChainStatusActive, ChainStatusDegraded, endpointID)
 	if err != nil {
 		return nil, err
 	}
@@ -809,6 +811,28 @@ func (s *Store) EndpointChainCount(ctx context.Context, endpointID int64) (int, 
 	err := s.conn.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM chains WHERE endpoint_id=? AND deleted_at IS NULL`, endpointID).Scan(&count)
 	return count, err
+}
+
+// SharedEndpointReferencedByOthers 报告端点是否仍被失败 revision 之外的链/修订引用
+// （回滚清理失败 revision 新增端点时区分「无其他引用 → 下线监听」与「共享 → reconcile 移除路由」）。
+func (s *Store) SharedEndpointReferencedByOthers(ctx context.Context, endpointID, excludeRevisionID int64) (bool, error) {
+	var refs int
+	err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains c
+		WHERE c.deleted_at IS NULL AND (
+			c.endpoint_id = ? OR c.service_endpoint_id = ?
+			OR EXISTS (
+				SELECT 1 FROM chain_revisions r WHERE r.id = c.published_revision_id
+				AND (json_extract(r.snapshot, '$.endpoint_id') = ? OR json_extract(r.snapshot, '$.service_endpoint_id') = ?)
+			)
+			OR EXISTS (
+				SELECT 1 FROM chain_revisions r WHERE r.id = c.desired_revision_id AND r.id <> ?
+				AND (json_extract(r.snapshot, '$.endpoint_id') = ? OR json_extract(r.snapshot, '$.service_endpoint_id') = ?)
+			)
+		)`, endpointID, endpointID, endpointID, endpointID, excludeRevisionID, endpointID, endpointID).Scan(&refs)
+	if err != nil {
+		return false, err
+	}
+	return refs > 0, nil
 }
 
 func (s *Store) SharedEndpointIDsForAssignments(assignments ...[]UserChainAssignment) []int64 {

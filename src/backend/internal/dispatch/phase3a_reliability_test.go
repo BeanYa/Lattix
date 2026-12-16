@@ -191,7 +191,7 @@ func TestStaleInFlightSlotReclaimsAndRequeuesTimedOutCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	requestID := shared.NewMessageID()
-	if _, err := st.EnqueueCommand(ctx, requestID, requestID, serverID, shared.TypeUpgradeAgent, json.RawMessage(`{}`)); err != nil {
+	if _, err := st.EnqueueCommand(ctx, requestID, requestID, serverID, shared.TypeApplyNode, json.RawMessage(`{"node_id":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	req := &fakeRequester{online: map[int64]bool{serverID: true}}

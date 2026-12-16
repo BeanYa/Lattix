@@ -2,11 +2,13 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"time"
 
+	"lattix/backend/internal/logging"
 	"lattix/backend/internal/store"
 )
 
@@ -23,6 +25,7 @@ var (
 	publishOutboxPollInterval = 5 * time.Second
 	publishOutboxRetryBase    = 2 * time.Second
 	publishOutboxRetryCap     = 5 * time.Minute
+	publishOutboxMaxAttempts  = 10
 )
 
 // ResumePublishOutbox 面板启动自愈入口：重置遗留退避时间，立即扫描未完成条目，
@@ -33,7 +36,9 @@ func (d *Dispatcher) ResumePublishOutbox(ctx context.Context) {
 	}
 	if d.opts.Context != nil && d.opts.Context.Done() != nil {
 		d.outboxOnce.Do(func() {
+			d.outboxWG.Add(1)
 			safeGo("dispatch.publish_outbox_worker", func() {
+				defer d.outboxWG.Done()
 				d.runPublishOutboxWorker(d.baseCtx())
 			})
 		})
@@ -49,6 +54,22 @@ func (d *Dispatcher) wakePublishOutbox() {
 	select {
 	case d.outboxWake <- struct{}{}:
 	default:
+	}
+}
+
+// WaitPublishOutbox 等待后台 outbox worker 退出（调用方先取消 Options.Context），
+// 供优雅关停短暂等待 worker 停止写库。
+func (d *Dispatcher) WaitPublishOutbox(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		d.outboxWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -84,13 +105,30 @@ func (d *Dispatcher) ProcessPublishOutboxOnce(ctx context.Context) error {
 				return err
 			}
 			if err := d.dispatchPublishOutboxEntry(ctx, entry); err != nil {
-				delay := publishOutboxBackoff(entry.Attempts + 1)
+				nextAttempt := entry.Attempts + 1
+				if nextAttempt >= publishOutboxMaxAttempts {
+					dead, deadErr := d.st.DeadPublishOutbox(ctx, entry.ID, entry.Attempts, err.Error())
+					if deadErr != nil {
+						log.Printf("dispatch: dead-letter publish outbox %d: %v", entry.ID, deadErr)
+					} else if dead {
+						log.Printf("dispatch: publish outbox %s/%d (id=%d) dead-lettered after %d attempts: %v",
+							entry.Kind, entry.TargetID, entry.ID, nextAttempt, err)
+						d.recordOperation(logging.OperationEvent{
+							Severity: logging.SeverityError, Category: logging.CategoryCommand,
+							Action: "publish_outbox.dead_lettered",
+							Detail: map[string]any{"outbox_id": entry.ID, "kind": entry.Kind,
+								"target_id": entry.TargetID, "attempts": nextAttempt, "error": err.Error()},
+						})
+					}
+					continue
+				}
+				delay := publishOutboxBackoff(nextAttempt)
 				availableAt := time.Now().Add(delay)
 				if _, retryErr := d.st.RetryPublishOutbox(ctx, entry.ID, entry.Attempts, err.Error(), availableAt); retryErr != nil {
 					log.Printf("dispatch: schedule publish outbox retry %d: %v", entry.ID, retryErr)
 				}
 				log.Printf("dispatch: publish outbox %s/%d (id=%d) failed (attempt %d): %v; retry in %s",
-					entry.Kind, entry.TargetID, entry.ID, entry.Attempts+1, err, delay)
+					entry.Kind, entry.TargetID, entry.ID, nextAttempt, err, delay)
 				continue
 			}
 			if err := d.st.CompletePublishOutbox(ctx, entry.ID); err != nil {
@@ -146,7 +184,34 @@ func (d *Dispatcher) dispatchPublishOutboxEntry(ctx context.Context, entry store
 		}
 		return d.endpointPublishedSideEffects(ctx, ep.ID, ep.Status)
 	case store.OutboxKindEndpointReconcile:
-		if reconcileErr := d.ReconcileSharedEndpoint(ctx, entry.TargetID); reconcileErr != nil {
+		var payload struct {
+			Action string `json:"action"`
+		}
+		_ = json.Unmarshal(entry.Payload, &payload)
+		ep, loadErr := d.st.SharedEndpointByID(ctx, entry.TargetID)
+		if loadErr != nil {
+			if errors.Is(loadErr, store.ErrNotFound) {
+				return nil
+			}
+			return loadErr
+		}
+		if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
+			// 重复消费幂等：该端点已有 queued/sent apply 命令（例如上次消费成功入队后
+			// 标记 outbox 完成前崩溃），跳过重入队避免命令风暴/重复 apply。
+			log.Printf("dispatch: publish outbox endpoint_reconcile %d (%s) skipped: pending apply command already queued/in-flight",
+				ep.ID, payload.Action)
+			return nil
+		}
+		if payload.Action == "cleanup_old" {
+			if cleanupErr := d.reconcileOrCleanupReplacedEndpoint(ctx, ep.ID); cleanupErr != nil {
+				if errors.Is(cleanupErr, store.ErrNotFound) {
+					return nil
+				}
+				return cleanupErr
+			}
+			return nil
+		}
+		if reconcileErr := d.ReconcileSharedEndpoint(ctx, ep.ID); reconcileErr != nil {
 			if errors.Is(reconcileErr, store.ErrNotFound) {
 				return nil
 			}
@@ -161,8 +226,7 @@ func (d *Dispatcher) dispatchPublishOutboxEntry(ctx context.Context, entry store
 			}
 			return loadErr
 		}
-		d.enqueueCleanupTasks(ctx, revision)
-		return nil
+		return d.enqueueCleanupTasks(ctx, revision)
 	default:
 		log.Printf("dispatch: ignore unknown publish outbox kind %q id=%d", entry.Kind, entry.ID)
 		return nil

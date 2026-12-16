@@ -83,15 +83,17 @@ const (
 
 // ChainRollbackState 是失败 revision 的 Last-Known-Good 回滚持久状态。
 type ChainRollbackState struct {
-	Status           string   `json:"status"`
-	TargetRevisionID int64    `json:"target_revision_id"`
-	Reason           string   `json:"reason,omitempty"`
-	DirtyPieces      []string `json:"dirty_pieces,omitempty"`    // 新 revision 已下发且不属于已发布 revision 的脏 piece（入队清理）
-	RestoredPieces   []string `json:"restored_pieces,omitempty"` // 被新 revision 覆盖的已发布 piece（重新下发旧配置恢复）
-	ResetPieces      []string `json:"reset_pieces,omitempty"`    // 需在 RetryChain 重新下发的 apply 任务
-	EndpointID       int64    `json:"endpoint_id,omitempty"`     // 需要恢复路由的已发布入口端点
-	Error            string   `json:"error,omitempty"`
-	UpdatedAt        string   `json:"updated_at,omitempty"`
+	Status             string   `json:"status"`
+	TargetRevisionID   int64    `json:"target_revision_id"`
+	Reason             string   `json:"reason,omitempty"`
+	DirtyPieces        []string `json:"dirty_pieces,omitempty"`         // 新 revision 已下发且不属于已发布 revision 的脏 piece（入队清理）
+	RestoredPieces     []string `json:"restored_pieces,omitempty"`      // 被新 revision 覆盖的已发布 piece（重新下发旧配置恢复）
+	ResetPieces        []string `json:"reset_pieces,omitempty"`         // 需在 RetryChain 重新下发的 apply 任务
+	EndpointID         int64    `json:"endpoint_id,omitempty"`          // 需要恢复路由的已发布入口端点
+	ServiceEndpointID  int64    `json:"service_endpoint_id,omitempty"`  // 需要恢复路由的已发布 hy2 出口共享监听
+	CleanupEndpointIDs []int64  `json:"cleanup_endpoint_ids,omitempty"` // 失败 revision 新增、需下线/移除路由的端点
+	Error              string   `json:"error,omitempty"`
+	UpdatedAt          string   `json:"updated_at,omitempty"`
 }
 
 // RevisionEdit is consumed by ReplaceWorkingChainTopology. A new revision,
@@ -537,6 +539,10 @@ func (s *Store) InvalidateChainForServerDeletion(ctx context.Context, chainID, s
 			return fmt.Errorf("%w: chain %d not in status %s", ErrChainStatusChanged, chainID, fromStatus[0])
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chain_revision_rollbacks
+		WHERE revision_id IN (SELECT id FROM chain_revisions WHERE chain_id=?)`, chainID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM chain_hops WHERE chain_id=?`, chainID); err != nil {
 		return err
 	}
@@ -589,6 +595,10 @@ func (s *Store) MarkChainExchangeFailed(ctx context.Context, chainID int64, reas
 			return fmt.Errorf("%w: chain %d not in status %s", ErrChainStatusChanged, chainID, fromStatus[0])
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chain_revision_rollbacks
+		WHERE revision_id IN (SELECT id FROM chain_revisions WHERE chain_id=?)`, chainID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -625,6 +635,10 @@ func revisionStatusFromSet(status string) []string {
 // （snapshot 非 nil 时一并重写快照）：当前状态不在允许集合时返回 ErrStateTransition
 // （例如迟到的失败回执试图覆盖已 active 的 revision）。
 func (s *Store) updateChainRevisionCAS(ctx context.Context, revisionID int64, status, errorMessage string, snapshot *string) error {
+	return updateChainRevisionCASTx(ctx, s.conn, revisionID, status, errorMessage, snapshot)
+}
+
+func updateChainRevisionCASTx(ctx context.Context, tx sqlTx, revisionID int64, status, errorMessage string, snapshot *string) error {
 	from := revisionStatusFromSet(status)
 	if len(from) == 0 {
 		return fmt.Errorf("%w: unknown revision status %q", ErrStateTransition, status)
@@ -652,7 +666,7 @@ func (s *Store) updateChainRevisionCAS(ctx context.Context, revisionID int64, st
 			OR (chain_revisions.published_at IS NULL AND published_revision_id<>chain_revisions.id)))))`
 		args = append(args, RevisionStatusActive)
 	}
-	result, err := s.conn.ExecContext(ctx, query, args...)
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -662,6 +676,100 @@ func (s *Store) updateChainRevisionCAS(ctx context.Context, revisionID int64, st
 		return fmt.Errorf("%w: revision %d cannot transition to %s", ErrStateTransition, revisionID, status)
 	}
 	return nil
+}
+
+// abandonRollbackWorkTx 在同一写事务内废弃 revision 的 phase='rollback' 任务及对应
+// queued/sent 命令，并删除回滚状态行：RetryChain/ForcePublish/新编辑放弃路径共用，
+// 杜绝旧回滚补偿命令晚于新编排命令执行而反转数据面。
+func abandonRollbackWorkTx(ctx context.Context, tx sqlTx, revisionID int64, reason string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE commands SET status=?, error=?, updated_at=CURRENT_TIMESTAMP
+		WHERE id IN (SELECT command_id FROM chain_revision_tasks
+			WHERE revision_id=? AND phase='rollback' AND command_id>0) AND status IN (?, ?)`,
+		CommandStatusAbandoned, reason, revisionID, CommandStatusQueued, CommandStatusSent); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, error=?, updated_at=CURRENT_TIMESTAMP
+		WHERE revision_id=? AND phase='rollback' AND status<>?`,
+		RevisionTaskAbandoned, reason, revisionID, RevisionTaskAbandoned); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chain_revision_rollbacks WHERE revision_id=?`, revisionID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// UpdateChainRevisionForForcePublish 原子完成强制发布前的 revision 状态/快照更新，
+// 并在同一事务内废弃旧回滚任务/命令、删除回滚状态，防止回滚补偿命令覆盖强制发布结果。
+func (s *Store) UpdateChainRevisionForForcePublish(ctx context.Context, revisionID int64, status, errorMessage string, snapshot ChainRevisionSnapshot) error {
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rawSnapshot := string(raw)
+	if err := updateChainRevisionCASTx(ctx, tx, revisionID, status, errorMessage, &rawSnapshot); err != nil {
+		return err
+	}
+	if err := abandonRollbackWorkTx(ctx, tx, revisionID, "强制发布取代回滚"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PrepareRevisionForRetry 原子完成 RetryChain 的 revision 准备：
+//   - CAS 校验 revision 仍为失败/等待态且链仍指向该 desired revision；
+//   - 清除快照上的 EntryEndpointStaged（重试时按最新 realized 重新 stage）；
+//   - 废弃旧回滚任务及其 queued/sent 命令并删除回滚状态；
+//   - 复位 failed apply 任务为 pending 并将 revision 置 applying。
+func (s *Store) PrepareRevisionForRetry(ctx context.Context, revisionID int64, reason string) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	revision, err := scanRevision(tx.QueryRowContext(ctx, `SELECT id, chain_id, revision_no, status, forced,
+		snapshot, error, created_at, published_at FROM chain_revisions WHERE id=?`, revisionID))
+	if err != nil {
+		return err
+	}
+	if revision.Status != RevisionStatusFailed && revision.Status != RevisionStatusActiveFailed &&
+		revision.Status != RevisionStatusWaitingForAgent && revision.Status != RevisionStatusApplying {
+		return fmt.Errorf("%w: revision %d cannot retry from %s", ErrStateTransition, revisionID, revision.Status)
+	}
+	var desiredID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(desired_revision_id,0) FROM chains WHERE id=?`, revision.ChainID).Scan(&desiredID); err != nil {
+		return err
+	}
+	if desiredID != revisionID {
+		return fmt.Errorf("%w: chain %d desired revision changed", ErrChainStatusChanged, revision.ChainID)
+	}
+	var snapshotRaw *string
+	if revision.Snapshot.EntryEndpointStaged {
+		revision.Snapshot.EntryEndpointStaged = false
+		raw, err := json.Marshal(revision.Snapshot)
+		if err != nil {
+			return err
+		}
+		value := string(raw)
+		snapshotRaw = &value
+	}
+	if err := updateChainRevisionCASTx(ctx, tx, revisionID, RevisionStatusApplying, "", snapshotRaw); err != nil {
+		return err
+	}
+	if err := abandonRollbackWorkTx(ctx, tx, revisionID, reason); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
+		updated_at=CURRENT_TIMESTAMP WHERE revision_id=? AND phase='apply' AND status=?`,
+		RevisionTaskPending, revisionID, RevisionTaskFailed); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateChainRevision 写入 revision 状态、错误与快照（发布路径）。状态写入受
@@ -702,6 +810,9 @@ func (s *Store) AbandonChainRevision(ctx context.Context, revisionID int64, reas
 	if _, err := tx.ExecContext(ctx, `UPDATE chain_revisions SET status=?, error=? WHERE id=? AND status IN (?, ?, ?)`,
 		RevisionStatusCancelled, reason, revisionID, RevisionStatusFailed, RevisionStatusActiveFailed,
 		RevisionStatusWaitingForAgent); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chain_revision_rollbacks WHERE revision_id=?`, revisionID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1025,21 +1136,25 @@ func enqueueChainPublishOutboxTx(ctx context.Context, tx sqlTx, revision *ChainR
 	if err := enqueuePublishOutboxTx(ctx, tx, prefix+":subscriptions", OutboxKindChainPublished, revision.ChainID, payload); err != nil {
 		return err
 	}
-	endpointIDs := map[int64]bool{}
-	addEndpoint := func(id int64) {
-		if id > 0 {
-			endpointIDs[id] = true
+	endpointActions := map[int64]string{}
+	addEndpoint := func(id int64, action string) {
+		if id <= 0 {
+			return
 		}
+		if existing, ok := endpointActions[id]; ok && existing == "reconcile" {
+			return
+		}
+		endpointActions[id] = action
 	}
-	addEndpoint(revision.Snapshot.EndpointID)
-	addEndpoint(revision.Snapshot.ServiceEndpointID)
+	addEndpoint(revision.Snapshot.EndpointID, "reconcile")
+	addEndpoint(revision.Snapshot.ServiceEndpointID, "reconcile")
 	if previousPublishedID != 0 && previousPublishedID != revision.ID {
 		var previousRaw string
 		if err := tx.QueryRowContext(ctx, `SELECT snapshot FROM chain_revisions WHERE id=?`, previousPublishedID).Scan(&previousRaw); err == nil {
 			var previous ChainRevisionSnapshot
 			if json.Unmarshal([]byte(previousRaw), &previous) == nil {
-				addEndpoint(previous.EndpointID)
-				addEndpoint(previous.ServiceEndpointID)
+				addEndpoint(previous.EndpointID, "cleanup_old")
+				addEndpoint(previous.ServiceEndpointID, "cleanup_old")
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -1050,10 +1165,13 @@ func enqueueChainPublishOutboxTx(ctx context.Context, tx sqlTx, revision *ChainR
 			return err
 		}
 	}
-	for endpointID := range endpointIDs {
+	for endpointID, action := range endpointActions {
 		if err := enqueuePublishOutboxTx(ctx, tx,
 			fmt.Sprintf("%s:endpoint:%d", prefix, endpointID), OutboxKindEndpointReconcile, endpointID,
-			map[string]any{"chain_id": revision.ChainID, "revision_id": revision.ID}); err != nil {
+			map[string]any{
+				"chain_id": revision.ChainID, "revision_id": revision.ID,
+				"previous_revision_id": previousPublishedID, "action": action,
+			}); err != nil {
 			return err
 		}
 	}
@@ -1220,6 +1338,17 @@ func (s *Store) PrepareChainRollback(
 		revision.Status != RevisionStatusWaitingForAgent {
 		return fmt.Errorf("%w: revision %d cannot prepare rollback from %s", ErrStateTransition, revisionID, revision.Status)
 	}
+	// CAS/epoch 校验：链必须仍以该失败 revision 为 desired，且 published 仍指向
+	// 回滚目标（RetryChain/ForcePublish/新编辑并发改写后整体拒绝）。
+	var desiredID, publishedID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(desired_revision_id,0), COALESCE(published_revision_id,0)
+		FROM chains WHERE id=?`, revision.ChainID).Scan(&desiredID, &publishedID); err != nil {
+		return err
+	}
+	if desiredID != revisionID || (state.TargetRevisionID != 0 && publishedID != state.TargetRevisionID) {
+		return fmt.Errorf("%w: chain %d revision epoch changed (desired=%d published=%d)",
+			ErrChainStatusChanged, revision.ChainID, desiredID, publishedID)
+	}
 	desiredForwardPorts := map[int64]int{}
 	for _, hop := range revision.Snapshot.Hops {
 		desiredForwardPorts[hop.HopID] = hop.ForwardPort
@@ -1227,10 +1356,11 @@ func (s *Store) PrepareChainRollback(
 	dirtyRaw, _ := json.Marshal(nonNilStrings(state.DirtyPieces))
 	restoredRaw, _ := json.Marshal(nonNilStrings(state.RestoredPieces))
 	resetRaw, _ := json.Marshal(nonNilStrings(state.ResetPieces))
+	cleanupEndpointsRaw, _ := json.Marshal(nonNilInt64s(state.CleanupEndpointIDs))
 	if _, err := tx.ExecContext(ctx, `INSERT INTO chain_revision_rollbacks
 		(revision_id, target_revision_id, status, reason, dirty_pieces, restored_pieces, reset_pieces,
-		 endpoint_id, error, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 endpoint_id, service_endpoint_id, cleanup_endpoint_ids, error, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(revision_id) DO UPDATE SET
 			target_revision_id=excluded.target_revision_id,
 			status=excluded.status,
@@ -1239,10 +1369,13 @@ func (s *Store) PrepareChainRollback(
 			restored_pieces=excluded.restored_pieces,
 			reset_pieces=excluded.reset_pieces,
 			endpoint_id=excluded.endpoint_id,
+			service_endpoint_id=excluded.service_endpoint_id,
+			cleanup_endpoint_ids=excluded.cleanup_endpoint_ids,
 			error=excluded.error,
 			updated_at=CURRENT_TIMESTAMP`,
 		revisionID, state.TargetRevisionID, state.Status, state.Reason,
-		string(dirtyRaw), string(restoredRaw), string(resetRaw), state.EndpointID, state.Error); err != nil {
+		string(dirtyRaw), string(restoredRaw), string(resetRaw), state.EndpointID,
+		state.ServiceEndpointID, string(cleanupEndpointsRaw), state.Error); err != nil {
 		return err
 	}
 	if resetEntryEndpoint {
@@ -1254,9 +1387,14 @@ func (s *Store) PrepareChainRollback(
 		}
 	}
 	for _, key := range resetTaskKeys {
-		if _, err := tx.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
-			updated_at=CURRENT_TIMESTAMP WHERE revision_id=? AND phase='apply' AND task_key=? AND status=?`,
-			RevisionTaskPending, revisionID, key, RevisionTaskAcked); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
+			updated_at=CURRENT_TIMESTAMP WHERE revision_id=? AND phase='apply' AND task_key=? AND status<>?`,
+			RevisionTaskPending, revisionID, key, RevisionTaskAbandoned)
+		if err != nil {
+			return err
+		}
+		resetRows, err := result.RowsAffected()
+		if err != nil {
 			return err
 		}
 		kind, rawID, ok := strings.Cut(key, "/")
@@ -1266,6 +1404,31 @@ func (s *Store) PrepareChainRollback(
 		pieceID, err := strconv.ParseInt(rawID, 10, 64)
 		if err != nil {
 			continue
+		}
+		if resetRows == 0 {
+			var existing int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chain_revision_tasks
+				WHERE revision_id=? AND phase='apply' AND task_key=?`, revisionID, key).Scan(&existing); err != nil {
+				return err
+			}
+			if existing == 0 {
+				serverID, hopID := revision.Snapshot.ServiceServerID, pieceID
+				if kind != RevisionPieceService {
+					for _, hop := range revision.Snapshot.Hops {
+						if hop.HopID == pieceID {
+							serverID = hop.ServerID
+							break
+						}
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO chain_revision_tasks
+					(revision_id, task_key, phase, action, kind, hop_id, server_id, status)
+					VALUES (?, ?, 'apply', 'apply', ?, ?, ?, ?)
+					ON CONFLICT(revision_id, task_key) DO NOTHING`,
+					revisionID, key, kind, hopID, serverID, RevisionTaskPending); err != nil {
+					return err
+				}
+			}
 		}
 		switch kind {
 		case RevisionPieceService:
@@ -1316,16 +1479,26 @@ func nonNilStrings(values []string) []string {
 	return values
 }
 
+func nonNilInt64s(values []int64) []int64 {
+	if values == nil {
+		return []int64{}
+	}
+	return values
+}
+
 // UpdateChainRollbackState 更新回滚状态（仅当记录仍存在；RetryChain 删除后不会写回旧状态）。
 func (s *Store) UpdateChainRollbackState(ctx context.Context, revisionID int64, state ChainRollbackState) (bool, error) {
 	dirtyRaw, _ := json.Marshal(nonNilStrings(state.DirtyPieces))
 	restoredRaw, _ := json.Marshal(nonNilStrings(state.RestoredPieces))
 	resetRaw, _ := json.Marshal(nonNilStrings(state.ResetPieces))
+	cleanupEndpointsRaw, _ := json.Marshal(nonNilInt64s(state.CleanupEndpointIDs))
 	result, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_rollbacks SET
 		target_revision_id=?, status=?, reason=?, dirty_pieces=?, restored_pieces=?, reset_pieces=?,
-		endpoint_id=?, error=?, updated_at=CURRENT_TIMESTAMP WHERE revision_id=?`,
+		endpoint_id=?, service_endpoint_id=?, cleanup_endpoint_ids=?, error=?, updated_at=CURRENT_TIMESTAMP
+		WHERE revision_id=?`,
 		state.TargetRevisionID, state.Status, state.Reason, string(dirtyRaw), string(restoredRaw),
-		string(resetRaw), state.EndpointID, state.Error, revisionID)
+		string(resetRaw), state.EndpointID, state.ServiceEndpointID, string(cleanupEndpointsRaw),
+		state.Error, revisionID)
 	if err != nil {
 		return false, err
 	}
@@ -1339,11 +1512,12 @@ func (s *Store) UpdateChainRollbackState(ctx context.Context, revisionID int64, 
 // ChainRollbackByRevision 读取失败 revision 的 LKG 回滚状态（无记录返回 ErrNotFound）。
 func (s *Store) ChainRollbackByRevision(ctx context.Context, revisionID int64) (*ChainRollbackState, error) {
 	var state ChainRollbackState
-	var dirtyRaw, restoredRaw, resetRaw string
+	var dirtyRaw, restoredRaw, resetRaw, cleanupEndpointsRaw string
 	err := s.conn.QueryRowContext(ctx, `SELECT target_revision_id, status, reason, dirty_pieces,
-		restored_pieces, reset_pieces, endpoint_id, error FROM chain_revision_rollbacks WHERE revision_id=?`,
+		restored_pieces, reset_pieces, endpoint_id, service_endpoint_id, cleanup_endpoint_ids, error
+		FROM chain_revision_rollbacks WHERE revision_id=?`,
 		revisionID).Scan(&state.TargetRevisionID, &state.Status, &state.Reason, &dirtyRaw,
-		&restoredRaw, &resetRaw, &state.EndpointID, &state.Error)
+		&restoredRaw, &resetRaw, &state.EndpointID, &state.ServiceEndpointID, &cleanupEndpointsRaw, &state.Error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1353,6 +1527,7 @@ func (s *Store) ChainRollbackByRevision(ctx context.Context, revisionID int64) (
 	_ = json.Unmarshal([]byte(dirtyRaw), &state.DirtyPieces)
 	_ = json.Unmarshal([]byte(restoredRaw), &state.RestoredPieces)
 	_ = json.Unmarshal([]byte(resetRaw), &state.ResetPieces)
+	_ = json.Unmarshal([]byte(cleanupEndpointsRaw), &state.CleanupEndpointIDs)
 	return &state, nil
 }
 

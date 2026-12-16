@@ -167,3 +167,58 @@ func TestPublishTransactionsWriteOutboxAtomically(t *testing.T) {
 		t.Fatalf("second publish missing cleanup outbox: %+v", entries)
 	}
 }
+
+func TestPublishOutboxDeadAndAbandonedTerminalIsolation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.EnqueuePublishOutbox(ctx, "dead:event", OutboxKindChainPublished, 1, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnqueuePublishOutbox(ctx, "abandoned:event", OutboxKindNodePublished, 2, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := st.PublishOutboxPending(ctx, 10)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("pending = %+v, %v", entries, err)
+	}
+	byKey := map[string]PublishOutboxEntry{}
+	for _, e := range entries {
+		byKey[e.EventKey] = e
+	}
+	deadID := byKey["dead:event"].ID
+	abandonedID := byKey["abandoned:event"].ID
+	if ok, err := st.DeadPublishOutbox(ctx, deadID, 0, "permanent failure"); err != nil || !ok {
+		t.Fatalf("dead publish outbox = %v, %v", ok, err)
+	}
+	if ok, err := st.AbandonPublishOutbox(ctx, abandonedID, "target gone"); err != nil || !ok {
+		t.Fatalf("abandon publish outbox = %v, %v", ok, err)
+	}
+	if pending, err := st.PublishOutboxPending(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("terminal entries still pending: %+v, %v", pending, err)
+	}
+	if due, err := st.PublishOutboxDue(ctx, time.Now().Add(time.Hour), 10); err != nil || len(due) != 0 {
+		t.Fatalf("terminal entries still due: %+v, %v", due, err)
+	}
+	dead, err := st.PublishOutboxEntryByID(ctx, deadID)
+	if err != nil || dead.Status != OutboxStatusDead || dead.Attempts != 1 || dead.LastError != "permanent failure" {
+		t.Fatalf("dead entry = %+v, %v", dead, err)
+	}
+	abandoned, err := st.PublishOutboxEntryByID(ctx, abandonedID)
+	if err != nil || abandoned.Status != OutboxStatusAbandoned || abandoned.LastError != "target gone" {
+		t.Fatalf("abandoned entry = %+v, %v", abandoned, err)
+	}
+	// 终态不可被 Retry/Complete/Abandon/Dead 复活。
+	if ok, err := st.RetryPublishOutbox(ctx, deadID, 1, "x", time.Now()); err != nil || ok {
+		t.Fatalf("retry terminal entry = %v, %v", ok, err)
+	}
+	if err := st.CompletePublishOutbox(ctx, deadID); err != nil {
+		t.Fatal(err)
+	}
+	if dead, _ := st.PublishOutboxEntryByID(ctx, deadID); dead.Status != OutboxStatusDead {
+		t.Fatalf("terminal entry resurrected: %+v", dead)
+	}
+}
