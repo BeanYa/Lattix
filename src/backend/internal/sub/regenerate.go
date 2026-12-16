@@ -22,6 +22,7 @@ const (
 
 type pendingPublication struct {
 	version uint64
+	epoch   uint64 // 入队时的 catalogEpoch：共享 catalog 落后于该代数时禁止复用
 	baseURL string
 	force   bool // 显式手动刷新：即使 sourceSHA 未变也强制生成新修订，禁止后台跳过
 }
@@ -70,6 +71,9 @@ func (s *Server) enqueueUsers(userIDs []int64, baseURL string, force bool) {
 	}
 	s.rememberBaseURL(baseURL)
 	baseURL = strings.TrimRight(baseURL, "/")
+	// 必须在写入 pending 之前推进 catalogEpoch：确保 worker 读到新 pending 版本时
+	// 一定能看到 epoch 已变化，从而丢弃过期的批次共享 catalog。
+	epoch := s.catalogEpoch.Add(1)
 	s.queueMu.Lock()
 	for _, userID := range userIDs {
 		if userID <= 0 {
@@ -80,7 +84,7 @@ func (s *Server) enqueueUsers(userIDs []int64, baseURL string, force bool) {
 		if existing := s.pending[userID]; existing.version != 0 && existing.force {
 			pendingForce = true
 		}
-		s.pending[userID] = pendingPublication{version: s.queueSeq, baseURL: baseURL, force: pendingForce}
+		s.pending[userID] = pendingPublication{version: s.queueSeq, epoch: epoch, baseURL: baseURL, force: pendingForce}
 		s.queued[userID] = baseURL
 	}
 	s.queueMu.Unlock()
@@ -141,10 +145,17 @@ func (s *Server) EnqueueCatalogUsers(ctx context.Context, baseURL string) error 
 func (s *Server) runRegenerator(ctx context.Context) {
 	retry := time.NewTicker(15 * time.Second)
 	defer retry.Stop()
+	// 周期性兜底回收孤儿内容 blob（如删除用户/替换模板后遗留内容）；发布批次结束时
+	// 另有轻量候选回收。
+	blobGC := time.NewTicker(10 * time.Minute)
+	defer blobGC.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-blobGC.C:
+			s.pruneOrphanSubscriptionBlobs(ctx)
+			continue
 		case <-s.queueWake:
 		case <-retry.C:
 		}
@@ -175,6 +186,11 @@ func (s *Server) processQueuedSubscriptionJobs(ctx context.Context) bool {
 	if len(users) == 0 {
 		return false
 	}
+	catalog, err := s.loadSubscriptionCatalog(ctx)
+	if err != nil {
+		log.Printf("subscription: load catalog for queued publications: %v", err)
+		catalog = nil
+	}
 	workerCount := regeneratorWorkers
 	if len(users) < workerCount {
 		workerCount = len(users)
@@ -192,7 +208,7 @@ func (s *Server) processQueuedSubscriptionJobs(ctx context.Context) bool {
 				}
 				lock := s.publishLock(userID)
 				lock.Lock()
-				err := s.processNextSubscriptionJobLocked(ctx, userID)
+				err := s.processNextSubscriptionJobLockedWithCatalog(ctx, userID, catalog)
 				lock.Unlock()
 				switch {
 				case err == nil:
@@ -217,6 +233,9 @@ func (s *Server) processQueuedSubscriptionJobs(ctx context.Context) bool {
 	}
 	close(jobs)
 	wg.Wait()
+	if processed.Load() && ctx.Err() == nil {
+		s.pruneOrphanSubscriptionBlobs(ctx)
+	}
 	return processed.Load()
 }
 
@@ -229,6 +248,12 @@ func (s *Server) publishPendingUsersPool(ctx context.Context, queued map[int64]s
 	ids := make([]int64, 0, len(queued))
 	for userID := range queued {
 		ids = append(ids, userID)
+	}
+	// 整批发布只加载一次目录快照，所有并发 worker 共享只读视图（零重复目录 SQL）。
+	catalog, err := s.loadSubscriptionCatalog(ctx)
+	if err != nil {
+		log.Printf("subscription: load catalog for regeneration batch: %v", err)
+		catalog = nil
 	}
 	workerCount := regeneratorWorkers
 	if len(ids) < workerCount {
@@ -245,7 +270,7 @@ func (s *Server) publishPendingUsersPool(ctx context.Context, queued map[int64]s
 					continue
 				}
 				publishCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				err := s.publishPendingUserMode(publishCtx, userID, true)
+				err := s.publishPendingUserModeWithCatalog(publishCtx, userID, true, catalog)
 				cancel()
 				if err != nil {
 					log.Printf("subscription: regenerate user %d: %v", userID, err)
@@ -267,9 +292,16 @@ func (s *Server) publishPendingUsersPool(ctx context.Context, queued map[int64]s
 	}
 	close(jobs)
 	wg.Wait()
+	if ctx.Err() == nil {
+		s.pruneOrphanSubscriptionBlobs(ctx)
+	}
 }
 
 func (s *Server) processNextSubscriptionJobLocked(ctx context.Context, userID int64) error {
+	return s.processNextSubscriptionJobLockedWithCatalog(ctx, userID, nil)
+}
+
+func (s *Server) processNextSubscriptionJobLockedWithCatalog(ctx context.Context, userID int64, catalog *catalogSnapshot) error {
 	job, err := s.st.ClaimSubscriptionPublicationJob(ctx, userID)
 	if err != nil {
 		return err
@@ -287,7 +319,14 @@ func (s *Server) processNextSubscriptionJobLocked(ctx context.Context, userID in
 	defer cancel()
 	publishCtx, err = store.WithSubscriptionPublicationJob(publishCtx, job)
 	if err == nil {
-		_, err = s.publishUserLocked(publishCtx, userID, baseURL)
+		// 共享目录快照若落后于入队后的最新代数，先重新加载最新目录再发布；加载失败
+		// 时传 nil 交由 publishUserLockedWithCatalog 走单用户加载并记录 generation error。
+		if fresh, refreshErr := s.freshCatalog(publishCtx, catalog, pending.epoch); refreshErr != nil {
+			catalog = nil
+		} else {
+			catalog = fresh
+		}
+		_, err = s.publishUserLockedWithCatalog(publishCtx, userID, baseURL, catalog)
 	}
 	if err == nil {
 		if pending.version != 0 && strings.TrimRight(baseURL, "/") == pendingBaseURL &&
@@ -338,6 +377,19 @@ func (s *Server) publishPendingUserMode(ctx context.Context, userID int64, allow
 	if s.pendingPublication(userID).version == 0 {
 		return nil
 	}
+	catalog, err := s.loadSubscriptionCatalog(ctx)
+	if err != nil {
+		log.Printf("subscription: load catalog for pending user %d: %v", userID, err)
+		catalog = nil
+	}
+	return s.publishPendingUserModeWithCatalog(ctx, userID, allowSkip, catalog)
+}
+
+// publishPendingUserModeWithCatalog 复用批次共享目录快照执行单用户待发布任务。
+func (s *Server) publishPendingUserModeWithCatalog(ctx context.Context, userID int64, allowSkip bool, catalog *catalogSnapshot) error {
+	if s.pendingPublication(userID).version == 0 {
+		return nil
+	}
 	lock := s.publishLock(userID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -346,12 +398,22 @@ func (s *Server) publishPendingUserMode(ctx context.Context, userID int64, allow
 		if job.version == 0 {
 			return nil
 		}
+		// 拿到用户锁并读取当前 pending job 后校验共享 catalog 代数：落后于入队
+		// 代数时必须重新加载最新目录，绝不允许用旧 catalog 走 allowSkip 吞掉新变更。
+		fresh, err := s.freshCatalog(ctx, catalog, job.epoch)
+		if err != nil {
+			if s.observer != nil {
+				s.observer.NotifyUserPublished(userID, err)
+			}
+			return err
+		}
+		catalog = fresh
 		baseURL := job.baseURL
 		if baseURL == "" {
 			baseURL = s.currentBaseURL()
 		}
 		skipAllowed := allowSkip && !job.force
-		_, err := s.publishUserLockedMode(ctx, userID, baseURL, skipAllowed)
+		_, err = s.publishUserLockedModeWithCatalog(ctx, userID, baseURL, skipAllowed, catalog)
 		if err != nil {
 			if s.observer != nil {
 				s.observer.NotifyUserPublished(userID, err)
@@ -364,6 +426,16 @@ func (s *Server) publishPendingUserMode(ctx context.Context, userID int64, allow
 			}
 			return nil
 		}
+	}
+}
+
+// pruneOrphanSubscriptionBlobs 批次发布后清理失去引用的内容寻址 blob（含删除
+// 用户/替换模板后的遗留内容）；失败仅记日志，不阻断发布流程。
+func (s *Server) pruneOrphanSubscriptionBlobs(ctx context.Context) {
+	pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := s.st.PruneOrphanSubscriptionBlobs(pruneCtx, 0, subscriptionRenderVersion); err != nil {
+		log.Printf("subscription: prune orphan content blobs: %v", err)
 	}
 }
 

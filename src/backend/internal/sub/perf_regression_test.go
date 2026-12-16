@@ -303,7 +303,7 @@ func TestRuleArtifactsCacheByContentSHA(t *testing.T) {
 			t.Fatalf("cached rule file[%d] = %+v, want %+v", i, files[i], want[i])
 		}
 	}
-	if entry := srv.ruleArtifactsCache.get(rule.ContentSHA256); entry == nil {
+	if entry := srv.ruleArtifactsCache.get(ruleArtifactCacheKey(rule.ContentSHA256)); entry == nil {
 		t.Fatal("rule artifacts not cached by content_sha256")
 	}
 	// 不同规则名复用同一 content_sha256 缓存（不重复解析/渲染）。

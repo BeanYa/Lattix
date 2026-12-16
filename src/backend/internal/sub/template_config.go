@@ -410,6 +410,7 @@ func (s *Server) HandleSubUpdateTemplateConfig(w http.ResponseWriter, r *http.Re
 		}
 	}
 	baseURL := s.base(r)
+	s.catalogEpoch.Add(1)
 	job, err := s.st.EnqueueSubscriptionTemplate(r.Context(), profile, input.RegionGroupsEnabled, baseURL)
 	s.respondToTemplatePublication(w, r, user, baseURL, job, err)
 }
@@ -426,6 +427,7 @@ func (s *Server) HandleSubResetTemplateConfig(w http.ResponseWriter, r *http.Req
 		return
 	}
 	baseURL := s.base(r)
+	s.catalogEpoch.Add(1)
 	job, err := s.st.EnqueueSubscriptionTemplateReset(r.Context(), user.ID, baseURL)
 	s.respondToTemplatePublication(w, r, user, baseURL, job, err)
 }

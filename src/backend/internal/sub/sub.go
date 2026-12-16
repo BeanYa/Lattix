@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lattix/backend/internal/extsub"
@@ -36,15 +37,18 @@ type Server struct {
 	// （防并发写同一用户快照），不同用户并行，节点 ACK 波及多用户时不再全局串行。
 	publishLocks [publishLockBuckets]sync.Mutex
 
-	queueMu   sync.Mutex
-	queued    map[int64]string
-	pending   map[int64]pendingPublication // 已取走但尚未发布的任务也保持版本和地址
-	queueSeq  uint64
-	queueWake chan struct{}
-	queueWG   sync.WaitGroup
-	startOnce sync.Once
-	baseMu    sync.RWMutex
-	lastBase  string
+	queueMu  sync.Mutex
+	queued   map[int64]string
+	pending  map[int64]pendingPublication // 已取走但尚未发布的任务也保持版本和地址
+	queueSeq uint64
+	// catalogEpoch 是目录/入队变更代数：每次 EnqueueUsers / 入队变更递增；批次共享的
+	// 只读目录快照记录加载时代数，worker 发布前发现代数落后必须重新加载最新快照。
+	catalogEpoch atomic.Uint64
+	queueWake    chan struct{}
+	queueWG      sync.WaitGroup
+	startOnce    sync.Once
+	baseMu       sync.RWMutex
+	lastBase     string
 
 	downloadMu      sync.Mutex
 	downloadTasks   map[string]*clientDownloadTask
@@ -62,8 +66,9 @@ type Server struct {
 	linkBuildMu sync.Mutex
 
 	// 已发布订阅文件 BLOB 的有界 LRU 与规则产物内容哈希缓存（热请求免读 SQLite BLOB）。
-	publishedFiles     publishedFileCache
-	ruleArtifactsCache ruleArtifactsCache
+	publishedFiles       publishedFileCache
+	ruleArtifactsCache   ruleArtifactsCache
+	ruleArtifactsFlights ruleArtifactFlights
 }
 
 // SetObserver 注入旁路观察注册表（panel 初始化时调用；可多次调用，最后者生效）。
@@ -102,6 +107,11 @@ func NewWithCacheDir(st *store.Store, base func(*http.Request) string, spaHTML [
 		downloadLimiter: newClientDownloadLimiter(),
 	}
 	server.ensureBuiltInTemplateSources(context.Background())
+	if st != nil {
+		// 新版发布不再落盘 <format>-pre；历史 <format>-pre 行仍由 store 优先返回，
+		// 缺失时回调本服务按需实时渲染（面板预览 API 与公共 -pre 路径共享）。
+		st.SetSubscriptionPreRenderer(server.renderPreSubscriptionFile)
+	}
 	return server
 }
 
@@ -450,8 +460,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSubHeaders(w, r, user)
-	if format != "clash" && format != "singbox" && format != "quanx" && format != "quanx-config" && format != "links" {
-		format = "links"
+	// 订阅端点支持 ?format=<base>-pre 调试预览路径：不再落盘，按共享目录快照 +
+	// 规则缓存按需实时渲染（内容、Content-Type 与 ETag/304 语义与旧落盘产物一致）。
+	lookupFormat := "links"
+	if isSubscriptionFormat(format) {
+		lookupFormat = format
+	} else if base, pre := strings.CutSuffix(format, "-pre"); pre && isSubscriptionFormat(base) {
+		lookupFormat = base + "-pre"
 	}
 	// 下载文件名（Content-Disposition）：{套餐名|Lattix}，Clash Party 等客户端按该
 	// 文件名命名订阅并展示套餐别名；面板侧缓存按 user_id 隔离，不依赖此名。
@@ -462,7 +477,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "subscription snapshot refresh failed; please retry\n", http.StatusServiceUnavailable)
 		return
 	}
-	file, etag, err := s.loadPublishedSubscriptionFile(r.Context(), user.ID, format)
+	file, etag, err := s.loadPublishedSubscriptionFile(r.Context(), user.ID, lookupFormat)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			w.Header().Set("Retry-After", "30")
@@ -645,15 +660,21 @@ type proxyItem struct {
 
 // subscriptionItems assembles one entry per visible panel item, and all
 // children of every visible external source. Visibility never changes credentials.
+// 兼容入口：单次加载目录快照后复用统一的快照构建路径。
 func (s *Server) subscriptionItems(r *http.Request, user *store.User, nodes []store.Node, hidden map[string]bool) ([]proxyItem, []string, error) {
+	catalog, err := s.loadSubscriptionCatalog(r.Context())
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.subscriptionItemsWithCatalog(r, user, nodes, hidden, catalog)
+}
+
+func (s *Server) subscriptionItemsWithCatalog(r *http.Request, user *store.User, nodes []store.Node, hidden map[string]bool, catalog *catalogSnapshot) ([]proxyItem, []string, error) {
 	if blocked, _ := subscriptionBlocked(user, time.Now()); blocked || user.Disabled {
 		return nil, nil, nil
 	}
 	ctx := r.Context()
-	exitIDs, err := s.st.ChainExitNodeIDs(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
+	exitIDs := catalog.chainExitNodeIDs()
 	items := []proxyItem{}
 	for _, n := range nodes {
 		id := subscriptionItemID("node", n.ID)
@@ -674,38 +695,34 @@ func (s *Server) subscriptionItems(r *http.Request, user *store.User, nodes []st
 	for _, assignment := range assignments {
 		assignmentByChain[assignment.ChainID] = assignment
 	}
-	chains, err := s.st.ListChains(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
+	chains := catalog.chains()
 	var warnings []string
+	lookup := catalog.chainItemLookup()
 	for _, chain := range chains {
 		id := subscriptionItemID("chain", chain.ID)
 		assignment, available := assignmentByChain[chain.ID]
 		if !available || hidden[id] {
 			continue
 		}
-		item, err := s.chainSubscriptionItem(ctx, chain, allowed, assignment)
+		revision, revErr := catalog.chainRevision(chain.ID)
+		if revErr != nil {
+			warnings = append(warnings, fmt.Sprintf("链路「%s」未纳入订阅：%v", chainDisplayName(chain), revErr))
+			continue
+		}
+		item, err := s.chainSubscriptionItemWithRevisionLookup(chain, allowed, assignment, &revision, lookup)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("链路「%s」未纳入订阅：%v", chainDisplayName(chain), err))
 			continue
 		}
 		items = append(items, *item)
 	}
-	sources, err := s.st.ListExternalSubscriptions(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
+	sources := catalog.externalSubscriptions()
 	for _, source := range sources {
 		id := subscriptionItemID("external", source.ID)
 		if hidden[id] {
 			continue
 		}
-		chains, err := s.st.ListExternalChains(ctx, source.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, chain := range chains {
+		for _, chain := range catalog.externalChains(source.ID) {
 			var ext extsub.Node
 			if err := json.Unmarshal(chain.Config, &ext); err != nil {
 				continue
@@ -739,12 +756,19 @@ func (s *Server) chainSubscriptionItem(ctx context.Context, chain store.Chain, a
 	if err != nil {
 		return nil, err
 	}
-	return s.chainSubscriptionItemWithRevision(ctx, chain, allowed, assignment, revision)
+	return s.chainSubscriptionItemWithRevisionLookup(chain, allowed, assignment, revision, s.storeChainItemLookup(ctx))
 }
 
 // chainSubscriptionItemWithRevision 复用已加载的修订快照（避免同一链重复解析）。
 func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain store.Chain, allowed map[int64]bool,
 	assignment store.UserChainAssignment, revision *store.ChainRevision) (*proxyItem, error) {
+	return s.chainSubscriptionItemWithRevisionLookup(chain, allowed, assignment, revision, s.storeChainItemLookup(ctx))
+}
+
+// chainSubscriptionItemWithRevisionLookup 通过目录查询抽象构造链条目：普通路径
+// 逐项查 store，发布批次路径从只读共享目录快照零 SQL 取数。
+func (s *Server) chainSubscriptionItemWithRevisionLookup(chain store.Chain, allowed map[int64]bool,
+	assignment store.UserChainAssignment, revision *store.ChainRevision, lookup chainItemLookup) (*proxyItem, error) {
 	chainID := chain.ID
 	if revision == nil {
 		return nil, fmt.Errorf("链 %d 已发布修订缺失", chainID)
@@ -755,7 +779,7 @@ func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain st
 	}
 	entry := snapshot.Hops[0]
 	if snapshot.EndpointID != 0 {
-		endpoint, err := s.st.SharedEndpointByID(ctx, snapshot.EndpointID)
+		endpoint, err := lookup.endpoint(snapshot.EndpointID)
 		if err != nil {
 			return nil, fmt.Errorf("链 %d 共享入口不存在", chainID)
 		}
@@ -776,13 +800,13 @@ func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain st
 			}
 			return nil, fmt.Errorf("链 %d 共享入口 realized_config 不可用", chainID)
 		}
-		entrySrv, err := s.st.ServerByID(ctx, endpoint.ServerID)
+		entrySrv, err := lookup.server(endpoint.ServerID)
 		if err != nil {
 			return nil, fmt.Errorf("链 %d 入口地址不可用", chainID)
 		}
 		// 入口地址实时解析（§9）：共享入口链的客户端同样连接入口跳，地址按入口跳
 		// 所选引用解析（失效/空回退服务器默认地址），不做快照冻结。
-		entryAddr := store.ResolveServerAddress(entrySrv, entry.Address)
+		entryAddr := store.ResolveServerAddress(&entrySrv, entry.Address)
 		if entryAddr == "" {
 			return nil, fmt.Errorf("链 %d 入口地址不可用", chainID)
 		}
@@ -802,7 +826,7 @@ func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain st
 	if !allowed[snapshot.ServiceNodeID] && snapshot.ServiceEndpointID == 0 {
 		return nil, fmt.Errorf("链 %d 出口节点未分配给该用户", chainID)
 	}
-	node, err := s.st.NodeByID(ctx, snapshot.ServiceNodeID)
+	node, err := lookup.node(snapshot.ServiceNodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -814,13 +838,13 @@ func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain st
 	if err := json.Unmarshal(snapshot.ServiceRealized, &rc); err != nil || rc.Port == 0 {
 		return nil, fmt.Errorf("链 %d 出口 realized_config 不可用", chainID)
 	}
-	entrySrv, err := s.st.ServerByID(ctx, entry.ServerID)
+	entrySrv, err := lookup.server(entry.ServerID)
 	if err != nil {
 		return nil, err
 	}
 	// 入口地址实时解析（§9）：hop 存的是对服务器地址列表的引用（随修订快照携带），
 	// 引用失效/空时回退服务器当前默认地址——管理员改服务器地址立即生效，不做快照冻结。
-	entryAddr := store.ResolveServerAddress(entrySrv, entry.Address)
+	entryAddr := store.ResolveServerAddress(&entrySrv, entry.Address)
 	if entryAddr == "" || entry.ForwardPort == 0 {
 		return nil, fmt.Errorf("链 %d 入口地址/端口未就绪", chainID)
 	}
@@ -831,7 +855,7 @@ func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain st
 			port = pub
 		}
 	}
-	entryNode := *node
+	entryNode := node
 	entryNode.Name = snapshot.Name
 	entryNode.Protocol = virtual.Protocol
 	entryNode.ConfigTemplate = append(json.RawMessage(nil), snapshot.ServiceConfig...)

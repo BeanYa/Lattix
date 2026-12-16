@@ -66,16 +66,23 @@ func (s *Server) fetchTemplateRulesCached(
 func (s *Server) cachedTemplateRules(
 	ctx context.Context, template *store.SubscriptionTemplate, policy portablePolicy,
 ) ([]store.SubscriptionTemplateRule, error) {
+	catalog, err := s.loadSubscriptionCatalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cachedTemplateRulesWithCatalog(template, policy, catalog)
+}
+
+func cachedTemplateRulesWithCatalog(
+	template *store.SubscriptionTemplate, policy portablePolicy, catalog *catalogSnapshot,
+) ([]store.SubscriptionTemplateRule, error) {
 	if len(policy.RemoteRule) == 0 {
 		return nil, nil
 	}
 	if template == nil {
 		return nil, errors.New("remote rules require a cached template source")
 	}
-	cached, err := s.st.SubscriptionTemplateRules(ctx, template.ID, template.ContentSHA256)
-	if err != nil {
-		return nil, err
-	}
+	cached := catalog.templateRules(template.ID, template.ContentSHA256)
 	byName := make(map[string]store.SubscriptionTemplateRule, len(cached))
 	for _, rule := range cached {
 		byName[rule.Name] = rule

@@ -136,6 +136,7 @@ func (s *Server) SaveTemplate(ctx context.Context, template store.SubscriptionTe
 	if err := s.st.UpsertSubscriptionTemplateWithRules(ctx, template, rules, true); err != nil {
 		return store.SubscriptionTemplate{}, err
 	}
+	s.catalogEpoch.Add(1)
 	return s.st.SubscriptionTemplateByID(ctx, template.ID)
 }
 
@@ -160,7 +161,11 @@ func (s *Server) CloneTemplate(ctx context.Context, id, name string) (store.Subs
 }
 
 func (s *Server) DeleteTemplate(ctx context.Context, id string) error {
-	return s.st.DeleteSubscriptionTemplate(ctx, id)
+	if err := s.st.DeleteSubscriptionTemplate(ctx, id); err != nil {
+		return err
+	}
+	s.catalogEpoch.Add(1)
+	return nil
 }
 
 func (s *Server) RefreshTemplates(ctx context.Context, onlyID string) error {
@@ -212,6 +217,7 @@ func (s *Server) RefreshTemplates(ctx context.Context, onlyID string) error {
 			}
 		}
 	}
+	s.catalogEpoch.Add(1)
 	if len(failures) > 0 {
 		return errors.New(strings.Join(failures, "; "))
 	}

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http/httptest"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -43,213 +42,72 @@ func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL st
 	return s.publishUserLockedMode(ctx, userID, baseURL, false)
 }
 
+// publishUserLockedWithCatalog 复用批次共享目录快照发布单用户；调用方必须持有
+// 用户发布锁。
+func (s *Server) publishUserLockedWithCatalog(ctx context.Context, userID int64, baseURL string, catalog *catalogSnapshot) (PublishResult, error) {
+	return s.publishUserLockedModeWithCatalog(ctx, userID, baseURL, false, catalog)
+}
+
 // publishUserLockedMode 发布单个用户快照；allowSkip 为 true 且 source_sha256 与
 // 当前已发布快照一致（且 profile 为 ready、不携带发布任务上下文）时跳过渲染与写库。
 func (s *Server) publishUserLockedMode(ctx context.Context, userID int64, baseURL string, allowSkip bool) (result PublishResult, err error) {
+	return s.publishUserLockedModeWithCatalog(ctx, userID, baseURL, allowSkip, nil)
+}
+
+// publishUserLockedModeWithCatalog 是发布单用户的实现：catalog 非空时复用批次
+// 共享的只读目录快照（零重复目录 SQL），为空时按单用户发布路径构建一次快照。
+func (s *Server) publishUserLockedModeWithCatalog(ctx context.Context, userID int64, baseURL string, allowSkip bool, catalog *catalogSnapshot) (result PublishResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("subscription: publish user %d panic: %v\n%s", userID, r, debug.Stack())
 			result, err = s.publishFailure(ctx, userID, fmt.Errorf("发布渲染异常：%v", r))
 		}
 	}()
-	user, err := s.st.UserByID(ctx, userID)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	profile, err := s.st.UserSubscriptionProfile(ctx, userID)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	defaultCfg, err := s.st.SubscriptionDefaultConfig(ctx)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	profile = store.EffectiveProfile(profile, defaultCfg)
-	policy, sourceLabel, template, err := s.resolvePolicy(ctx, profile)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	policy.disableRegionGroups = profile.DisableRegionGroups
-	items, chainWarnings, err := s.itemsForUser(ctx, user)
-	if err != nil {
-		return s.publishFailure(ctx, userID, fmt.Errorf("读取订阅节点失败：%w", err))
-	}
-	if user.Expired || user.Disabled || user.QuotaExhausted || user.NotYetEffective(time.Now()) {
-		items = nil
-	}
-	nodes, compileWarnings, err := s.compileNodes(ctx, items, user.UUID)
-	if err != nil {
-		return s.publishFailure(ctx, userID, fmt.Errorf("编译订阅节点失败：%w", err))
-	}
-	panelShort := s.panelShort(ctx)
-	warnings := append(append([]string{}, chainWarnings...), compileWarnings...)
-	policyWarnings, err := expandPolicy(&policy, nodes, panelShort)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	warnings = append(warnings, policyWarnings...)
-	if len(warnings) > 0 {
-		log.Printf("sub: publish user %d (%s): %d item(s) skipped: %s",
-			user.ID, user.Name, len(warnings), strings.Join(warnings, "; "))
-	}
-	cachedRules, err := s.cachedTemplateRules(ctx, template, policy)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	mihomoPolicy, err := rewriteRemoteRuleURLs(policy, cachedRules, "mihomo", baseURL, user.SubToken)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	singboxPolicy, err := rewriteRemoteRuleURLs(policy, cachedRules, "singbox", baseURL, user.SubToken)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	quanxPolicy, err := rewriteRemoteRuleURLs(policy, cachedRules, "quanx", baseURL, user.SubToken)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	// 预加载原生模板（避免渲染后重复查询）并按原顺序拼入 source_sha256。
-	type nativeOverride struct {
-		format   string
-		template store.SubscriptionTemplate
-	}
-	overrides := make([]nativeOverride, 0, 3)
-	for _, override := range []struct{ format, templateID string }{
-		{"clash", profile.MihomoTemplateID},
-		{"singbox", profile.SingboxTemplateID},
-		{"quanx-config", profile.QuanXTemplateID},
-	} {
-		if override.templateID == "" {
-			continue
+	if catalog == nil {
+		catalog, err = s.loadSubscriptionCatalog(ctx)
+		if err != nil {
+			return s.publishFailure(ctx, userID, fmt.Errorf("读取订阅目录失败：%w", err))
 		}
-		nativeTemplate, templateErr := s.st.SubscriptionTemplateByID(ctx, override.templateID)
-		if templateErr != nil {
-			return s.publishFailure(ctx, userID, fmt.Errorf("load native template %s: %w", override.templateID, templateErr))
+	} else if catalog.loadedEpoch < s.catalogEpoch.Load() {
+		// 调用方传入的共享快照已落后于最新目录/入队代数：重新加载，禁止基于旧目录
+		// 计算 sourceSHA 或发布（调用方持有用户发布锁）。
+		fresh, refreshErr := s.freshCatalog(ctx, catalog, 0)
+		if refreshErr != nil {
+			return s.publishFailure(ctx, userID, fmt.Errorf("读取订阅目录失败：%w", refreshErr))
 		}
-		overrides = append(overrides, nativeOverride{format: override.format, template: nativeTemplate})
+		catalog = fresh
 	}
-	sourceSHA := snapshotSourceSHA(policy, cachedRules, nodes,
-		user.UUID, user.SubToken, baseURL, panelShort, sourceLabel, strings.Join(warnings, "\x00"))
-	for _, override := range overrides {
-		sourceSHA = contentSHA(sourceSHA + "\n" + override.format + ":" + override.template.ContentSHA256)
+	bundle, err := s.buildUserBundle(ctx, userID, baseURL, catalog)
+	if err != nil {
+		return s.publishFailure(ctx, userID, err)
 	}
-	if allowSkip && profile.GenerationStatus == store.SubscriptionGenerationReady && !store.SubscriptionPublicationActive(ctx, userID) {
+	if allowSkip && bundle.profile.GenerationStatus == store.SubscriptionGenerationReady && !store.SubscriptionPublicationActive(ctx, userID) {
 		meta, ok, metaErr := s.st.PublishedSubscriptionMeta(ctx, userID)
-		if metaErr == nil && ok && meta.SourceSHA256 == sourceSHA {
+		if metaErr == nil && ok && meta.SourceSHA256 == bundle.sourceSHA {
 			status := store.SubscriptionSnapshotStatus{
-				Status: profile.GenerationStatus, Error: profile.GenerationError,
+				Status: bundle.profile.GenerationStatus, Error: bundle.profile.GenerationError,
 				Revision: meta.Revision, SourceLabel: meta.SourceLabel, GeneratedAt: meta.GeneratedAt,
 			}
-			return PublishResult{SubscriptionSnapshotStatus: status, Warnings: warnings}, nil
+			return PublishResult{SubscriptionSnapshotStatus: status, Warnings: bundle.warnings}, nil
 		}
 	}
-	ruleFiles, err := s.buildRuleArtifactsCached(cachedRules)
+	ruleFiles, err := s.buildRuleArtifactsCachedContext(ctx, bundle.cachedRules)
 	if err != nil {
 		return s.publishFailure(ctx, userID, err)
 	}
-
-	files := make(map[string]store.SubscriptionFile, 2*len(subscriptionFormats))
-	visible := make(map[string][]byte, len(subscriptionFormats))
-	// addPre 落盘预编译中间态（<format>-pre）：仅供面板调试预览，不进入交付
-	// 文件集，公共订阅端点的格式白名单也不会匹配到它。
-	addPre := func(format, contentType string, content []byte, err error) error {
-		if err != nil {
-			return fmt.Errorf("generate %s pre-compiled: %w", format, err)
-		}
-		files[format+"-pre"] = store.SubscriptionFile{Format: format + "-pre", ContentType: contentType, Content: content}
-		return nil
-	}
-	add := func(format, contentType string, content []byte, err error) error {
-		if err != nil {
-			return fmt.Errorf("generate %s: %w", format, err)
-		}
-		// 交付内容不得残留预编译占位符（残留 = 解压环节遗漏）。
-		if err := assertNoPrecompiledPlaceholders(format, content); err != nil {
-			return err
-		}
-		files[format] = store.SubscriptionFile{Format: format, ContentType: contentType, Content: content}
-		visible[format] = content
-		return nil
-	}
-	mihomoPreDoc := renderMihomoPre(mihomoPolicy)
-	mihomoBody, renderErr := yaml.Marshal(mihomoPreDoc.expand(nodes))
-	if renderErr == nil {
-		renderErr = assertNoPrecompiledPlaceholders("clash", mihomoBody)
-	}
-	if renderErr == nil {
-		mihomoBody = append([]byte("# Generated by Lattix. Template source and license are recorded in the panel.\n"), mihomoBody...)
-	}
-	if err := add("clash", "text/yaml; charset=utf-8", mihomoBody, renderErr); err != nil {
+	files, visible, err := bundle.renderFinalFiles()
+	if err != nil {
 		return s.publishFailure(ctx, userID, err)
 	}
-	mihomoPreBytes, preErr := mihomoPreDoc.artifact()
-	if err := addPre("clash", "text/yaml; charset=utf-8", mihomoPreBytes, preErr); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	singboxPreDoc := renderSingboxPre(singboxPolicy)
-	content, renderErr := json.MarshalIndent(singboxPreDoc.expand(nodes), "", "  ")
-	if err := add("singbox", "application/json; charset=utf-8", content, renderErr); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	singboxPreBytes, preErr := singboxPreDoc.artifact()
-	if err := addPre("singbox", "application/json; charset=utf-8", singboxPreBytes, preErr); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	if err := add("quanx", "text/plain; charset=utf-8", []byte(renderQuanXNodes(nodes)), nil); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	if err := addPre("quanx", "text/plain; charset=utf-8", []byte(renderQuanXNodesPre()), nil); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	quanxConfigPreDoc := renderQuanXConfigPre(quanxPolicy)
-	if err := add("quanx-config", "text/plain; charset=utf-8", quanxConfigPreDoc.expand(nodes), nil); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	if err := addPre("quanx-config", "text/plain; charset=utf-8", quanxConfigPreDoc.artifact(), nil); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	linksPreDoc := renderLinksPre(items, user.UUID)
-	if err := add("links", "text/plain; charset=utf-8", linksPreDoc.expand(), nil); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-	if err := addPre("links", "text/plain; charset=utf-8", linksPreDoc.artifact(), nil); err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
-
-	// Native templates replace only their matching renderer. Other formats keep
-	// the portable policy output from the same snapshot.
-	for _, override := range overrides {
-		format, nativeTemplate := override.format, override.template
-		nativePolicy := mihomoPolicy
-		if format == "singbox" {
-			nativePolicy = singboxPolicy
-		} else if format == "quanx-config" {
-			nativePolicy = quanxPolicy
-		}
-		preContent, finalContent, templateErr := applyNativeTemplateFull(format, nativeTemplate.Content, nativePolicy, nodes, panelShort)
-		if templateErr != nil {
-			return s.publishFailure(ctx, userID, templateErr)
-		}
-		if templateErr = assertNoPrecompiledPlaceholders(format, finalContent); templateErr != nil {
-			return s.publishFailure(ctx, userID, templateErr)
-		}
-		file := files[format]
-		file.Content = finalContent
-		files[format] = file
-		visible[format] = finalContent
-		preFile := files[format+"-pre"]
-		preFile.Content = preContent
-		files[format+"-pre"] = preFile
-	}
-
-	status, err := s.st.PublishSubscriptionSnapshot(ctx, userID, sourceLabel, sourceSHA, files, ruleFiles, warnings)
+	status, err := s.st.PublishSubscriptionSnapshotWithBaseURL(ctx, userID,
+		bundle.sourceLabel, bundle.sourceSHA, baseURL, files, ruleFiles, bundle.warnings)
 	if err != nil {
 		return s.publishFailure(ctx, userID, err)
 	}
 	// 订阅文件快照更新：发布缓存与链路状态缓存随之失效。
 	s.invalidatePublishedFiles(userID)
 	s.invalidateLinkStatus()
-	return PublishResult{SubscriptionSnapshotStatus: status, Files: visible, Warnings: warnings}, nil
+	return PublishResult{SubscriptionSnapshotStatus: status, Files: visible, Warnings: bundle.warnings}, nil
 }
 
 func (s *Server) publishFailure(ctx context.Context, userID int64, err error) (PublishResult, error) {
@@ -264,66 +122,19 @@ func (s *Server) panelShort(ctx context.Context) string {
 }
 
 func (s *Server) resolvePolicy(ctx context.Context, profile store.SubscriptionProfile) (portablePolicy, string, *store.SubscriptionTemplate, error) {
-	if profile.Mode != store.SubscriptionModeTemplate {
-		var selected []string
-		if err := json.Unmarshal([]byte(profile.CategoriesJSON), &selected); err != nil {
-			selected = append([]string(nil), presetCategories[profile.Preset]...)
-		}
-		policy, err := suggestedPolicy(sortedSelectedCategories(selected))
-		return policy, "内置建议规则", nil, err
-	}
-	if profile.PortableTemplateID == "" {
-		return portablePolicy{}, "", nil, errors.New("custom template mode requires a portable template")
-	}
-	template, err := s.st.SubscriptionTemplateByID(ctx, profile.PortableTemplateID)
+	catalog, err := s.loadSubscriptionCatalog(ctx)
 	if err != nil {
-		return portablePolicy{}, "", nil, fmt.Errorf("读取订阅模板 %q 失败：%w", profile.PortableTemplateID, err)
+		return portablePolicy{}, "", nil, err
 	}
-	switch template.Kind {
-	case "portable":
-		policy, err := parsePortablePolicy(template.Content)
-		if err != nil {
-			return portablePolicy{}, "", nil, err
-		}
-		policy = selectTemplatePolicyGroups(policy, template.ID, profile.CategoriesJSON)
-		return policy, template.Name, &template, nil
-	case "acl4ssr":
-		policy, err := parseACL4SSR(template.Content)
-		if err != nil {
-			return portablePolicy{}, "", nil, err
-		}
-		policy = selectTemplatePolicyGroups(policy, template.ID, profile.CategoriesJSON)
-		return policy, template.Name, &template, nil
-	default:
-		return portablePolicy{}, "", nil, fmt.Errorf("template %s is not portable", template.Name)
-	}
+	return resolvePolicyWithCatalog(profile, catalog)
 }
 
 func (s *Server) itemsForUser(ctx context.Context, user *store.User) ([]proxyItem, []string, error) {
-	r := httptest.NewRequest("GET", "http://lattix.invalid/sub/compile", nil).WithContext(ctx)
-	nodes, err := s.st.ListNodes(ctx)
+	catalog, err := s.loadSubscriptionCatalog(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	assigned, err := s.st.UserNodeIDs(ctx, user.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	allowed := make(map[int64]bool, len(assigned))
-	for _, id := range assigned {
-		allowed[id] = true
-	}
-	active := make([]store.Node, 0, len(assigned))
-	for _, node := range nodes {
-		if allowed[node.ID] && node.Status == store.NodeStatusActive && len(node.RealizedConfig) > 0 {
-			active = append(active, node)
-		}
-	}
-	hidden, err := s.st.UserHiddenSubscriptionItems(ctx, user.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return s.subscriptionItems(r, user, active, hidden)
+	return s.itemsForUserWithCatalog(ctx, user, catalog)
 }
 
 type compiledNode struct {
@@ -336,51 +147,11 @@ type compiledNode struct {
 }
 
 func (s *Server) compileNodes(ctx context.Context, items []proxyItem, uuid string) ([]compiledNode, []string, error) {
-	out := make([]compiledNode, 0, len(items))
-	var warnings []string
-	for _, item := range items {
-		if item.external != nil {
-			clash, err := buildExternalClash(*item.external)
-			if err != nil {
-				warnings = append(warnings, err.Error())
-				continue
-			}
-			singbox, err := buildExternalSingbox(*item.external)
-			if err != nil {
-				warnings = append(warnings, err.Error())
-			}
-			out = append(out, compiledNode{
-				Name: clash.Name, CountryCode: inferNodeCountry(clash.Name), // 与面板节点同级参与区域分组
-				Group: item.group,              // 来源分组：外部订阅名
-				Clash: clash, Singbox: singbox, // 失败时 nil，renderSingbox 跳过
-				QuanX: buildExternalQuanX(*item.external),
-			})
-			continue
-		}
-		credential := item.credential
-		if credential == "" {
-			credential = uuid
-		}
-		clash, err := buildProxy(item.node, item.rc, credential)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("节点「%s」构造 clash 代理失败：%v", item.node.Name, err))
-			continue
-		}
-		singbox, err := buildSbOutbound(item.node, item.rc, credential)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("节点「%s」构造 sing-box 出站失败：%v", item.node.Name, err))
-			continue
-		}
-		country := ""
-		if server, serverErr := s.st.ServerByID(ctx, item.node.ServerID); serverErr == nil {
-			country = strings.ToUpper(server.CountryCode)
-		}
-		out = append(out, compiledNode{
-			Name: clash.Name, CountryCode: country, Clash: clash, Singbox: singbox,
-			QuanX: buildQuanXLine(item.node, item.rc, credential),
-		})
+	catalog, err := s.loadSubscriptionCatalog(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	return out, warnings, nil
+	return s.compileNodesWithCatalog(ctx, items, uuid, catalog)
 }
 
 func expandPolicy(policy *portablePolicy, nodes []compiledNode, panelShort string) ([]string, error) {
