@@ -13,6 +13,23 @@ import (
 	"time"
 )
 
+// runnerState distinguishes a confirmed running/stopped xray from probe
+// timeouts/errors and from systemd-managed auto-restart transitions.
+type runnerState int
+
+const (
+	runnerStateUnknown runnerState = iota
+	runnerStateRunning
+	runnerStateStopped
+	runnerStateStarting
+)
+
+// runnerStateProber is optionally implemented by runners that can distinguish
+// confirmed state from probe uncertainty/systemd auto-restart.
+type runnerStateProber interface {
+	probeState(ctx context.Context) runnerState
+}
+
 // Runner 抽象 xray 服务控制（§6 兜底重启）：
 // 生产环境用 systemd（systemctl restart xray），dev 环境用 exec（直接拉起子进程）。
 type Runner interface {
@@ -102,11 +119,55 @@ func trimDetail(s string) string {
 	return s
 }
 
-// IsRunning 实现 Runner。
-func (r *SystemdRunner) IsRunning(ctx context.Context) bool {
+// systemdActiveStateState maps `systemctl is-active` output to a runner state.
+// activating/auto-restart/deactivating are systemd-managed transitions that
+// the guardian must observe without racing a competing restart.
+func systemdActiveStateState(state string) runnerState {
+	switch state {
+	case "active", "reloading", "refreshing":
+		return runnerStateRunning
+	case "activating", "deactivating", "auto-restart",
+		"start-pre", "start", "start-post",
+		"stop", "stop-watchdog", "stop-sigterm", "stop-sigkill", "stop-post",
+		"final-watchdog", "final-sigterm", "final-sigkill":
+		return runnerStateStarting
+	case "inactive", "failed", "dead", "maintenance", "exited":
+		return runnerStateStopped
+	default:
+		if strings.HasPrefix(state, "auto-restart") ||
+			strings.HasPrefix(state, "start-") ||
+			strings.HasPrefix(state, "stop-") ||
+			strings.HasPrefix(state, "final-") {
+			return runnerStateStarting
+		}
+		return runnerStateUnknown
+	}
+}
+
+func (r *SystemdRunner) probeState(ctx context.Context) runnerState {
+	if ctx.Err() != nil {
+		return runnerStateUnknown
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout)
 	defer cancel()
-	return exec.CommandContext(cmdCtx, "systemctl", "is-active", "--quiet", r.unit).Run() == nil
+	out, err := exec.CommandContext(cmdCtx, "systemctl", "is-active", r.unit).Output()
+	if cmdCtx.Err() != nil || ctx.Err() != nil {
+		return runnerStateUnknown
+	}
+	state := strings.TrimSpace(string(out))
+	if state == "" {
+		if err == nil {
+			// Compatibility with command wrappers that only signal via exit code.
+			return runnerStateRunning
+		}
+		return runnerStateUnknown
+	}
+	return systemdActiveStateState(state)
+}
+
+// IsRunning 实现 Runner。
+func (r *SystemdRunner) IsRunning(ctx context.Context) bool {
+	return r.probeState(ctx) == runnerStateRunning
 }
 
 // Stop 实现 Runner。
@@ -130,10 +191,17 @@ func (r *SystemdRunner) InstanceID(ctx context.Context) string {
 	return processInstanceID(pid)
 }
 
+// execRunnerStartupObservation bounds how long ExecRunner waits after Start to
+// detect a start-then-crash configuration error. Variable for tests.
+var execRunnerStartupObservation = 500 * time.Millisecond
+
 // ExecRunner 直接拉起 xray 子进程（dev 联调用，输出并入 agent 日志）。
 type ExecRunner struct {
 	bin        string
 	configPath string
+	// startupObservation optionally overrides execRunnerStartupObservation for
+	// this runner instance (tests).
+	startupObservation time.Duration
 
 	mu          sync.Mutex
 	cmd         *exec.Cmd
@@ -191,8 +259,15 @@ func (r *ExecRunner) Restart(ctx context.Context) error {
 		close(done)
 	}()
 	// 短暂观察，尽早发现"启动即崩"（如配置实际不可用）。
-	time.Sleep(500 * time.Millisecond)
+	delay := r.startupObservation
+	if delay <= 0 {
+		delay = execRunnerStartupObservation
+	}
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	if !r.running.Load() {
+		r.stopLocked()
 		return fmt.Errorf("xray 启动后立即退出")
 	}
 	return nil
@@ -217,6 +292,16 @@ func (r *ExecRunner) stopLocked() {
 // IsRunning 实现 Runner。
 func (r *ExecRunner) IsRunning(context.Context) bool {
 	return r.running.Load()
+}
+
+func (r *ExecRunner) probeState(ctx context.Context) runnerState {
+	if ctx.Err() != nil {
+		return runnerStateUnknown
+	}
+	if r.running.Load() {
+		return runnerStateRunning
+	}
+	return runnerStateStopped
 }
 
 // Stop 实现 Runner：杀掉 xray 子进程（未运行时为空操作）。

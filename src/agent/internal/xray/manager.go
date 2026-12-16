@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"lattix/agent/internal/fileutil"
 	"lattix/agent/internal/state"
 	"lattix/shared"
 )
@@ -39,6 +40,32 @@ type Manager struct {
 	chainPieces []state.ChainPiece // 链跳配置件落盘记录（§21.1，重启重建与重发幂等）
 
 	mu sync.Mutex // 串行化一切配置变更，避免并发写坏 config.json
+
+	// 内存配置模型：缓存最近解析的 config.json + 磁盘 mtime/size/hash 校验，
+	// 避免每次 ApplyNode/mutateUser/RemoveNode 都重读并整份 Unmarshal。
+	configMu    sync.Mutex
+	configCache configCacheState
+
+	// xray run -test 校验结果缓存（按配置内容 hash，LRU/FIFO 上限 128）。
+	validationMu    sync.Mutex
+	validationCache map[string]struct{}
+	validationOrder []string
+
+	// xray 运行态崩溃自愈守护状态（guardian.go）。
+	guardianMu            sync.Mutex
+	guardianDesired       bool
+	guardianDisabled      bool
+	guardianSuspended     int
+	guardianStarted       bool
+	guardianDown          bool
+	guardianFailures      int
+	guardianNextAttempt   time.Time
+	guardianRunningSince  time.Time
+	guardianSkipLogged    bool
+	guardianCheckInterval time.Duration
+	guardianBackoff       []time.Duration
+	guardianStableAfter   time.Duration
+	guardianProbeTimeout  time.Duration
 
 	// 状态缓存（RC3）：Version/StatsInstanceID 只读缓存，绝不直接 fork；由
 	// RefreshStatus（初始、升级/重启后、main 周期刷新、过期时后台刷新）更新。
@@ -75,13 +102,17 @@ const defaultReleaseBase = "https://github.com/XTLS/Xray-core/releases/download"
 // NewManager 创建 xray 管理器。
 func NewManager(bin, configPath, apiAddr string, runner Runner) *Manager {
 	m := &Manager{
-		bin:               bin,
-		configPath:        configPath,
-		apiAddr:           apiAddr,
-		hot:               NewHotClient(apiAddr),
-		runner:            runner,
-		releaseBase:       defaultReleaseBase,
-		statusExecTimeout: xrayStatusExecTimeout,
+		bin:                   bin,
+		configPath:            configPath,
+		apiAddr:               apiAddr,
+		hot:                   NewHotClient(apiAddr),
+		runner:                runner,
+		releaseBase:           defaultReleaseBase,
+		statusExecTimeout:     xrayStatusExecTimeout,
+		validationCache:       make(map[string]struct{}),
+		guardianCheckInterval: defaultGuardianCheckInterval,
+		guardianBackoff:       append([]time.Duration(nil), defaultGuardianBackoff...),
+		guardianStableAfter:   defaultGuardianStableAfter,
 	}
 	if hookable, ok := runner.(interface{ setRestartHook(func()) }); ok && hookable != nil {
 		hookable.setRestartHook(func() { m.hot.Reset() })
@@ -115,6 +146,8 @@ func (m *Manager) ResetForPanelRebind() error {
 	m.chainPieces = nil
 	m.lastHash = ""
 	m.drifted = false
+	m.invalidateConfigCache()
+	m.clearGuardianDesired()
 	if m.hot != nil {
 		m.hot.Reset()
 	}
@@ -202,6 +235,7 @@ func (m *Manager) triggerAsyncStatusRefresh() {
 	}
 	go func() {
 		defer m.refreshRunning.Store(false)
+		defer xrayRecoverPanic("xray status refresh")
 		_ = m.RefreshStatus(context.Background())
 	}()
 }
@@ -211,7 +245,10 @@ func (m *Manager) RunStatusRefresh(ctx context.Context, interval time.Duration) 
 	if interval <= 0 {
 		interval = statusRefreshInterval
 	}
-	_ = m.RefreshStatus(ctx)
+	func() {
+		defer xrayRecoverPanic("xray status refresh initial")
+		_ = m.RefreshStatus(ctx)
+	}()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -219,13 +256,17 @@ func (m *Manager) RunStatusRefresh(ctx context.Context, interval time.Duration) 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = m.RefreshStatus(ctx)
+			func() {
+				defer xrayRecoverPanic("xray status refresh loop")
+				_ = m.RefreshStatus(ctx)
+			}()
 		}
 	}
 }
 
 // Close 释放 HotClient 持有的持久化 gRPC 连接。
 func (m *Manager) Close() error {
+	m.DisableGuardian()
 	if m.hot != nil {
 		return m.hot.Close()
 	}
@@ -356,56 +397,123 @@ func (m *Manager) RemoveUser(uuid string, params map[string]shared.UserNodeParam
 	return m.mutateUser(uuid, false, params)
 }
 
+// UserMutation describes one pure user add/remove change inside a coalesced batch.
+type UserMutation struct {
+	UUID   string
+	Add    bool
+	Params map[string]shared.UserNodeParams
+}
+
+// ApplyUserMutations merges a batch of pure user add/remove changes into one
+// in-memory config edit, one validation/atomic commit, and per-user hot RPCs
+// reusing the shared HotClient long-lived connection. It returns one error per
+// input mutation; a nil entry means the change is effective.
+func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
+	errs := make([]error, len(mutations))
+	if len(mutations) == 0 {
+		return errs
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, err := m.loadConfig()
+	if err != nil {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	type pendingUserOp struct {
+		index  int
+		uuid   string
+		add    bool
+		params map[string]shared.UserNodeParams
+		tags   []string
+	}
+	var pending []pendingUserOp
+	for i, op := range mutations {
+		cand, tags := cur.mutateClients(op.UUID, op.Add, op.Params)
+		if len(tags) == 0 {
+			continue // 无节点或用户已处于目标状态
+		}
+		cur = cand
+		pending = append(pending, pendingUserOp{
+			index: i, uuid: op.UUID, add: op.Add, params: op.Params, tags: tags,
+		})
+	}
+	if len(pending) == 0 {
+		return errs
+	}
+	if err := m.commitConfig(cur); err != nil {
+		for _, op := range pending {
+			errs[op.index] = err
+		}
+		return errs
+	}
+	restarted := false
+	for _, op := range pending {
+		if restarted {
+			break
+		}
+		verb := "add"
+		if !op.add {
+			verb = "remove"
+		}
+		for _, tag := range op.tags {
+			opCopy, tagCopy := op, tag
+			hotOK, err := m.withRestartFallback(func() error {
+				if opCopy.add {
+					return m.hot.AddUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
+				}
+				return m.hot.RemoveUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
+			}, "%s user on %s", "热"+verb+"用户", verb, tagCopy)
+			if err != nil {
+				// Restart fallback failed and rolled the config back to the
+				// pre-batch snapshot: every changed mutation in this batch failed.
+				for _, changed := range pending {
+					if errs[changed.index] == nil {
+						errs[changed.index] = err
+					}
+				}
+				return errs
+			}
+			if !hotOK {
+				// Restart loaded the full committed config for all users at once.
+				restarted = true
+				break
+			}
+		}
+	}
+	return errs
+}
+
+func (m *Manager) mutateUser(uuid string, add bool, params map[string]shared.UserNodeParams) error {
+	return m.ApplyUserMutations([]UserMutation{{UUID: uuid, Add: add, Params: params}})[0]
+}
+
 // PurgeXray 停止并移除 agent 管理的 xray（uninstall purge_xray=true，§5）：
 // 停止运行中的 xray 后删除二进制（含升级备份 .bak）与 config.json。
 func (m *Manager) PurgeXray() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.disableGuardianLocked()
+	m.invalidateConfigCache()
+	m.clearValidationCache()
 	if m.hot != nil {
 		_ = m.hot.Close()
 	}
-	if err := m.runner.Stop(context.Background()); err != nil {
-		log.Printf("xray: purge stop: %v", err)
+	resume := m.suspendGuardian()
+	defer resume()
+	if m.runner != nil {
+		if err := m.runner.Stop(context.Background()); err != nil {
+			log.Printf("xray: purge stop: %v", err)
+		}
 	}
 	for _, p := range []string{m.bin, m.bin + ".bak", m.configPath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("xray: purge remove %s: %v", p, err)
 		}
 	}
-}
-
-func (m *Manager) mutateUser(uuid string, add bool, params map[string]shared.UserNodeParams) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	cur, err := m.loadConfig()
-	if err != nil {
-		return err
-	}
-	cand, tags := cur.mutateClients(uuid, add, params)
-	if len(tags) == 0 {
-		return nil // 无节点或用户已处于目标状态
-	}
-	if err := m.commitConfig(cand); err != nil {
-		return err
-	}
-	verb := "add"
-	if !add {
-		verb = "remove"
-	}
-	for _, tag := range tags {
-		hotOK, err := m.withRestartFallback(func() error {
-			if add {
-				return m.hot.AddUser(tag, params[tag], uuid)
-			}
-			return m.hot.RemoveUser(tag, params[tag], uuid)
-		}, "%s user on %s", "热"+verb+"用户", verb, tag)
-		if err != nil {
-			return err
-		}
-		if !hotOK {
-			return nil // 重启后全部生效，无需继续逐 tag 热操作
-		}
-	}
-	return nil
 }
 
 // withRestartFallback 执行一次热操作（§6 步骤 5）；失败时记日志（logFmt 为
@@ -428,10 +536,40 @@ func (m *Manager) withRestartFallback(hotOp func() error, logFmt, opDesc string,
 
 // commitConfig 落地候选配置：写临时文件 → xray run -test 校验（§6 步骤 3）→
 // 备份当前配置 → 原子替换（§6 步骤 4）。
+// 内存配置缓存与按内容 hash 的校验缓存用于消除批量操作中重复整份读取、
+// 无变化重写与重复子进程校验；失败路径与原子落盘/回滚语义保持不变。
 func (m *Manager) commitConfig(cand fullConfig) error {
 	b, err := json.MarshalIndent(cand, "", "  ")
 	if err != nil {
 		return err
+	}
+	h := hashBytes(b)
+	if !m.drifted && m.configFileMatchesHash(h) {
+		// No-op write, but validation must still be proven for this content
+		// hash (never trust an unvalidated external disk config).
+		if !m.validationCached(h) {
+			if err := m.validateConfigFile(m.configPath, h); err != nil {
+				return err
+			}
+		}
+		// Refresh .prev to the current disk snapshot before returning: a later
+		// hot-RPC failure + restart failure must roll back to this snapshot,
+		// not to an older pre-operational config.
+		prev, prevErr := m.previousConfigBytes()
+		if prevErr == nil {
+			if err := m.writePrevBackup(prev); err != nil {
+				return err
+			}
+			m.lastHash = h
+			m.drifted = false
+			m.noteDesiredRunning()
+			return nil
+		}
+		if !errors.Is(prevErr, os.ErrNotExist) {
+			return fmt.Errorf("snapshot previous xray config: %w", prevErr)
+		}
+		// The file disappeared between the hash check and snapshot; fall
+		// through to the normal atomic write path.
 	}
 	dir := filepath.Dir(m.configPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -452,25 +590,30 @@ func (m *Manager) commitConfig(cand fullConfig) error {
 		return err
 	}
 
-	// 校验失败则丢弃（§6 步骤 3）；显式超时避免坏配置/异常二进制永久卡住配置锁。
-	testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
-	out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", tmpPath).CombinedOutput()
-	cancelTest()
-	if err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
+	if !m.validationCached(h) {
+		if err := m.validateConfigFile(tmpPath, h); err != nil {
+			os.Remove(tmpPath)
+			return err
+		}
 	}
 	// 备份上一份可用配置（回滚用，§6 步骤 7）。
-	if prev, err := os.ReadFile(m.configPath); err == nil {
-		prevPath := m.configPath + ".prev"
-		if err := os.WriteFile(prevPath, prev, 0o600); err != nil {
+	prev, prevErr := m.previousConfigBytes()
+	switch {
+	case prevErr == nil:
+		if err := m.writePrevBackup(prev); err != nil {
 			os.Remove(tmpPath)
 			return err
 		}
-		if err := os.Chmod(prevPath, 0o600); err != nil {
+	case errors.Is(prevErr, os.ErrNotExist):
+		// No previous config exists; drop any stale .prev so rollback cannot
+		// resurrect an unrelated older config.
+		if err := os.Remove(m.configPath + ".prev"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			os.Remove(tmpPath)
 			return err
 		}
+	default:
+		os.Remove(tmpPath)
+		return fmt.Errorf("snapshot previous xray config: %w", prevErr)
 	}
 	if err := os.Rename(tmpPath, m.configPath); err != nil {
 		return err
@@ -478,9 +621,28 @@ func (m *Manager) commitConfig(cand fullConfig) error {
 	if err := os.Chmod(m.configPath, 0o600); err != nil {
 		return err
 	}
-	m.lastHash = hashBytes(b) // §17 漂移检测基线
-	m.drifted = false         // 已按受管状态落盘，漂移视为修复
+	m.lastHash = h    // §17 漂移检测基线
+	m.drifted = false // 已按受管状态落盘，漂移视为修复
+	m.storeConfigCache(cand.clone(), b, h)
+	m.noteDesiredRunning()
 	return nil
+}
+
+// validateConfigFile runs xray run -test with an explicit timeout and caches
+// success by config content hash.
+func (m *Manager) validateConfigFile(path, hash string) error {
+	testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
+	out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", path).CombinedOutput()
+	cancelTest()
+	if err != nil {
+		return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	m.rememberValidated(hash)
+	return nil
+}
+
+func (m *Manager) writePrevBackup(prev []byte) error {
+	return fileutil.WriteFileAtomic(m.configPath+".prev", prev, 0o600)
 }
 
 // ConfigDrift 检测配置文件是否被外部修改（§17 reconcile）：
@@ -490,15 +652,19 @@ func (m *Manager) ConfigDrift() (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	b, err := os.ReadFile(m.configPath)
+	info, err := os.Stat(m.configPath)
 	if errors.Is(err, os.ErrNotExist) {
+		m.invalidateConfigCache()
 		m.drifted = m.lastHash != "" // 文件被删除视为漂移
 		return m.drifted, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	h := hashBytes(b)
+	h, err := m.configHashForStat(info)
+	if err != nil {
+		return false, err
+	}
 	if m.lastHash == "" {
 		m.lastHash = h
 		return false, nil
@@ -525,23 +691,67 @@ func (m *Manager) restorePrev() {
 			return
 		}
 		if b, err := os.ReadFile(m.configPath); err == nil {
-			m.lastHash = hashBytes(b)
+			h := hashBytes(b)
+			m.lastHash = h
+			var fc fullConfig
+			if json.Unmarshal(b, &fc) == nil {
+				m.storeConfigCache(fc, b, h)
+			} else {
+				m.invalidateConfigCache()
+			}
+		} else {
+			m.invalidateConfigCache()
 		}
 	}
 }
 
 // loadConfig 读取 config.json；不存在或损坏时以骨架重建（agent 独占管理，§6）。
 // 重建（缺失/损坏/漂移净化）均并入落盘的链 piece 记录（§21.1，与节点同等地位）。
+// 常规路径命中内存配置缓存（mtime/size/hash 校验），外部文件变化时自动重载。
 func (m *Manager) loadConfig() (fullConfig, error) {
-	b, err := os.ReadFile(m.configPath)
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+
+	info, err := os.Stat(m.configPath)
 	if errors.Is(err, os.ErrNotExist) {
+		m.configCache = configCacheState{}
 		return m.mergePieces(m.skeleton()), nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(m.configPath, 0o600); err != nil {
-		return nil, fmt.Errorf("secure xray config permissions: %w", err)
+	if info.Mode().Perm() != 0o600 {
+		if err := os.Chmod(m.configPath, 0o600); err != nil {
+			return nil, fmt.Errorf("secure xray config permissions: %w", err)
+		}
+		if refreshed, statErr := os.Stat(m.configPath); statErr == nil {
+			info = refreshed
+		}
+	}
+	if m.configCache.metadataMatches(info) {
+		if m.drifted {
+			return m.sanitizeDriftedConfig(m.configCache.parsed), nil
+		}
+		return m.configCache.parsed.clone(), nil
+	}
+	b, err := os.ReadFile(m.configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		m.configCache = configCacheState{}
+		return m.mergePieces(m.skeleton()), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	h := hashBytes(b)
+	if m.configCache.valid && m.configCache.hash == h {
+		m.configCache.modTime = info.ModTime()
+		m.configCache.size = info.Size()
+		m.configCache.raw = b
+		m.configCache.identity = fileIdentityFromInfo(info)
+		if m.drifted {
+			return m.sanitizeDriftedConfig(m.configCache.parsed), nil
+		}
+		return m.configCache.parsed.clone(), nil
 	}
 	var fc fullConfig
 	if err := json.Unmarshal(b, &fc); err != nil {
@@ -553,22 +763,18 @@ func (m *Manager) loadConfig() (fullConfig, error) {
 		if rerr := os.Chmod(broken, 0o600); rerr != nil {
 			return nil, rerr
 		}
+		m.configCache = configCacheState{}
 		return m.mergePieces(m.skeleton()), nil
 	}
-	if m.drifted {
-		// §17 漂移修复：以骨架 + 受管节点 inbound + 链 piece 为基，丢弃外部改动的其他内容。
-		san := m.skeleton()
-		var kept []json.RawMessage
-		for _, raw := range fc.inbounds() {
-			if strings.HasPrefix(inboundTag(raw), "node_") {
-				kept = append(kept, raw)
-			}
-		}
-		san.setInbounds(kept)
-		log.Printf("xray: 配置漂移修复，以净化配置为基（保留 %d 个节点 inbound）", len(kept))
-		return m.mergePieces(san), nil
+	m.configCache = configCacheState{
+		valid: true, parsed: fc, raw: b, hash: h,
+		modTime: info.ModTime(), size: info.Size(),
+		identity: fileIdentityFromInfo(info),
 	}
-	return fc, nil
+	if m.drifted {
+		return m.sanitizeDriftedConfig(fc), nil
+	}
+	return fc.clone(), nil
 }
 
 // skeleton 生成基础配置：api.listen 直接监听 gRPC（热操作 + stats 查询通道）+ freedom outbound。
@@ -605,15 +811,11 @@ func (m *Manager) QueryOnlineUsers() ([]shared.OnlineUserStat, error) {
 	return m.hot.QueryOnlineUsers()
 }
 
-// TelemetryFeaturesSatisfied 是无锁快速判定（直接读取配置，不获取 m.mu）：
-// 仅检查当前配置文件是否已包含遥测所需的 stats/policy/StatsService 字段。
+// TelemetryFeaturesSatisfied 是无锁快速判定（读取内存配置缓存，不获取 m.mu）：
+// 仅检查当前配置是否已包含遥测所需的 stats/policy/StatsService 字段。
 func (m *Manager) TelemetryFeaturesSatisfied() bool {
-	raw, err := os.ReadFile(m.configPath)
-	if err != nil {
-		return false
-	}
-	var cand map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &cand); err != nil || cand == nil {
+	cand, ok := m.peekConfig()
+	if !ok || cand == nil {
 		return false
 	}
 	if _, ok := cand["stats"]; !ok {
@@ -639,6 +841,7 @@ func (m *Manager) EnsureTelemetryFeaturesAsync() {
 	}
 	go func() {
 		defer m.telemetryEnsure.Store(false)
+		defer xrayRecoverPanic("ensure telemetry features")
 		if m.TelemetryFeaturesSatisfied() {
 			return
 		}

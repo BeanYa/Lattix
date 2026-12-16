@@ -60,7 +60,7 @@ type commandResultStore struct {
 func newCommandResultStore(path string) (*commandResultStore, error) {
 	store := &commandResultStore{path: path, records: make(map[string]commandResultRecord)}
 	if err := store.load(); err != nil {
-		return nil, err
+		log.Printf("load command results: %v (starting with empty results)", err)
 	}
 	return store, nil
 }
@@ -71,33 +71,59 @@ func (s *commandResultStore) load() error {
 		return nil
 	}
 	if err != nil {
-		return err
+		s.quarantineCorrupt(fmt.Errorf("read command results: %w", err))
+		return nil
 	}
 	if len(raw) == 0 {
 		return nil
 	}
 	var journal commandResultJournal
 	if err := json.Unmarshal(raw, &journal); err != nil {
-		return fmt.Errorf("decode command results: %w", err)
+		s.quarantineCorrupt(fmt.Errorf("decode command results: %w", err))
+		return nil
 	}
 	if journal.Version != 1 {
-		return fmt.Errorf("unsupported command results version %d", journal.Version)
+		s.quarantineCorrupt(fmt.Errorf("unsupported command results version %d", journal.Version))
+		return nil
 	}
+	records := make(map[string]commandResultRecord, len(journal.Results))
+	order := make([]string, 0, len(journal.Results))
 	for _, rec := range journal.Results {
 		if !shared.ValidMessageID(rec.RequestID) {
-			return fmt.Errorf("invalid stored command result request_id %q", rec.RequestID)
+			s.quarantineCorrupt(fmt.Errorf("invalid stored command result request_id %q", rec.RequestID))
+			return nil
 		}
 		env := rec.Envelope()
 		if err := env.Validate(); err != nil {
-			return fmt.Errorf("invalid stored command result: %w", err)
+			s.quarantineCorrupt(fmt.Errorf("invalid stored command result: %w", err))
+			return nil
 		}
-		if _, exists := s.records[rec.RequestID]; exists {
-			return errors.New("duplicate stored command result request_id")
+		if _, exists := records[rec.RequestID]; exists {
+			s.quarantineCorrupt(errors.New("duplicate stored command result request_id"))
+			return nil
 		}
-		s.records[rec.RequestID] = rec
-		s.order = append(s.order, rec.RequestID)
+		records[rec.RequestID] = rec
+		order = append(order, rec.RequestID)
 	}
+	s.records = records
+	s.order = order
 	return nil
+}
+
+// quarantineCorrupt atomically backs up a damaged results journal and resets
+// the in-memory store to empty so the Agent never crash-loops on startup.
+func (s *commandResultStore) quarantineCorrupt(cause error) {
+	s.records = make(map[string]commandResultRecord)
+	s.order = nil
+	backup, err := fileutil.BackupCorruptFile(s.path)
+	switch {
+	case backup == "":
+		log.Printf("command results: %s corrupted (%v); rename backup failed: %v (starting with empty results)", s.path, cause, err)
+	case err != nil:
+		log.Printf("command results: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (starting with empty results)", s.path, cause, backup, err)
+	default:
+		log.Printf("command results: %s corrupted (%v); backed up to %s and starting with empty results", s.path, cause, backup)
+	}
 }
 
 func (s *commandResultStore) persistenceLocked() error {

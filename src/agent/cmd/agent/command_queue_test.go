@@ -135,7 +135,7 @@ func TestCommandTransitions(t *testing.T) {
 	}
 }
 
-func TestPersistentCommandQueueRejectsUnknownState(t *testing.T) {
+func TestPersistentCommandQueueQuarantinesInvalidJournal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "commands.json")
 	journal := commandQueueJournal{Version: 1, Commands: []queuedAgentCommand{{
 		Envelope: queuedEnvelope(shared.TypeUpgradeAgent), State: "bogus", CreatedAt: time.Now().UTC(),
@@ -147,7 +147,28 @@ func TestPersistentCommandQueueRejectsUnknownState(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newPersistentCommandQueue(path, nil); err == nil {
-		t.Fatal("queue accepted an unknown persisted command state")
+	queue, err := newPersistentCommandQueue(path, nil)
+	if err != nil {
+		t.Fatalf("queue failed startup on invalid journal: %v", err)
+	}
+	if queue == nil {
+		t.Fatal("queue is nil after corrupt recovery")
+	}
+	queue.mu.Lock()
+	count := len(queue.commands)
+	queue.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("queue commands after invalid journal recovery = %d, want 0", count)
+	}
+	matches, _ := filepath.Glob(path + ".corrupt.*")
+	if len(matches) != 1 {
+		t.Fatalf("corrupt backups = %v, want exactly one", matches)
+	}
+	backupRaw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(backupRaw) != string(raw) {
+		t.Fatalf("backup content = %s, want %s", backupRaw, raw)
 	}
 }

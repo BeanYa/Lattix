@@ -62,8 +62,10 @@ func applyTo(version, releaseBase, currentVersion, defaultRepo, executable strin
 		if repo == "" {
 			return false, fmt.Errorf("使用镜像下载基址时须显式指定版本（vX.Y.Z），不支持 latest")
 		}
-		v, err := external.GitHubLatestReleaseTag(context.Background(), &http.Client{Timeout: 30 * time.Second},
+		latestCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		v, err := external.GitHubLatestReleaseTag(latestCtx, &http.Client{Timeout: 30 * time.Second},
 			"https://api.github.com/repos/"+repo)
+		cancel()
 		if err != nil {
 			return false, err
 		}
@@ -240,7 +242,9 @@ func verifySHA256(sumsPath, asset, filePath string) error {
 // download 下载 URL 到本地文件。
 func download(url, path string) error {
 	client := external.ExternalFileRequester{Doer: &http.Client{Timeout: httpTimeout}}
-	return client.Download(context.Background(), url, path, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), httpTimeout+30*time.Second)
+	defer cancel()
+	return client.Download(ctx, url, path, nil)
 }
 
 // extractAgentBundle 从发布包中提取 agent 与 latx-ag，忽略其他条目。

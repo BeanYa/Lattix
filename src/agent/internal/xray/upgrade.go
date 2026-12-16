@@ -38,8 +38,10 @@ func (m *Manager) UpgradeXray(version string) error {
 			// 实际版本由升级后的版本校验与 telemetry 上报，无需 API 返回的版本号。
 			return m.upgradeXray("latest", "latest/download")
 		}
-		v, err := external.GitHubLatestReleaseTag(context.Background(), &http.Client{Timeout: 30 * time.Second},
+		latestCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		v, err := external.GitHubLatestReleaseTag(latestCtx, &http.Client{Timeout: 30 * time.Second},
 			"https://api.github.com/repos/XTLS/Xray-core")
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -95,6 +97,8 @@ func (m *Manager) upgradeXray(expectVer, dlRef string) error {
 	// 仅在原子替换/重启/校验/回滚短临界区持有配置锁 m.mu（RC3）。
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	resumeGuardian := m.suspendGuardian()
+	defer resumeGuardian()
 
 	// 备份并原子替换（运行中的进程持有旧 inode，重启后生效）。
 	backup := m.bin + ".bak"
@@ -104,6 +108,9 @@ func (m *Manager) upgradeXray(expectVer, dlRef string) error {
 	if err := fileutil.CopyFileAtomic(binPath, m.bin, 0o755); err != nil {
 		return fmt.Errorf("替换 xray 二进制失败: %w", err)
 	}
+	// 新二进制可能改变配置校验语义：清空旧的 run -test 结果缓存。
+	m.clearValidationCache()
+	m.noteDesiredRunning()
 
 	if m.hot != nil {
 		m.hot.Reset()
@@ -133,8 +140,11 @@ func (m *Manager) restartRunner(ctx context.Context) error {
 
 // restartRunnerAndRefresh 重启 xray 并立即刷新状态缓存（版本/运行状态/实例 ID）。
 // 无论重启成功与否都主动失效 HotClient 单例连接，避免下一次热操作复用旧进程/
-// 半开连接误判失败后触发多余降级重启。
+// 半开连接误判失败后触发多余降级重启。重启窗口会暂停崩溃守护，避免把主动
+// 重启过程中的短暂 stopped 状态误判为崩溃。
 func (m *Manager) restartRunnerAndRefresh(ctx context.Context) error {
+	resume := m.suspendGuardian()
+	defer resume()
 	err := m.restartRunner(ctx)
 	if m.hot != nil {
 		m.hot.Reset()
@@ -152,6 +162,7 @@ func (m *Manager) rollbackXray(backup string) {
 		log.Printf("xray rollback: 从 %s 恢复二进制失败: %v", backup, err)
 		return
 	}
+	m.clearValidationCache()
 	if err := m.restartRunnerAndRefresh(context.Background()); err != nil {
 		log.Printf("xray rollback: 回滚后重启失败: %v", err)
 	}
@@ -160,7 +171,9 @@ func (m *Manager) rollbackXray(backup string) {
 // downloadFile 下载 URL 到本地文件。
 func downloadFile(url, path string) error {
 	client := external.ExternalFileRequester{Doer: &http.Client{Timeout: upgradeHTTPTimeout}}
-	return client.Download(context.Background(), url, path, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), upgradeHTTPTimeout+30*time.Second)
+	defer cancel()
+	return client.Download(ctx, url, path, nil)
 }
 
 // verifyDgst 校验 .dgst 中的 SHA2-256 与文件实际值一致。

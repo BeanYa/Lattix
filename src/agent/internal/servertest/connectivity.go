@@ -68,12 +68,18 @@ func (r *Runner) runConnectivity(ctx context.Context, category shared.ServerTest
 		go func() {
 			defer wg.Done()
 			for index := range jobs {
-				results[index] = runConnectivityTarget(ctx, targets[index], client)
+				func() {
+					defer recoverTestPanic("server test connectivity target")
+					results[index] = runConnectivityTarget(ctx, targets[index], client)
+				}()
 				completedMu.Lock()
 				completed++
 				current := completed
 				completedMu.Unlock()
-				update(current, len(targets), targets[index].Label)
+				func() {
+					defer recoverTestPanic("server test connectivity progress")
+					update(current, len(targets), targets[index].Label)
+				}()
 			}
 		}()
 	}

@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -77,6 +79,7 @@ type Manager struct {
 	resultPath       string
 	agentVersion     string
 	journal          *taskJournal
+	journalCorrupt   bool
 	progress         *shared.ServerTestProgressPayload
 	lastProgressSent time.Time
 	sender           Sender
@@ -88,7 +91,7 @@ type Manager struct {
 
 func NewManager(dataDir, agentVersion string) (*Manager, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, err
+		log.Printf("server test: create data dir %s: %v (persistence unavailable, continuing in memory)", dataDir, err)
 	}
 	manager := &Manager{
 		dataDir: dataDir, journalPath: filepath.Join(dataDir, "server-test-task.json"),
@@ -97,22 +100,39 @@ func NewManager(dataDir, agentVersion string) (*Manager, error) {
 		wake: make(chan struct{}, 1), idle: make(chan struct{}),
 	}
 	if err := manager.load(); err != nil {
-		return nil, err
+		log.Printf("server test journal: %v (starting with empty state)", err)
 	}
-	if manager.journal == nil || manager.journal.State == taskStateCompleted {
-		if manager.journal != nil {
+	switch {
+	case manager.journal == nil:
+		if manager.journalCorrupt {
+			// Preserve any stale result next to its corrupt journal instead of
+			// silently deleting it: it may correspond to the damaged task.
+			manager.quarantineResultFile(errors.New("server test journal was corrupt"))
+		} else {
 			_ = os.Remove(manager.resultPath)
 		}
 		close(manager.idle)
 		manager.executionDone = make(chan struct{})
 		close(manager.executionDone)
-	} else if manager.journal.State == taskStateResultPending {
+	case manager.journal.State == taskStateCompleted:
+		_ = os.Remove(manager.resultPath)
+		close(manager.idle)
 		manager.executionDone = make(chan struct{})
 		close(manager.executionDone)
-	} else if manager.journal.State == taskStateRunning {
+	case manager.journal.State == taskStateResultPending:
+		manager.executionDone = make(chan struct{})
+		close(manager.executionDone)
+	case manager.journal.State == taskStateRunning:
 		manager.executionDone = make(chan struct{})
 		if err := manager.recordInterruptedResult(); err != nil {
-			return nil, err
+			// Never brick startup on an unrecoverable interrupted-task journal:
+			// log, back up the journal/result, and continue in idle state.
+			log.Printf("server test journal: interrupted task recovery failed: %v (backing up journal and continuing in idle state)", err)
+			manager.quarantineJournal(errors.New("interrupted task recovery failed"))
+			manager.quarantineResultFile(errors.New("interrupted task recovery failed"))
+			close(manager.idle)
+			manager.executionDone = make(chan struct{})
+			close(manager.executionDone)
 		}
 	}
 	go manager.deliveryLoop()
@@ -218,6 +238,24 @@ func (m *Manager) HandleResponse(envelope shared.Envelope) bool {
 }
 
 func (m *Manager) run(payload shared.ServerTestRunPayload) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in server test worker: %v\n%s", r, debug.Stack())
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			report := shared.ServerTestReport{
+				SchemaVersion: shared.ServerTestSchemaVersion,
+				TaskID:        payload.TaskID, Generation: payload.Generation,
+				Status: shared.ServerTestFailed, StartedAt: now, CompletedAt: now,
+				AgentVersion: m.agentVersion, CatalogVersion: payload.Catalog.Version,
+				Environment: inspectEnvironment("degraded", "worker panic"),
+				ErrorCode:   "worker_panic", ErrorMessage: fmt.Sprintf("worker panic: %v", r),
+			}
+			if err := m.persistResult(report); err != nil {
+				log.Printf("server test: persist panic result: %v", err)
+			}
+			m.signal()
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), taskTimeout+time.Minute)
 	defer cancel()
 	report, err := RunWorker(ctx, m.dataDir, m.agentVersion, payload, m.reportProgress)
@@ -326,17 +364,27 @@ func (m *Manager) persistResult(report shared.ServerTestReport) error {
 func (m *Manager) deliveryLoop() {
 	for {
 		<-m.wake
-		for {
-			m.mu.Lock()
-			ready := m.journal != nil && m.journal.State == taskStateResultPending && m.journal.Manifest != nil && m.sender != nil
-			m.mu.Unlock()
-			if !ready {
-				break
-			}
-			if err := m.deliverOnce(); err != nil {
-				time.AfterFunc(10*time.Second, m.signal)
-				break
-			}
+		m.drainDelivery()
+	}
+}
+
+func (m *Manager) drainDelivery() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in server test delivery loop: %v\n%s", r, debug.Stack())
+			time.AfterFunc(10*time.Second, m.signal)
+		}
+	}()
+	for {
+		m.mu.Lock()
+		ready := m.journal != nil && m.journal.State == taskStateResultPending && m.journal.Manifest != nil && m.sender != nil
+		m.mu.Unlock()
+		if !ready {
+			return
+		}
+		if err := m.deliverOnce(); err != nil {
+			time.AfterFunc(10*time.Second, m.signal)
+			return
 		}
 	}
 }
@@ -439,24 +487,72 @@ func (m *Manager) completeLocal(taskID string, generation int64) error {
 	return nil
 }
 
+// load reads the persisted journal. Truncated/corrupt/invalid JSON is atomically
+// backed up to <journal>.corrupt.<timestamp> and treated as clean empty state so
+// a power-loss half-write can never crash-loop the Agent at startup.
 func (m *Manager) load() error {
 	raw, err := os.ReadFile(m.journalPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return err
+		m.quarantineJournal(fmt.Errorf("read server test journal: %w", err))
+		return nil
 	}
 	var journal taskJournal
-	if err := json.Unmarshal(raw, &journal); err != nil || journal.Version != 1 || journal.Payload.Validate() != nil ||
-		!journal.State.Valid() {
-		return fmt.Errorf("invalid server test journal: %w", err)
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		m.quarantineJournal(fmt.Errorf("decode server test journal: %w", err))
+		return nil
+	}
+	if journal.Version != 1 {
+		m.quarantineJournal(fmt.Errorf("unsupported server test journal version %d", journal.Version))
+		return nil
+	}
+	if err := journal.Payload.Validate(); err != nil {
+		m.quarantineJournal(fmt.Errorf("invalid server test journal payload: %w", err))
+		return nil
+	}
+	if !journal.State.Valid() {
+		m.quarantineJournal(fmt.Errorf("invalid server test journal state %q", journal.State))
+		return nil
 	}
 	if journal.State == taskStateResultPending && journal.Manifest == nil {
-		return errors.New("server test result journal has no manifest")
+		m.quarantineJournal(errors.New("server test result journal has no manifest"))
+		return nil
 	}
 	m.journal = &journal
 	return nil
+}
+
+func (m *Manager) quarantineJournal(cause error) {
+	m.journal = nil
+	m.journalCorrupt = true
+	backup, err := fileutil.BackupCorruptFile(m.journalPath)
+	switch {
+	case backup == "":
+		log.Printf("server test journal: %s corrupted (%v); rename backup failed: %v (starting with empty state)", m.journalPath, cause, err)
+	case err != nil:
+		log.Printf("server test journal: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (starting with empty state)", m.journalPath, cause, backup, err)
+	default:
+		log.Printf("server test journal: %s corrupted (%v); backed up to %s and starting with empty state", m.journalPath, cause, backup)
+	}
+}
+
+// quarantineResultFile preserves a stale result file beside its quarantined
+// journal instead of deleting it outright.
+func (m *Manager) quarantineResultFile(cause error) {
+	if _, err := os.Stat(m.resultPath); err != nil {
+		return
+	}
+	backup, err := fileutil.BackupCorruptFile(m.resultPath)
+	switch {
+	case backup == "":
+		log.Printf("server test result: %s: %v; rename backup failed: %v (leaving file in place)", m.resultPath, cause, err)
+	case err != nil:
+		log.Printf("server test result: %s: %v; backed up to %s but securing/pruning backup failed: %v", m.resultPath, cause, backup, err)
+	default:
+		log.Printf("server test result: %s: %v; backed up to %s", m.resultPath, cause, backup)
+	}
 }
 
 func (m *Manager) recordInterruptedResult() error {
@@ -513,4 +609,12 @@ func mustMarshal(value any) json.RawMessage {
 		panic(err)
 	}
 	return encoded
+}
+
+// recoverTestPanic keeps a panic inside one probe worker from crashing the
+// whole Agent; the affected target is reported as interrupted by the caller.
+func recoverTestPanic(component string) {
+	if r := recover(); r != nil {
+		log.Printf("panic recovered in %s: %v\n%s", component, r, debug.Stack())
+	}
 }

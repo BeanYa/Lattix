@@ -160,8 +160,9 @@ func explicitAuthenticationRejection(response *http.Response) bool {
 	if response.StatusCode != http.StatusForbidden || response.Header.Get("X-Lattix-Protocol") != "1" {
 		return false
 	}
+	// Tolerant decode: newer Panel versions may add optional fields to the
+	// rejection envelope; unknown fields must never hide an auth rejection.
 	decoder := json.NewDecoder(io.LimitReader(response.Body, 64<<10))
-	decoder.DisallowUnknownFields()
 	var envelope shared.Envelope
 	if err := decoder.Decode(&envelope); err != nil || envelope.Validate() != nil {
 		return false
@@ -203,7 +204,6 @@ func panelFaultedResponse(response *http.Response) bool {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
 	var envelope shared.Envelope
 	if err := decoder.Decode(&envelope); err != nil || envelope.Validate() != nil {
 		return false

@@ -1,0 +1,162 @@
+package main
+
+import (
+	"log"
+	"runtime/debug"
+
+	"lattix/agent/internal/xray"
+	"lattix/shared"
+)
+
+// applyUserBatchFn is injectable in tests to exercise apply-stage panic recovery.
+var applyUserBatchFn = func(mgr *xray.Manager, mutations []xray.UserMutation) []error {
+	return mgr.ApplyUserMutations(mutations)
+}
+
+type queuedUserBatchItem struct {
+	env      shared.Envelope
+	mutation xray.UserMutation
+}
+
+func replyUserBatchSafely(writer *safeConn, env shared.Envelope, reply func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered replying user batch request_id=%s type=%s: %v\n%s",
+				env.RequestID, env.Type, r, debug.Stack())
+		}
+	}()
+	reply()
+}
+
+func (c *agentContext) replyUserBatchInternalError(writer *safeConn, env shared.Envelope, cause any) {
+	log.Printf("user batch internal_error request_id=%s type=%s: %v\n%s",
+		env.RequestID, env.Type, cause, debug.Stack())
+	replyUserBatchSafely(writer, env, func() {
+		replyCode(writer, env, shared.CodeInternalError, "internal error", nil)
+	})
+}
+
+// prepareQueuedUserEnvelope parses one pure user command inside a per-envelope
+// recover boundary. Any panic is logged with request_id + stack and answered
+// with internal_error without aborting the rest of the batch.
+func (c *agentContext) prepareQueuedUserEnvelope(
+	writer *safeConn, env shared.Envelope, fallbackConn *safeConn, fallbackLatency *latencyTracker,
+) (item queuedUserBatchItem, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.replyUserBatchInternalError(writer, env, r)
+			item = queuedUserBatchItem{}
+			ok = false
+		}
+	}()
+	switch env.Type {
+	case shared.TypeAddUser:
+		var p shared.AddUserPayload
+		if !parseData(writer, env, &p) {
+			return queuedUserBatchItem{}, false
+		}
+		log.Printf("user.add request_id=%s uuid=%s", env.RequestID, p.UUID)
+		if len(p.Nodes) == 0 {
+			replyCode(writer, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
+			return queuedUserBatchItem{}, false
+		}
+		return queuedUserBatchItem{
+			env:      env,
+			mutation: xray.UserMutation{UUID: p.UUID, Add: true, Params: p.Nodes},
+		}, true
+	case shared.TypeRemoveUser:
+		var p shared.RemoveUserPayload
+		if !parseData(writer, env, &p) {
+			return queuedUserBatchItem{}, false
+		}
+		log.Printf("user.remove request_id=%s uuid=%s", env.RequestID, p.UUID)
+		if len(p.Nodes) == 0 {
+			replyCode(writer, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
+			return queuedUserBatchItem{}, false
+		}
+		return queuedUserBatchItem{
+			env:      env,
+			mutation: xray.UserMutation{UUID: p.UUID, Add: false, Params: p.Nodes},
+		}, true
+	default:
+		// Unexpected command type: process via the full single-command path.
+		c.executeQueuedCommand(env, fallbackConn, fallbackLatency)
+		return queuedUserBatchItem{}, false
+	}
+}
+
+// executeQueuedCommandBatch coalesces contiguous pure user add/remove commands
+// into one Manager.ApplyUserMutations batch: a burst of user changes performs a
+// single in-memory config edit, one validation/atomic commit, and reuses the
+// shared HotClient long-lived gRPC connection.
+//
+// It returns false when no connection is available so the queue keeps the
+// batch queued for the next Attach instead of silently deleting it.
+func (c *agentContext) executeQueuedCommandBatch(envelopes []shared.Envelope, fallbackConn *safeConn, fallbackLatency *latencyTracker) bool {
+	if len(envelopes) == 0 {
+		return true
+	}
+	writer := c.commandConn
+	if writer == nil {
+		writer = fallbackConn
+	}
+	if writer == nil || !writer.active() {
+		ids := make([]string, 0, len(envelopes))
+		for _, env := range envelopes {
+			ids = append(ids, env.RequestID)
+		}
+		log.Printf("user batch: no active WS session for %d queued user commands request_ids=%v; keeping batch queued",
+			len(envelopes), ids)
+		return false
+	}
+	if len(envelopes) == 1 || c.mgr == nil {
+		for _, envelope := range envelopes {
+			c.executeQueuedCommand(envelope, fallbackConn, fallbackLatency)
+		}
+		return true
+	}
+
+	items := make([]queuedUserBatchItem, 0, len(envelopes))
+	for _, env := range envelopes {
+		if item, ok := c.prepareQueuedUserEnvelope(writer, env, fallbackConn, fallbackLatency); ok {
+			items = append(items, item)
+		}
+	}
+	if len(items) == 0 {
+		return true
+	}
+	mutations := make([]xray.UserMutation, len(items))
+	for i := range items {
+		mutations[i] = items[i].mutation
+	}
+	var errs []error
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+				for _, item := range items {
+					c.replyUserBatchInternalError(writer, item.env, r)
+				}
+			}
+		}()
+		errs = applyUserBatchFn(c.mgr, mutations)
+	}()
+	if panicked {
+		return true
+	}
+	for i, item := range items {
+		var err error
+		if i < len(errs) {
+			err = errs[i]
+		}
+		if err != nil {
+			log.Printf("%s failed request_id=%s uuid=%s: %v",
+				item.env.Type, item.env.RequestID, item.mutation.UUID, err)
+		}
+		replyUserBatchSafely(writer, item.env, func() {
+			replyResult(writer, item.env, resultOf(0, nil), err)
+		})
+	}
+	return true
+}

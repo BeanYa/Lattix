@@ -3,8 +3,10 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -116,7 +118,27 @@ type ChainPiece struct {
 	Rules      []json.RawMessage `json:"rules,omitempty"`       // routing 规则
 }
 
+// quarantineCorruptState backs up a corrupted JSON state file and logs a clear
+// warning so startup can continue with clean defaults instead of failing.
+func quarantineCorruptState(path string, cause error) {
+	backup, err := fileutil.BackupCorruptFile(path)
+	switch {
+	case backup == "":
+		log.Printf("state: %s corrupted (%v); rename backup failed: %v (continuing with clean state)", path, cause, err)
+	case err != nil:
+		log.Printf("state: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (continuing with clean state)", path, cause, backup, err)
+	default:
+		log.Printf("state: %s corrupted (%v); backed up to %s and continuing with clean state", path, cause, backup)
+	}
+}
+
+func isEmptyJSONFile(b []byte) bool {
+	return len(bytes.TrimSpace(b)) == 0
+}
+
 // Load 读取状态文件；不存在或为空时返回零值 State（首次启动）。
+// 截断/损坏/非法 JSON 会原子备份为 <file>.corrupt.<timestamp> 后以干净状态继续，
+// 绝不因宿主机断电半写文件让 Agent 陷入启动崩溃循环。
 func Load(path string) (*State, error) {
 	st := &State{}
 	b, err := os.ReadFile(path)
@@ -126,11 +148,14 @@ func Load(path string) (*State, error) {
 	if err != nil {
 		return st, err
 	}
-	if len(b) == 0 {
+	if isEmptyJSONFile(b) {
 		return st, nil
 	}
 	if err := json.Unmarshal(b, st); err != nil {
-		return st, err
+		// Discard any partially decoded fields and continue with clean state.
+		st = &State{}
+		quarantineCorruptState(path, err)
+		return st, nil
 	}
 	return st, nil
 }
@@ -197,11 +222,16 @@ func LoadSettings(path string) (shared.AgentSettingsDocument, error) {
 	if err != nil {
 		return settings, err
 	}
+	if isEmptyJSONFile(b) {
+		return shared.AgentSettingsDocument{}, nil
+	}
 	if err := json.Unmarshal(b, &settings); err != nil {
-		return settings, err
+		quarantineCorruptState(path, err)
+		return shared.AgentSettingsDocument{}, nil
 	}
 	if err := settings.Validate(); err != nil {
-		return shared.AgentSettingsDocument{}, err
+		quarantineCorruptState(path, err)
+		return shared.AgentSettingsDocument{}, nil
 	}
 	return settings, nil
 }
@@ -229,11 +259,16 @@ func LoadServerSettings(path string) (shared.ServerSettingsDocument, error) {
 	if err != nil {
 		return settings, err
 	}
+	if isEmptyJSONFile(b) {
+		return shared.ServerSettingsDocument{}, nil
+	}
 	if err := json.Unmarshal(b, &settings); err != nil {
-		return settings, err
+		quarantineCorruptState(path, err)
+		return shared.ServerSettingsDocument{}, nil
 	}
 	if err := settings.Validate(); err != nil {
-		return shared.ServerSettingsDocument{}, err
+		quarantineCorruptState(path, err)
+		return shared.ServerSettingsDocument{}, nil
 	}
 	return settings, nil
 }

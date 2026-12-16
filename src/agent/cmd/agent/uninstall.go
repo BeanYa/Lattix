@@ -23,10 +23,15 @@ var (
 		return exec.CommandContext(ctx, name, args...).CombinedOutput()
 	}
 	startSetsidFn = func(script string) (int, error) {
-		// cleaner 脚本需要脱离 agent 生命周期继续执行，故使用不随请求取消的后台 context。
-		cmd := exec.CommandContext(context.Background(), "bash", "-c", script)
+		// cleaner 脚本需要脱离 agent 生命周期继续执行，使用带独立超时的后台 context
+		// （超时 timer 到点才取消；此处不立即 cancel，避免刚 Start 的子进程被杀）。
+		const uninstallCleanerTimeout = 5 * time.Minute
+		ctx, cancel := context.WithTimeout(context.Background(), uninstallCleanerTimeout)
+		time.AfterFunc(uninstallCleanerTimeout, cancel)
+		cmd := exec.CommandContext(ctx, "bash", "-c", script)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
+			cancel()
 			return 0, err
 		}
 		return cmd.Process.Pid, nil
@@ -58,6 +63,10 @@ const (
 // 非 install.sh 安装（dev 手动运行）：不触碰宿主机真实安装；purge 时仅停并移除本进程
 // 管理的 xray（-xray-bin/-xray-config），否则仅退出。
 func scheduleUninstall(purgeXray bool, mgr *xray.Manager) {
+	if mgr != nil {
+		// 卸载流程禁止崩溃守护在清理脚本停止 xray 后误拉起。
+		mgr.DisableGuardian()
+	}
 	exe := resolveAgentExecutable()
 	root, ok := managedInstallRoot(exe)
 	if !ok {
@@ -367,7 +376,22 @@ ExecStart=/bin/bash %s
 	return spawnSystemdOneshot, nil
 }
 
+// exitFlushFn is registered by main so every process-exit path (SIGTERM/SIGINT,
+// agent self-upgrade, uninstall) synchronously flushes the command queue before
+// os.Exit; exitProcessFn is injectable for exit-path regression tests.
+var (
+	exitFlushFn   = func() {}
+	exitProcessFn = os.Exit
+)
+
+func flushBeforeExit() {
+	if exitFlushFn != nil {
+		exitFlushFn()
+	}
+}
+
 func exitAfter(d time.Duration) {
 	time.Sleep(d)
-	os.Exit(0)
+	flushBeforeExit()
+	exitProcessFn(0)
 }

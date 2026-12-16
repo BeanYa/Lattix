@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -86,7 +86,7 @@ func main() {
 	panelRuntime := newPanelStateTracker(st.PanelObservation)
 	testManager, err := servertest.NewManager(filepath.Dir(*statePath), version)
 	if err != nil {
-		log.Fatalf("load server test task: %v", err)
+		log.Printf("load server test task: %v (continuing in idle state)", err)
 	}
 	// 服务器测试在 Agent 侧异步执行，Manager 自行持久化任务与结果；命令队列
 	// 不能在 after 中等待测试结束——一次体检可持续数分钟，阻塞队列会让节点、
@@ -96,13 +96,13 @@ func main() {
 		nil,
 	)
 	if err != nil {
-		log.Fatalf("load command queue: %v", err)
+		log.Printf("load command queue: %v (continuing with empty queue)", err)
 	}
 	resultStore, err := newCommandResultStore(
 		filepath.Join(filepath.Dir(*statePath), "command-results.json"),
 	)
 	if err != nil {
-		log.Fatalf("load command results: %v", err)
+		log.Printf("load command results: %v (continuing with empty results)", err)
 	}
 	upgrades := newAgentUpgradeTracker()
 	upgrades.results = resultStore
@@ -128,8 +128,27 @@ func main() {
 		conn, _ := ctx.currentSession()
 		return conn
 	}}
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	defer cancelRoot()
+	// Register the synchronous queue flush hook used by every process-exit
+	// path (SIGTERM/SIGINT handler, agent upgrade, uninstall cleaner).
+	exitFlushFn = func() {
+		if commandQueue != nil {
+			if err := commandQueue.Flush(); err != nil {
+				log.Printf("flush command queue before exit: %v", err)
+			}
+		}
+	}
+	defer exitFlushFn()
+	watchShutdownSignals(cancelRoot, exitFlushFn, func() {
+		if mgr != nil {
+			mgr.DisableGuardian()
+		}
+	})
 	// xray 状态缓存周期刷新（有界 timeout），遥测/握手只读缓存不再直接 fork（RC3）。
-	go mgr.RunStatusRefresh(context.Background(), 0)
+	go mgr.RunStatusRefresh(rootCtx, 0)
+	// xray 运行态崩溃自愈守护（user 模式/systemd 未拉起场景均覆盖）。
+	go mgr.RunGuardian(rootCtx)
 	connectionPath := filepath.Join(filepath.Dir(*statePath), "connection.json")
 	// 连接状态机（state.ConnState*）：进程内跟踪当前状态并校验每次写入的转换，
 	// connection.json 的状态序列保持严谨（connecting → online → backoff → connecting …，
@@ -180,7 +199,7 @@ func main() {
 					s.AuthRejected = true
 				})
 				log.Printf("connection: 面板明确拒绝当前凭证（面板可能已重建或凭证已替换）；已停止自动重试，请使用新面板安装命令重新绑定后重启 Agent")
-				waitForShutdown()
+				waitForShutdown(rootCtx)
 				return
 			}
 			saveConnectionStatus(false, state.ConnStateBackoff, err)
@@ -197,12 +216,43 @@ func main() {
 // rejection. This prevents systemd Restart=always and the user-mode watchdog
 // from turning a terminal authentication result into an infinite retry loop.
 // A reinstall/restart supplies a new bootstrap credential and terminates this
-// process through SIGTERM/SIGINT.
-func waitForShutdown() {
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
-	signal.Stop(stop)
+// process through SIGTERM/SIGINT (handled by watchShutdownSignals in main).
+func waitForShutdown(ctx context.Context) {
+	<-ctx.Done()
+}
+
+// shutdownSequence performs the ordered graceful-exit work shared by every
+// shutdown trigger: cancel background work, synchronously flush the command
+// queue first, then disable xray crash recovery (which may wait on m.mu for a
+// long xray operation) and exit. Flushing before disable guarantees SIGTERM
+// never loses queued commands to a blocked DisableGuardian call.
+func shutdownSequence(cancel context.CancelFunc, flush func(), disable func(), exit func(int)) {
+	if cancel != nil {
+		cancel()
+	}
+	if flush != nil {
+		flush()
+	}
+	if disable != nil {
+		disable()
+	}
+	if exit != nil {
+		exit(0)
+	}
+}
+
+// watchShutdownSignals unifies SIGTERM/SIGINT handling in main: it cancels
+// background work, disables xray crash recovery and synchronously flushes the
+// command queue before exiting.
+func watchShutdownSignals(cancel context.CancelFunc, flush func(), disable func()) {
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		defer recoverGoroutine("shutdown signal handler")
+		sig := <-sigCh
+		log.Printf("signal %s received: cancelling and flushing command queue before exit", sig)
+		shutdownSequence(cancel, flush, disable, exitProcessFn)
+	}()
 }
 
 // safeConn 串行化 WS 写帧（业务回执与遥测协程并发写，gorilla 不允许并发写）。
@@ -226,6 +276,17 @@ func (s *safeConn) target() *safeConn {
 	return s
 }
 
+// active reports whether the route currently resolves to a live WS connection.
+func (s *safeConn) active() bool {
+	target := s.target()
+	if target == nil {
+		return false
+	}
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	return target.conn != nil
+}
+
 // WS 应用层心跳（§2）：Agent 每 30s 发 Ping，Panel 回 Pong；任一侧
 // wsReadTimeout 内无任何字节即判定连接死亡并由外层策略退避重连。
 const wsReadTimeout = 90 * time.Second
@@ -238,6 +299,9 @@ var wsBusinessWriteTimeout = 20 * time.Second
 
 // wsUpgradeExitDelay 是自升级发送 WS Close 后等待内核刷新发送缓冲再退出的时间。
 const wsUpgradeExitDelay = 250 * time.Millisecond
+
+// wsDialTimeout 是拨号连接到 Panel 的单次显式超时（含 TCP + WS 握手）。
+var wsDialTimeout = 15 * time.Second
 
 // wsInitialHeartbeatMaxDelay 限制连接建立后首个心跳的随机延迟上限（≤10s）。
 const wsInitialHeartbeatMaxDelay = 10 * time.Second
@@ -403,7 +467,9 @@ func (c *agentContext) executeQueuedCommand(envelope shared.Envelope, fallbackCo
 func run(panel, token string, saveConnectionStatus func(connected bool, stateName string, connectionErr error), ctx *agentContext) (string, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
-	conn, response, err := websocket.DefaultDialer.Dial(panel, header)
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), wsDialTimeout)
+	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, panel, header)
+	cancelDial()
 	if err != nil {
 		if response != nil && response.Body != nil {
 			defer response.Body.Close()
@@ -539,10 +605,15 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	}()
 	ctx.tests.Attach(func(envelope shared.Envelope) error { return sc.writeJSON(envelope) })
 	defer ctx.tests.Detach()
-	queueAttachment := ctx.queue.Attach(func(envelope shared.Envelope) {
-		// 队列内命令已随日志落盘，直接分发不再入队；回执动态路由到当前活跃连接。
-		ctx.executeQueuedCommand(envelope, sc, latency)
-	})
+	queueAttachment := ctx.queue.AttachBatch(
+		func(envelope shared.Envelope) {
+			// 队列内命令已随日志落盘，直接分发不再入队；回执动态路由到当前活跃连接。
+			ctx.executeQueuedCommand(envelope, sc, latency)
+		},
+		func(envelopes []shared.Envelope) bool {
+			return ctx.executeQueuedCommandBatch(envelopes, sc, latency)
+		},
+	)
 	defer ctx.queue.Detach(queueAttachment)
 	var resultAttachment uint64
 	if ctx.results != nil {
@@ -559,6 +630,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 
 	// Liveness remains active in every connected lifecycle state.
 	go func() {
+		defer recoverGoroutine("heartbeat")
 		time.Sleep(time.Duration(rand.Int63n(int64(wsInitialHeartbeatMaxDelay) + 1)))
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
@@ -579,6 +651,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 
 	// Telemetry does not wait for a latency sample.
 	go func() {
+		defer recoverGoroutine("telemetry")
 		t := newTelemetry(ctx.mgr, latency.snapshot)
 		send := func() bool {
 			for _, env := range buildTelemetryEnvelopes(t.collect()) {
@@ -606,6 +679,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 
 	// 配置漂移检测（§17 reconcile）：仅在状态变化时上报。
 	go func() {
+		defer recoverGoroutine("drift detection")
 		drifted := false
 		check := func() bool {
 			d, err := ctx.mgr.ConfigDrift()
@@ -746,6 +820,7 @@ func readExpectedResponse(conn *websocket.Conn, typ, requestID string) (shared.E
 
 func runLatencyProbes(done <-chan struct{}, conn *websocket.Conn, sc *safeConn,
 	latency *latencyTracker, panelRuntime *panelStateTracker) {
+	defer recoverGoroutine("latency probes")
 	for {
 		observed, changed := panelRuntime.snapshot()
 		if observed.State != shared.PanelStateActive {
@@ -807,7 +882,17 @@ func runLatencyProbes(done <-chan struct{}, conn *websocket.Conn, sc *safeConn,
 }
 
 // handle 按消息类型分发：命令响应沿用请求的 type/request_id/trace_id。
+// 任何命令处理路径的 panic 都被隔离并回执内部错误，绝不让单条异常命令击穿 Agent。
 func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *agentContext) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered handling %s request_id=%s: %v\n%s",
+				env.Type, env.RequestID, r, debug.Stack())
+			if env.Kind == shared.KindRequest {
+				replyCode(sc, env, shared.CodeInternalError, "internal error", nil)
+			}
+		}
+	}()
 	if env.Kind == shared.KindRequest && env.Type == shared.TypeLifecycleChanged {
 		var payload shared.LifecycleChangedPayload
 		if err := json.Unmarshal(env.Data, &payload); err != nil ||
@@ -886,6 +971,7 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		// 事件回报，不阻塞命令队列中的其余命令。
 		go func() {
 			defer ctx.probes.done()
+			defer recoverGoroutine("latency probe round")
 			results := runLatencyProbeRound(p.Targets, timeout)
 			messageID := shared.NewMessageID()
 			if err := sc.writeJSON(shared.Envelope{
@@ -1108,6 +1194,7 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 // periodicSettingsPull 周期 pull 设置同步：changed 事件丢失时的恢复路径
 // （48–72s 随机抖动，避免多 agent 同步打面板）。
 func periodicSettingsPull(done <-chan struct{}, pull func() error) {
+	defer recoverGoroutine("settings pull")
 	for {
 		// Periodic pull is the recovery path for a lost changed hint.
 		timer := time.NewTimer(time.Duration(48+rand.Intn(25)) * time.Second)
@@ -1279,6 +1366,7 @@ func maybeReconcileXrayWith(mgr xrayReconcileManager, runtime *serverRuntimeSett
 // 版本比较始终使用二进制版本（缓存）；进程未运行时若二进制版本未知则跳过，
 // 不再把空版本当成不匹配而触发无意义的升级重启。
 func reconcileXrayVersion(mgr xrayReconcileManager, runtime *serverRuntimeSettings) {
+	defer recoverGoroutine("xray version reconcile")
 	ver, running := mgr.Version()
 	if ver == "" {
 		if !running {
@@ -1304,11 +1392,9 @@ func reconcileXrayVersion(mgr xrayReconcileManager, runtime *serverRuntimeSettin
 }
 
 func parseData(sc *safeConn, env shared.Envelope, v any) bool {
-	// 严格解码：拒绝未知字段。协议同步发布策略下 panel 与 agent 同版部署，
-	// 未知字段意味着协议漂移，显式拒绝优于静默忽略（评审 P3）。
-	decoder := json.NewDecoder(bytes.NewReader(env.Data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(v); err != nil {
+	// 宽容解码：忽略未知字段，保证 Panel 先升级新增可选字段时旧 Agent 不断连。
+	// 保持原有空数据/非法 JSON 的拒绝语义（json.Decoder 对空输入同样报错）。
+	if err := json.Unmarshal(env.Data, v); err != nil {
 		log.Printf("bad %s data: %v", env.Type, err)
 		replyCode(sc, env, shared.CodeInvalidArgument, "invalid message data", nil)
 		return false

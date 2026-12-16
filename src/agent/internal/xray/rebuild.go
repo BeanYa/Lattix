@@ -83,14 +83,18 @@ const rebuildBackupSuffix = ".rebuild.bak"
 func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Suspend the crash guardian for the entire rebuild window (stop → render →
+	// commit → restart) and always release via defer, even on panic.
+	resumeGuardian := m.suspendGuardian()
+	defer resumeGuardian()
 
 	result := &shared.RebuildXrayResult{
 		RebuiltInbounds: []shared.RebuiltInbound{},
 		RebuiltPieces:   []string{},
 	}
-	// 1. 停止 xray。
-	if err := m.runner.Stop(context.Background()); err != nil {
-		return result, fmt.Errorf("停止 xray 失败: %w", err)
+	// 1. 停止 xray（主动停止窗口暂停崩溃守护，防止误拉起）。
+	if stopErr := m.runner.Stop(context.Background()); stopErr != nil {
+		return result, fmt.Errorf("停止 xray 失败: %w", stopErr)
 	}
 	// 2. 备份当前配置。
 	backupPath := m.configPath + rebuildBackupSuffix
@@ -129,7 +133,16 @@ func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayR
 			return result, fmt.Errorf("重建失败：%v；且回滚后重启 xray 失败: %w", cause, rerr)
 		}
 		if b, err := os.ReadFile(m.configPath); err == nil {
-			m.lastHash = hashBytes(b)
+			h := hashBytes(b)
+			m.lastHash = h
+			var fc fullConfig
+			if json.Unmarshal(b, &fc) == nil {
+				m.storeConfigCache(fc, b, h)
+			} else {
+				m.invalidateConfigCache()
+			}
+		} else {
+			m.invalidateConfigCache()
 		}
 		m.drifted = false
 		if hadPrev {
@@ -219,7 +232,7 @@ func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayR
 	if err != nil {
 		return rollback(fmt.Errorf("序列化重建配置失败: %w", err))
 	}
-	if err := m.writeValidated(b); err != nil {
+	if err := m.writeValidated(cand, b); err != nil {
 		return rollback(err)
 	}
 	// 6. 重启。
@@ -351,7 +364,7 @@ func (m *Manager) selfCheck(p shared.RebuildXrayPayload) []string {
 
 // writeValidated 校验并原子落盘重建配置（复用 commitConfig 的临时文件 +
 // xray run -test 校验路径；不走 .prev 备份——重建自有 .rebuild.bak 回滚语义）。
-func (m *Manager) writeValidated(b []byte) error {
+func (m *Manager) writeValidated(cand fullConfig, b []byte) error {
 	dir := filepath.Dir(m.configPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -374,11 +387,15 @@ func (m *Manager) writeValidated(b []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
-	out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", tmpPath).CombinedOutput()
-	cancelTest()
-	if err != nil {
-		return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
+	h := hashBytes(b)
+	if !m.validationCached(h) {
+		testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
+		out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", tmpPath).CombinedOutput()
+		cancelTest()
+		if err != nil {
+			return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		m.rememberValidated(h)
 	}
 	if err := os.Rename(tmpPath, m.configPath); err != nil {
 		return err
@@ -386,7 +403,9 @@ func (m *Manager) writeValidated(b []byte) error {
 	if err := os.Chmod(m.configPath, 0o600); err != nil {
 		return err
 	}
-	m.lastHash = hashBytes(b)
+	m.lastHash = h
 	m.drifted = false
+	m.storeConfigCache(cand.clone(), b, h)
+	m.noteDesiredRunning()
 	return nil
 }

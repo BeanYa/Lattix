@@ -60,12 +60,18 @@ func (r *Runner) runTCP(ctx context.Context, category shared.ServerTestCategory,
 		go func() {
 			defer wg.Done()
 			for index := range jobs {
-				results[index] = runTCPTarget(ctx, targets[index], probeCount)
+				func() {
+					defer recoverTestPanic("server test tcp target")
+					results[index] = runTCPTarget(ctx, targets[index], probeCount)
+				}()
 				completedMu.Lock()
 				completed++
 				current := completed
 				completedMu.Unlock()
-				update(current, len(targets), targets[index].Label)
+				func() {
+					defer recoverTestPanic("server test tcp progress")
+					update(current, len(targets), targets[index].Label)
+				}()
 			}
 		}()
 	}

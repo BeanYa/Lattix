@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
+	"runtime/debug"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -179,6 +181,12 @@ func (u *agentUpgradeTracker) gracefulClose(code int, reason string) {
 
 // Successful replacement stays updating until the new process attaches.
 func performAgentUpgrade(u *agentUpgradeTracker, env shared.Envelope, apply func() (bool, error), restart func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in agent upgrade request_id=%s: %v\n%s", env.RequestID, r, debug.Stack())
+			u.complete(env, false, fmt.Errorf("agent upgrade panic: %v", r))
+		}
+	}()
 	if u.replayStored(env) {
 		log.Printf("agent.upgrade request_id=%s replayed persisted result (skip duplicate apply)", env.RequestID)
 		return
