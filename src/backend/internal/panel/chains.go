@@ -297,22 +297,246 @@ func (s *Server) toChainDTOWith(r *http.Request, c store.Chain, cc *chainDTOCont
 	return out, nil
 }
 
+// chainListBatch 是 /api/chain/list 一次性批量加载的只读数据集：将 72 条链 ~550
+// 次逐链查询压到常量次批量查询，循环内纯内存组装 DTO。
+type chainListBatch struct {
+	hops                map[int64][]store.ChainHop
+	revisions           map[int64]store.ChainRevision
+	tasks               map[int64][]store.ChainRevisionTask
+	endpoints           map[int64]store.SharedEndpoint
+	endpointCounts      map[int64]int
+	traffic             map[int64][]store.ChainTraffic
+	graphs              map[int64]map[int]store.ChainHopGraph
+	orchestrationErrors map[int64]string
+	failoverEvents      map[int64][]store.ChainFailoverEvent
+}
+
+func (s *Server) loadChainListBatch(ctx context.Context, chains []store.Chain) (*chainListBatch, error) {
+	hops, err := s.st.AllChainHops(ctx)
+	if err != nil {
+		return nil, err
+	}
+	revisionIDSet := make(map[int64]struct{})
+	revisionIDs := make([]int64, 0, len(chains)*2)
+	addRevisionID := func(id int64) {
+		if id <= 0 {
+			return
+		}
+		if _, exists := revisionIDSet[id]; exists {
+			return
+		}
+		revisionIDSet[id] = struct{}{}
+		revisionIDs = append(revisionIDs, id)
+	}
+	for _, c := range chains {
+		addRevisionID(c.PublishedRevisionID)
+		if c.DesiredRevisionID != 0 {
+			addRevisionID(c.DesiredRevisionID)
+		} else {
+			addRevisionID(c.PublishedRevisionID)
+		}
+	}
+	batch := &chainListBatch{hops: hops}
+	// 修订/任务/端点/图/事件属于渲染增强数据：查询失败保留空表（与旧逐链忽略
+	// 这些辅助查询错误的语义一致），核心 hops/traffic 查询失败才返回错误。
+	if revisions, revErr := s.st.ChainRevisionsByIDs(ctx, revisionIDs); revErr == nil {
+		batch.revisions = revisions
+	} else {
+		batch.revisions = map[int64]store.ChainRevision{}
+	}
+	if tasks, taskErr := s.st.RevisionTasksByRevisionIDs(ctx, revisionIDs); taskErr == nil {
+		batch.tasks = tasks
+	} else {
+		batch.tasks = map[int64][]store.ChainRevisionTask{}
+	}
+	if endpoints, epErr := s.st.AllSharedEndpoints(ctx); epErr == nil {
+		batch.endpoints = endpoints
+	} else {
+		batch.endpoints = map[int64]store.SharedEndpoint{}
+	}
+	if counts, countErr := s.st.ChainCountsByEndpoint(ctx); countErr == nil {
+		batch.endpointCounts = counts
+	} else {
+		batch.endpointCounts = map[int64]int{}
+	}
+	traffic, err := s.st.AllChainTrafficTotals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	batch.traffic = traffic
+	if graphs, graphErr := s.st.AllChainHopGraphs(ctx); graphErr == nil {
+		batch.graphs = graphs
+	} else {
+		batch.graphs = map[int64]map[int]store.ChainHopGraph{}
+	}
+	if errorsByChain, errErr := s.st.AllChainOrchestrationErrors(ctx); errErr == nil {
+		batch.orchestrationErrors = errorsByChain
+	} else {
+		batch.orchestrationErrors = map[int64]string{}
+	}
+	if events, eventErr := s.st.ChainFailoverEventsByChain(ctx, 10); eventErr == nil {
+		batch.failoverEvents = events
+	} else {
+		batch.failoverEvents = map[int64][]store.ChainFailoverEvent{}
+	}
+	return batch, nil
+}
+
+func (s *Server) toChainDTOBatch(c store.Chain, cc *chainDTOContext, batch *chainListBatch) chainDTO {
+	hops := batch.hops[c.ID]
+	out := chainDTO{ID: c.ID, Name: c.Name, Status: c.Status, Error: c.Error, CreatedAt: c.CreatedAt,
+		ServiceNodeID: c.ServiceNodeID, TrafficMultiplier: formatTrafficMultiplier(c.TrafficMultiplierMilli),
+		EndpointID:          c.EndpointID,
+		PublishedRevisionID: c.PublishedRevisionID, DesiredRevisionID: c.DesiredRevisionID,
+		Hops: []chainHopDTO{}, RevisionTasks: []chainRevisionTaskDTO{}}
+	out.OrchestrationError = batch.orchestrationErrors[c.ID]
+	revisionID := c.PublishedRevisionID
+	if c.DesiredRevisionID != 0 {
+		revisionID = c.DesiredRevisionID
+	}
+	if revisionID != 0 {
+		if revision, ok := batch.revisions[revisionID]; ok {
+			if revision.Snapshot.EndpointID != 0 {
+				out.EndpointID = revision.Snapshot.EndpointID
+			}
+			out.RevisionStatus = revision.Status
+			out.RevisionForced = revision.Forced
+			out.ServiceConfig = append(json.RawMessage(nil), revision.Snapshot.ServiceConfig...)
+			out.ServiceExternal = redactExternalExit(revision.Snapshot.ServiceExternal)
+			for _, task := range batch.tasks[revisionID] {
+				out.RevisionTasks = append(out.RevisionTasks, chainRevisionTaskDTO{Key: task.TaskKey,
+					Phase: task.Phase, Action: task.Action, Kind: task.Kind, HopID: task.HopID,
+					ServerID: task.ServerID, Status: task.Status, Error: task.Error})
+			}
+		}
+	}
+	if out.EndpointID != 0 {
+		if endpoint, ok := batch.endpoints[out.EndpointID]; ok {
+			out.EntryPort = endpoint.Port
+			out.EndpointStatus = endpoint.Status
+			out.EndpointError = endpoint.Error
+			var entryConfig shared.VirtualConfig
+			if err := json.Unmarshal(endpoint.ConfigTemplate, &entryConfig); err == nil {
+				out.EntryConfig = &entryConfig
+			}
+		}
+		if count, ok := batch.endpointCounts[out.EndpointID]; ok {
+			out.EntryShared = count >= 2
+		} else {
+			out.EntryShared = false
+		}
+	}
+	if (len(hops) == 0 || c.Status == store.ChainStatusInvalid) && c.PublishedRevisionID != 0 {
+		if revision, ok := batch.revisions[c.PublishedRevisionID]; ok && len(revision.Snapshot.Hops) > len(hops) {
+			bySeq := make(map[int]store.ChainHop, len(hops))
+			for _, h := range hops {
+				bySeq[h.Seq] = h
+			}
+			merged := make([]store.ChainHop, 0, len(revision.Snapshot.Hops))
+			for seq, snapHop := range revision.Snapshot.Hops {
+				if existing, ok := bySeq[seq]; ok {
+					merged = append(merged, existing)
+					continue
+				}
+				nodeID := int64(0)
+				if seq == len(revision.Snapshot.Hops)-1 {
+					nodeID = revision.Snapshot.ServiceNodeID
+				}
+				merged = append(merged, store.ChainHop{
+					ID: snapHop.HopID, ChainID: c.ID, Seq: seq,
+					ServerID: snapHop.ServerID, Role: snapHop.Role, NodeID: nodeID,
+					Status: store.HopStatusFailed, Error: "服务器已删除",
+					ForwardPort: snapHop.ForwardPort, Address: snapHop.Address,
+					PortalPort: snapHop.PortalPort, PortalPublicKey: snapHop.PortalPublicKey,
+					PortalServerName: snapHop.PortalServerName, TunnelUUID: snapHop.TunnelUUID,
+				})
+			}
+			hops = merged
+		}
+	}
+	trafficByHop := map[int64]chainTrafficDTO{}
+	for _, total := range batch.traffic[c.ID] {
+		trafficByHop[total.HopID] = chainTrafficDTO{RawUp: total.RawUp, RawDown: total.RawDown,
+			EffectiveUp: total.EffectiveUp, EffectiveDown: total.EffectiveDown}
+	}
+	if total, ok := trafficByHop[0]; ok {
+		out.Traffic = &total
+	}
+	graphs := batch.graphs[c.ID]
+	for _, h := range hops {
+		dto := chainHopDTO{
+			ID:              h.ID,
+			Seq:             h.Seq,
+			ServerID:        h.ServerID,
+			Role:            h.Role,
+			NodeID:          h.NodeID,
+			Status:          h.Status,
+			Error:           h.Error,
+			ForwardPort:     h.ForwardPort,
+			Address:         h.Address,
+			PortalPort:      h.PortalPort,
+			PortalPublicKey: h.PortalPublicKey,
+			TunnelUUID:      h.TunnelUUID,
+		}
+		if traffic, ok := trafficByHop[h.ID]; ok {
+			dto.Traffic = &traffic
+		}
+		if srv, ok := cc.servers[h.ServerID]; ok {
+			dto.ServerAlias = srv.Alias
+		}
+		if graph, ok := graphs[h.Seq]; ok {
+			graphCopy := graph
+			dto.Orchestration = s.buildHopOrchestrationDTO(h, &graphCopy, cc)
+		}
+		out.Hops = append(out.Hops, dto)
+	}
+	if out.EntryPort == 0 && len(out.Hops) > 0 {
+		out.EntryPort = out.Hops[0].ForwardPort
+	}
+	if events := batch.failoverEvents[c.ID]; len(events) > 0 {
+		out.FailoverEvents = make([]chainFailoverEventDTO, 0, len(events))
+		for _, ev := range events {
+			fromAlias, toAlias := "", ""
+			if srv, ok := cc.servers[ev.FromServerID]; ok {
+				fromAlias = srv.Alias
+			}
+			if srv, ok := cc.servers[ev.ToServerID]; ok {
+				toAlias = srv.Alias
+			}
+			out.FailoverEvents = append(out.FailoverEvents, chainFailoverEventDTO{
+				ID:              ev.ID,
+				Seq:             ev.Seq,
+				FromServerID:    ev.FromServerID,
+				FromServerAlias: fromAlias,
+				ToServerID:      ev.ToServerID,
+				ToServerAlias:   toAlias,
+				ReasonCode:      ev.ReasonCode,
+				ReasonDetail:    ev.ReasonDetail,
+				RevisionID:      ev.RevisionID,
+				CreatedAt:       ev.CreatedAt,
+			})
+		}
+	}
+	return out
+}
+
 // handleListChains 处理 GET /api/chains（列表，含跳状态）。
 func (s *Server) handleListChains(w http.ResponseWriter, r *http.Request) {
-	chains, err := s.st.ListChains(r.Context())
+	ctx := r.Context()
+	chains, err := s.st.ListChains(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cc := s.chainDTOContext(ctx)
+	batch, err := s.loadChainListBatch(ctx, chains)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	out := make([]chainDTO, 0, len(chains))
-	cc := s.chainDTOContext(r.Context())
 	for _, c := range chains {
-		dto, err := s.toChainDTOWith(r, c, cc)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, dto)
+		out = append(out, s.toChainDTOBatch(c, cc, batch))
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -896,11 +896,13 @@ CREATE TABLE IF NOT EXISTS chain_orchestration_states (
 
 // Store 封装 SQLite 数据访问。
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	conn   *countedDB
+	caches storeCaches
 }
 
 func (s *Store) Ping(ctx context.Context) error {
-	return s.db.PingContext(ctx)
+	return s.conn.PingContext(ctx)
 }
 
 // sqliteReadPoolSize 是文件库的连接上限。WAL 下读不阻塞写、写不阻塞读，
@@ -921,9 +923,8 @@ func Open(path string) (*Store, error) {
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	// _txlock=immediate：显式事务一开始就拿写锁，避免 WAL 下「先读后写」的
-	// 事务在升级写锁时直接返回 SQLITE_BUSY（busy_timeout 不覆盖这种升级）。
-	dsn += sep + "_pragma=busy_timeout(5000)&_txlock=immediate"
+	// 只读连接池不再用 _txlock=immediate 抢写锁：写事务走显式 beginImmediate。
+	dsn += sep + "_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -935,6 +936,16 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	if file {
+		// 文件库连接级性能 PRAGMA（modernc `_pragma` 对池中每条新连接生效）：
+		// NORMAL 同步在 WAL 下不丢已提交事务且省 fsync；64MiB 页缓存；临时表驻内存；
+		// 256MiB mmap；每 1000 页自动 checkpoint。
+		db.Close()
+		fileDSN := dsn + "&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)" +
+			"&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(1000)"
+		db, err = sql.Open("sqlite", fileDSN)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
+		}
 		db.SetMaxOpenConns(sqliteReadPoolSize)
 		db.SetMaxIdleConns(sqliteReadPoolSize)
 		// journal_mode 是数据库文件属性，一次设置长期生效。开启失败（只读挂载、
@@ -956,7 +967,7 @@ func Open(path string) (*Store, error) {
 	if err := ensurePlannerStats(context.Background(), db); err != nil {
 		log.Printf("store: ensure planner stats: %v", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, conn: newCountedDB(db)}, nil
 }
 
 // plannerStatsTables 是决定面板查询计划的大表。
@@ -1020,7 +1031,7 @@ func (s *Store) AnalyzeTables(ctx context.Context, tables ...string) error {
 		if !validSQLiteIdentifier(table) {
 			return fmt.Errorf("analyze: invalid table name %q", table)
 		}
-		if _, err := s.db.ExecContext(ctx, "ANALYZE "+table); err != nil {
+		if _, err := s.conn.ExecContext(ctx, "ANALYZE "+table); err != nil {
 			return fmt.Errorf("analyze %s: %w", table, err)
 		}
 	}
@@ -1094,7 +1105,12 @@ func sqliteFilePath(dsn string) (string, bool, error) {
 }
 
 // Close 关闭底层数据库连接。
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.conn != nil {
+		return s.conn.Close()
+	}
+	return s.db.Close()
+}
 
 // Backup 经 VACUUM INTO 导出一致性快照到 destPath（§19 备份下载）。
 // destPath 须不存在或为空文件；单连接 + busy_timeout 下与并发读写安全共存。
@@ -1103,7 +1119,7 @@ func (s *Store) Backup(ctx context.Context, destPath string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath); err != nil {
+	if _, err := s.conn.ExecContext(ctx, `VACUUM INTO ?`, destPath); err != nil {
 		if created {
 			_ = os.Remove(destPath)
 		}

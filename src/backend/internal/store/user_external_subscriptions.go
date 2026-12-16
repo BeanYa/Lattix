@@ -39,7 +39,7 @@ type UserExternalSubscriptionJoined struct {
 
 // SetUserExternalSubscriptions 整表替换用户的关联外部订阅（含模式）。
 func (s *Store) SetUserExternalSubscriptions(ctx context.Context, userID int64, items []UserExternalSubscription) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin set user external subscriptions: %w", err)
 	}
@@ -65,7 +65,7 @@ func (s *Store) SetUserExternalSubscriptions(ctx context.Context, userID int64, 
 
 // ListUserExternalSubscriptions 返回用户关联的外部订阅（含流量统计 join）。
 func (s *Store) ListUserExternalSubscriptions(ctx context.Context, userID int64) ([]UserExternalSubscriptionJoined, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT ues.user_id, ues.subscription_id, ues.mode,
+	rows, err := s.conn.QueryContext(ctx, `SELECT ues.user_id, ues.subscription_id, ues.mode,
 		es.name, es.upload, es.download, es.total, es.expire, es.node_count
 		FROM user_external_subscriptions ues
 		JOIN external_subscriptions es ON es.id = ues.subscription_id
@@ -94,7 +94,7 @@ func (s *Store) ListUserExternalSubscriptions(ctx context.Context, userID int64)
 
 // UsersByExternalSubscriptionID 返回关联了指定外部订阅的用户 ID 列表。
 func (s *Store) UsersByExternalSubscriptionID(ctx context.Context, subscriptionID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT user_id FROM user_external_subscriptions
 		WHERE subscription_id = ? ORDER BY user_id`, subscriptionID)
 	if err != nil {

@@ -218,7 +218,7 @@ func EffectiveProfile(p SubscriptionProfile, def SubscriptionDefaultConfig) Subs
 }
 
 func (s *Store) UserSubscriptionProfile(ctx context.Context, userID int64) (SubscriptionProfile, error) {
-	profile, err := readUserSubscriptionProfile(ctx, s.db, userID)
+	profile, err := readUserSubscriptionProfile(ctx, s.conn, userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err := s.UserByID(ctx, userID); err != nil {
 			return SubscriptionProfile{}, err
@@ -277,7 +277,7 @@ func (s *Store) SaveUserSubscriptionProfile(ctx context.Context, profile Subscri
 	if profile.UserConfigured {
 		userConfigured = 1
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO user_subscription_profiles
+	_, err := s.conn.ExecContext(ctx, `INSERT INTO user_subscription_profiles
 		(user_id, mode, preset, categories, portable_template_id, mihomo_template_id,
 		 singbox_template_id, quanx_template_id, assigned_portable_template_id, assigned_mihomo_template_id,
 		 assigned_singbox_template_id, assigned_quanx_template_id,
@@ -358,7 +358,7 @@ func (s *Store) SetSubscriptionGenerationError(ctx context.Context, userID int64
 	if err := s.SaveUserSubscriptionProfile(ctx, profile); err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE user_subscription_profiles SET generation_error = ? WHERE user_id = ?`, message, userID)
+	_, err = s.conn.ExecContext(ctx, `UPDATE user_subscription_profiles SET generation_error = ? WHERE user_id = ?`, message, userID)
 	return err
 }
 
@@ -370,7 +370,7 @@ func (s *Store) PublishSubscriptionSnapshot(
 	rules []SubscriptionRuleFile,
 	warnings []string,
 ) (SubscriptionSnapshotStatus, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return SubscriptionSnapshotStatus{}, err
 	}
@@ -454,7 +454,7 @@ func (s *Store) SubscriptionRuleFile(
 	ctx context.Context, userID int64, version, format, name string,
 ) (SubscriptionRuleFile, error) {
 	var file SubscriptionRuleFile
-	err := s.db.QueryRowContext(ctx, `SELECT rf.snapshot_id, sn.revision, rf.name, rf.format,
+	err := s.conn.QueryRowContext(ctx, `SELECT rf.snapshot_id, sn.revision, rf.name, rf.format,
 		rf.source_sha256, rf.content_type, rf.content, sn.generated_at FROM subscription_snapshots sn
 		JOIN subscription_rule_files rf ON rf.snapshot_id=sn.id
 		WHERE sn.user_id=? AND rf.source_sha256=? AND rf.format=? AND rf.name=?
@@ -473,7 +473,7 @@ func (s *Store) SubscriptionRuleFile(
 func (s *Store) PublishedSubscriptionFile(ctx context.Context, userID int64, format string) (SubscriptionFile, error) {
 	var file SubscriptionFile
 	var warningsJSON string
-	err := s.db.QueryRowContext(ctx, `SELECT f.snapshot_id, sn.revision, f.format, f.content_type,
+	err := s.conn.QueryRowContext(ctx, `SELECT f.snapshot_id, sn.revision, f.format, f.content_type,
 		f.content, COALESCE(sn.warnings, ''), sn.generated_at FROM published_subscription_snapshots p
 		JOIN subscription_snapshots sn ON sn.id = p.snapshot_id
 		JOIN subscription_files f ON f.snapshot_id = sn.id
@@ -497,7 +497,7 @@ func (s *Store) SubscriptionSnapshotStatus(ctx context.Context, userID int64) (S
 		return SubscriptionSnapshotStatus{}, err
 	}
 	status := SubscriptionSnapshotStatus{Status: profile.GenerationStatus, Error: profile.GenerationError}
-	err = s.db.QueryRowContext(ctx, `SELECT sn.revision, sn.source_label, sn.generated_at
+	err = s.conn.QueryRowContext(ctx, `SELECT sn.revision, sn.source_label, sn.generated_at
 		FROM published_subscription_snapshots p JOIN subscription_snapshots sn ON sn.id=p.snapshot_id
 		WHERE p.user_id=?`, userID).Scan(&status.Revision, &status.SourceLabel, &status.GeneratedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -507,18 +507,18 @@ func (s *Store) SubscriptionSnapshotStatus(ctx context.Context, userID int64) (S
 }
 
 func (s *Store) SubscriptionUserIDsForNode(ctx context.Context, nodeID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT user_id FROM user_nodes WHERE node_id=? ORDER BY user_id`, nodeID)
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT user_id FROM user_nodes WHERE node_id=? ORDER BY user_id`, nodeID)
 }
 
 // SubscriptionUserIDsGenerationErrored 返回订阅生成处于错误状态的用户（启动对账
 // 用：每次启动无条件重发布，底层故障修复后重启即自愈）。
 func (s *Store) SubscriptionUserIDsGenerationErrored(ctx context.Context) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db,
+	return querySubscriptionUserIDs(ctx, s.conn,
 		`SELECT user_id FROM user_subscription_profiles WHERE generation_status='error' ORDER BY user_id`)
 }
 
 func (s *Store) SubscriptionUserIDsForChain(ctx context.Context, chainID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT user_id FROM (
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT user_id FROM (
 		SELECT user_id FROM user_chain_assignments WHERE chain_id=?
 		UNION SELECT un.user_id FROM user_nodes un
 			JOIN chains c ON c.service_node_id=un.node_id WHERE c.id=?
@@ -529,7 +529,7 @@ func (s *Store) SubscriptionUserIDsForChain(ctx context.Context, chainID int64) 
 }
 
 func (s *Store) SubscriptionUserIDsForEndpoint(ctx context.Context, endpointID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT user_id FROM (
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT user_id FROM (
 		SELECT DISTINCT a.user_id FROM user_chain_assignments a
 			JOIN chains c ON c.id=a.chain_id
 			WHERE c.endpoint_id=? AND c.deleted_at IS NULL
@@ -541,7 +541,7 @@ func (s *Store) SubscriptionUserIDsForEndpoint(ctx context.Context, endpointID i
 }
 
 func (s *Store) SubscriptionUserIDsForServer(ctx context.Context, serverID int64) ([]int64, error) {
-	direct, err := querySubscriptionUserIDs(ctx, s.db, `SELECT DISTINCT un.user_id FROM user_nodes un
+	direct, err := querySubscriptionUserIDs(ctx, s.conn, `SELECT DISTINCT un.user_id FROM user_nodes un
 		JOIN nodes n ON n.id=un.node_id WHERE n.server_id=?`, serverID)
 	if err != nil {
 		return nil, err
@@ -550,7 +550,7 @@ func (s *Store) SubscriptionUserIDsForServer(ctx context.Context, serverID int64
 	for _, id := range direct {
 		seen[id] = true
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT c.id, r.snapshot FROM chains c
+	rows, err := s.conn.QueryContext(ctx, `SELECT c.id, r.snapshot FROM chains c
 		JOIN chain_revisions r ON r.id=c.published_revision_id WHERE c.published_revision_id != 0`)
 	if err != nil {
 		return nil, err
@@ -604,7 +604,7 @@ func (s *Store) SubscriptionUserIDsForServer(ctx context.Context, serverID int64
 				JOIN link_group_chains lgc ON lgc.group_id = ugl.link_group_id
 				WHERE lgc.chain_id=?`, chain.chainID},
 		} {
-			ids, err := querySubscriptionUserIDs(ctx, s.db, query.text, query.arg)
+			ids, err := querySubscriptionUserIDs(ctx, s.conn, query.text, query.arg)
 			if err != nil {
 				return nil, err
 			}
@@ -643,7 +643,7 @@ func querySubscriptionUserIDs(ctx context.Context, q queryer, query string, args
 }
 
 func (s *Store) ListSubscriptionTemplates(ctx context.Context) ([]SubscriptionTemplate, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, kind, origin, source_url, content, content_sha256,
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, name, kind, origin, source_url, content, content_sha256,
 		license, readonly, fetched_at, last_attempt_at, last_error, created_at, updated_at
 		FROM subscription_templates ORDER BY readonly DESC, name COLLATE NOCASE`)
 	if err != nil {
@@ -662,7 +662,7 @@ func (s *Store) ListSubscriptionTemplates(ctx context.Context) ([]SubscriptionTe
 }
 
 func (s *Store) SubscriptionTemplateByID(ctx context.Context, id string) (SubscriptionTemplate, error) {
-	template, err := scanSubscriptionTemplate(s.db.QueryRowContext(ctx, `SELECT id, name, kind, origin,
+	template, err := scanSubscriptionTemplate(s.conn.QueryRowContext(ctx, `SELECT id, name, kind, origin,
 		source_url, content, content_sha256, license, readonly, fetched_at, last_attempt_at, last_error,
 		created_at, updated_at FROM subscription_templates WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -702,7 +702,7 @@ func (s *Store) UpsertSubscriptionTemplate(ctx context.Context, template Subscri
 func (s *Store) UpsertSubscriptionTemplateWithRules(
 	ctx context.Context, template SubscriptionTemplate, rules []SubscriptionTemplateRule, replaceRules bool,
 ) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -742,7 +742,7 @@ func (s *Store) UpsertSubscriptionTemplateWithRules(
 }
 
 func (s *Store) SubscriptionTemplateRules(ctx context.Context, templateID, templateSHA string) ([]SubscriptionTemplateRule, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT template_id, template_sha256, name, source_url,
+	rows, err := s.conn.QueryContext(ctx, `SELECT template_id, template_sha256, name, source_url,
 		content, content_sha256 FROM subscription_template_rules
 		WHERE template_id=? AND template_sha256=? ORDER BY name`, templateID, templateSHA)
 	if err != nil {
@@ -766,7 +766,7 @@ func (s *Store) EnsureSubscriptionTemplate(ctx context.Context, template Subscri
 	if template.Readonly {
 		readonly = 1
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO subscription_templates
+	_, err := s.conn.ExecContext(ctx, `INSERT INTO subscription_templates
 		(id, name, kind, origin, source_url, content, content_sha256, license, readonly)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
@@ -781,7 +781,7 @@ func (s *Store) EnsureSubscriptionTemplate(ctx context.Context, template Subscri
 
 func (s *Store) DeleteSubscriptionTemplate(ctx context.Context, id string) error {
 	var refs int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_subscription_profiles WHERE
+	if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_subscription_profiles WHERE
 		portable_template_id=? OR mihomo_template_id=? OR singbox_template_id=? OR quanx_template_id=?
 		OR assigned_portable_template_id=? OR assigned_mihomo_template_id=? OR assigned_singbox_template_id=? OR assigned_quanx_template_id=?`,
 		id, id, id, id, id, id, id, id).Scan(&refs); err != nil {
@@ -794,7 +794,7 @@ func (s *Store) DeleteSubscriptionTemplate(ctx context.Context, id string) error
 	if cfg, err := s.SubscriptionDefaultConfig(ctx); err == nil && cfg.PortableTemplateID == id {
 		return fmt.Errorf("template is used by the subscription default config")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}

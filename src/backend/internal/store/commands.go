@@ -49,7 +49,7 @@ func (s *Store) EnqueueCommand(
 	typ string,
 	data json.RawMessage,
 ) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`INSERT INTO commands (request_id, trace_id, server_id, type, data) VALUES (?, ?, ?, ?, ?)`,
 		requestID, traceID, serverID, typ, string(data))
 	if err != nil {
@@ -60,7 +60,7 @@ func (s *Store) EnqueueCommand(
 
 // QueuedCommands 取一台服务器全部待发命令（按 id 升序）。
 func (s *Store) QueuedCommands(ctx context.Context, serverID int64) ([]Command, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT id, request_id, trace_id, server_id, type, data, status, attempts FROM commands
 		 WHERE server_id = ? AND status = ? ORDER BY id`, serverID, CommandStatusQueued)
 	if err != nil {
@@ -84,7 +84,7 @@ func (s *Store) QueuedCommands(ctx context.Context, serverID int64) ([]Command, 
 
 // PendingCommandsByType lists commands still awaiting delivery or a receipt.
 func (s *Store) PendingCommandsByType(ctx context.Context, serverID int64, typ string) ([]Command, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT id, request_id, trace_id, data, status, error, attempts, updated_at FROM commands
 		 WHERE server_id = ? AND type = ? AND status IN (?, ?) ORDER BY status, id`,
 		serverID, typ, CommandStatusQueued, CommandStatusSent)
@@ -110,7 +110,7 @@ func (s *Store) PendingCommandsByType(ctx context.Context, serverID int64, typ s
 
 // ResetSentCommands 重连时将 sent 未终态的命令重置为 queued 重新补发（§2 重发语义）。
 func (s *Store) ResetSentCommands(ctx context.Context, serverID int64) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE commands SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE server_id = ? AND status = ?`,
 		CommandStatusQueued, serverID, CommandStatusSent)
 	return err
@@ -118,7 +118,7 @@ func (s *Store) ResetSentCommands(ctx context.Context, serverID int64) error {
 
 // MarkCommandSent 标记命令已投递到连接（attempts +1）。
 func (s *Store) MarkCommandSent(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE commands SET status = ?, attempts = attempts + 1, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND status IN (?, ?)`,
 		CommandStatusSent, id, CommandStatusQueued, CommandStatusSent)
@@ -129,7 +129,7 @@ func (s *Store) MarkCommandSent(ctx context.Context, id int64) error {
 func (s *Store) CommandByRequestID(ctx context.Context, requestID string) (*Command, error) {
 	var c Command
 	var data string
-	err := s.db.QueryRowContext(ctx,
+	err := s.conn.QueryRowContext(ctx,
 		`SELECT id, request_id, trace_id, server_id, type, data, status, error, attempts, updated_at
 		 FROM commands WHERE request_id = ?`, requestID).
 		Scan(
@@ -150,7 +150,7 @@ func (s *Store) CommandByRequestID(ctx context.Context, requestID string) (*Comm
 func (s *Store) CommandByID(ctx context.Context, id int64) (*Command, error) {
 	var c Command
 	var data string
-	err := s.db.QueryRowContext(ctx,
+	err := s.conn.QueryRowContext(ctx,
 		`SELECT id, request_id, trace_id, server_id, type, data, status, error, attempts, updated_at
 		 FROM commands WHERE id = ?`, id).
 		Scan(&c.ID, &c.RequestID, &c.TraceID, &c.ServerID, &c.Type, &data, &c.Status, &c.Error, &c.Attempts, &c.UpdatedAt)
@@ -178,7 +178,7 @@ func (s *Store) MarkCommandFailed(ctx context.Context, id int64) (bool, error) {
 // MarkCommandFailedWithError 标记命令失败并写入失败原因（queued/sent → failed）。
 // 失败原因来自 apply_result.error（agent 回执）或死信说明，供命令日志 API 展示。
 func (s *Store) MarkCommandFailedWithError(ctx context.Context, id int64, errMsg string) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE commands SET status = ?, error = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND status IN (?, ?)`,
 		CommandStatusFailed, errMsg, id, CommandStatusQueued, CommandStatusSent)
@@ -195,7 +195,7 @@ func (s *Store) RecentCommands(ctx context.Context, serverID int64, limit int) (
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT id, request_id, trace_id, server_id, type, status, error, attempts, created_at, updated_at
 		 FROM commands WHERE server_id = ? ORDER BY id DESC LIMIT ?`, serverID, limit)
 	if err != nil {
@@ -222,7 +222,7 @@ func (s *Store) RecentCommands(ctx context.Context, serverID int64, limit int) (
 // transitionFromDeliverable 在命令仍可投递（queued/sent）时迁移至终态，返回是否实际迁移。
 // queued 分支覆盖 Flush 的 send → MarkCommandSent 落库窗口：回执先到的命令仍是 queued。
 func (s *Store) transitionFromDeliverable(ctx context.Context, id int64, to string) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE commands SET status = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND status IN (?, ?)`,
 		to, id, CommandStatusQueued, CommandStatusSent)
@@ -237,7 +237,7 @@ func (s *Store) transitionFromDeliverable(ctx context.Context, id int64, to stri
 // 清理任务自愈复用同一条命令重发（request_id 不变，remove_* 幂等），attempts 在下次
 // MarkCommandSent 时递增，也用于防止旧超时检查复位一次更新的投递。
 func (s *Store) RequeueSentCommand(ctx context.Context, id int64, attempts int) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE commands SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ? AND attempts = ?`,
 		CommandStatusQueued, id, CommandStatusSent, attempts)
 	if err != nil {
@@ -251,7 +251,7 @@ func (s *Store) RequeueSentCommand(ctx context.Context, id int64, attempts int) 
 // 返回是否实际迁移：并发回执可能已把命令落为 acked（queued 回执窗口），此时不得再按
 // 死信做后续状态机收尾。
 func (s *Store) DeadLetterCommand(ctx context.Context, id int64, reason string) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE commands SET status = ?, error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN (?, ?)`,
 		CommandStatusFailed, reason, id, CommandStatusQueued, CommandStatusSent)
 	if err != nil {
@@ -284,7 +284,7 @@ func (s *Store) DeleteTerminalCommands(ctx context.Context, cutoff time.Time, ma
 		typeClause = " AND type IN (" + strings.Join(placeholders, ", ") + ")"
 	}
 	args = append(args, cutoff.UTC().Format(sqliteTimestampLayout), max)
-	res, err := s.db.ExecContext(ctx, `DELETE FROM commands WHERE id IN (
+	res, err := s.conn.ExecContext(ctx, `DELETE FROM commands WHERE id IN (
 		SELECT id FROM commands
 		WHERE status IN (?, ?, ?)`+typeClause+` AND created_at < ?
 		ORDER BY id LIMIT ?)`, args...)
@@ -297,7 +297,7 @@ func (s *Store) DeleteTerminalCommands(ctx context.Context, cutoff time.Time, ma
 // CountTerminalCommands 返回 created_at 早于 cutoff 的终态命令数（运营可见性/测试用）。
 func (s *Store) CountTerminalCommands(ctx context.Context, cutoff time.Time) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM commands
+	err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM commands
 		WHERE status IN (?, ?, ?) AND created_at < ?`,
 		CommandStatusAcked, CommandStatusFailed, CommandStatusAbandoned,
 		cutoff.UTC().Format(sqliteTimestampLayout)).Scan(&n)

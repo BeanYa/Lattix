@@ -58,7 +58,7 @@ func scanEndpoint(row interface{ Scan(...any) error }) (*SharedEndpoint, error) 
 }
 
 func (s *Store) SharedEndpointByID(ctx context.Context, id int64) (*SharedEndpoint, error) {
-	endpoint, err := scanEndpoint(s.db.QueryRowContext(ctx,
+	endpoint, err := scanEndpoint(s.conn.QueryRowContext(ctx,
 		`SELECT `+endpointCols+` FROM shared_endpoints WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -76,7 +76,7 @@ func (s *Store) EnsureSharedEndpoint(ctx context.Context, serverID int64, protoc
 		return nil, false, fmt.Errorf("invalid shared endpoint")
 	}
 	if port > 0 {
-		rows, err := s.db.QueryContext(ctx, `SELECT `+endpointCols+`
+		rows, err := s.conn.QueryContext(ctx, `SELECT `+endpointCols+`
 			FROM shared_endpoints WHERE server_id=? AND port=? ORDER BY id`, serverID, port)
 		if err != nil {
 			return nil, false, err
@@ -94,7 +94,7 @@ func (s *Store) EnsureSharedEndpoint(ctx context.Context, serverID int64, protoc
 		}
 	}
 	if port == 0 {
-		endpoint, err := scanEndpoint(s.db.QueryRowContext(ctx, `SELECT `+endpointCols+`
+		endpoint, err := scanEndpoint(s.conn.QueryRowContext(ctx, `SELECT `+endpointCols+`
 			FROM shared_endpoints WHERE server_id=? AND profile_hash=? AND protocol=? ORDER BY
 			CASE status WHEN 'active' THEN 0 WHEN 'applying' THEN 1 ELSE 2 END, id LIMIT 1`,
 			serverID, profileHash, protocol))
@@ -105,7 +105,7 @@ func (s *Store) EnsureSharedEndpoint(ctx context.Context, serverID int64, protoc
 			return nil, false, err
 		}
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO shared_endpoints
+	result, err := s.conn.ExecContext(ctx, `INSERT INTO shared_endpoints
 		(server_id, protocol, port, profile_hash, config_template) VALUES (?, ?, ?, ?, ?)`,
 		serverID, protocol, port, profileHash, string(config))
 	if err != nil {
@@ -135,7 +135,7 @@ func (s *Store) EnsureProtocolSharedEndpoint(ctx context.Context, serverID int64
 	if !errors.Is(err, ErrNotFound) {
 		return nil, false, err
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO shared_endpoints
+	result, err := s.conn.ExecContext(ctx, `INSERT INTO shared_endpoints
 		(server_id, protocol, port, profile_hash, config_template) VALUES (?, ?, ?, ?, ?)`,
 		serverID, protocol, port, protocol, string(config)) // profile_hash 无并入语义，存协议名占位
 	if err != nil {
@@ -152,7 +152,7 @@ func (s *Store) EnsureProtocolSharedEndpoint(ctx context.Context, serverID int64
 // ProtocolSharedEndpoint selects the listener that EnsureProtocolSharedEndpoint
 // reuses, so a caller can validate a requested graph before provisioning.
 func (s *Store) ProtocolSharedEndpoint(ctx context.Context, serverID int64, protocol string) (*SharedEndpoint, error) {
-	ep, err := scanEndpoint(s.db.QueryRowContext(ctx, `SELECT `+endpointCols+`
+	ep, err := scanEndpoint(s.conn.QueryRowContext(ctx, `SELECT `+endpointCols+`
 		FROM shared_endpoints WHERE server_id=? AND protocol=? AND status IN ('pending','applying','active')
 		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'applying' THEN 1 ELSE 2 END, id LIMIT 1`, serverID, protocol))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -168,7 +168,7 @@ func (s *Store) EnsureSharedEndpointInRanges(ctx context.Context, serverID int64
 	if serverID <= 0 || profileHash == "" || !json.Valid(config) {
 		return nil, false, fmt.Errorf("invalid shared endpoint")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+endpointCols+`
+	rows, err := s.conn.QueryContext(ctx, `SELECT `+endpointCols+`
 		FROM shared_endpoints WHERE server_id=? AND profile_hash=? AND protocol=? ORDER BY
 		CASE status WHEN 'active' THEN 0 WHEN 'applying' THEN 1 ELSE 2 END, id`,
 		serverID, profileHash, protocol)
@@ -195,7 +195,7 @@ func (s *Store) EnsureSharedEndpointInRanges(ctx context.Context, serverID int64
 	if match != nil {
 		return match, false, nil
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO shared_endpoints
+	result, err := s.conn.ExecContext(ctx, `INSERT INTO shared_endpoints
 		(server_id, protocol, port, profile_hash, config_template) VALUES (?, ?, 0, ?, ?)`,
 		serverID, protocol, profileHash, string(config))
 	if err != nil {
@@ -216,7 +216,7 @@ func (s *Store) EnsureProtocolSharedEndpointInRanges(ctx context.Context, server
 	if serverID <= 0 || protocol == "" || !json.Valid(config) {
 		return nil, false, fmt.Errorf("invalid protocol shared endpoint")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+endpointCols+`
+	rows, err := s.conn.QueryContext(ctx, `SELECT `+endpointCols+`
 		FROM shared_endpoints WHERE server_id=? AND protocol=? AND status IN ('pending','applying','active')
 		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'applying' THEN 1 ELSE 2 END, id`,
 		serverID, protocol)
@@ -259,7 +259,7 @@ func (s *Store) EnsureProtocolSharedEndpointInRanges(ctx context.Context, server
 	if match != nil {
 		return match, false, nil
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO shared_endpoints
+	result, err := s.conn.ExecContext(ctx, `INSERT INTO shared_endpoints
 		(server_id, protocol, port, profile_hash, config_template) VALUES (?, ?, 0, ?, ?)`,
 		serverID, protocol, protocol, string(config))
 	if err != nil {
@@ -279,7 +279,7 @@ func (s *Store) DeleteSharedEndpointIfUnused(ctx context.Context, id int64) (boo
 	if id <= 0 {
 		return false, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -320,7 +320,7 @@ func (s *Store) DeleteSharedEndpointIfUnused(ctx context.Context, id int64) (boo
 // pending/failed/applying/active 均可转入：applying 幂等（重连自愈重复 reconcile 在途端点），
 // active 为路由变化后重新部署（如删链后 reconcile 更新聚合路由）。
 func (s *Store) SetSharedEndpointApplying(ctx context.Context, id int64) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error='',
+	result, err := s.conn.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error='',
 		updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN (?, ?, ?, ?)`,
 		EndpointStatusApplying, id, EndpointStatusPending, EndpointStatusFailed,
 		EndpointStatusApplying, EndpointStatusActive)
@@ -336,7 +336,7 @@ func (s *Store) SetSharedEndpointApplying(ctx context.Context, id int64) error {
 }
 
 func (s *Store) SetSharedEndpointActive(ctx context.Context, id int64, realized json.RawMessage) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -360,7 +360,7 @@ func (s *Store) SetSharedEndpointActive(ctx context.Context, id int64, realized 
 // commit together. Stale results still finish their own task without rewriting
 // the endpoint or a replacement retry command.
 func (s *Store) ApplySharedEndpointResult(ctx context.Context, id, commandID int64, success bool, detail string, realized json.RawMessage) (*SharedEndpoint, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -406,7 +406,7 @@ func (s *Store) ApplySharedEndpointResult(ctx context.Context, id, commandID int
 	return ep, applied, nil
 }
 
-func setSharedEndpointActiveTx(ctx context.Context, tx *sql.Tx, ep *SharedEndpoint, realized json.RawMessage) error {
+func setSharedEndpointActiveTx(ctx context.Context, tx sqlTx, ep *SharedEndpoint, realized json.RawMessage) error {
 	var value struct {
 		Port int `json:"port"`
 	}
@@ -457,7 +457,7 @@ func mergeEndpointRealized(next, prev json.RawMessage) json.RawMessage {
 // SetSharedEndpointFailed 端点部署失败，携带错误详情。
 // pending/applying/active 均可转入（active 失败保留：新一次部署失败定位到端点）。
 func (s *Store) SetSharedEndpointFailed(ctx context.Context, id int64, message string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error=?,
+	result, err := s.conn.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN (?, ?, ?)`,
 		EndpointStatusFailed, message, id, EndpointStatusPending, EndpointStatusApplying, EndpointStatusActive)
 	if err != nil {
@@ -475,7 +475,7 @@ func (s *Store) SetSharedEndpointFailed(ctx context.Context, id int64, message s
 // （最后一条路由链删除后下发 remove 命令时使用；端点记录保留供后续复用）。
 // applying/active/failed 可复位（在途/生效/失败端点均可回到待部署）。
 func (s *Store) SetSharedEndpointPending(ctx context.Context, id int64) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, realized_config=NULL,
+	result, err := s.conn.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, realized_config=NULL,
 		error='', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN (?, ?, ?)`,
 		EndpointStatusPending, id, EndpointStatusApplying, EndpointStatusActive, EndpointStatusFailed)
 	if err != nil {
@@ -510,7 +510,7 @@ func (a UserChainAssignment) Identity() string {
 }
 
 func (s *Store) UserChainAssignments(ctx context.Context, userID int64) ([]UserChainAssignment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.user_id, a.chain_id, c.endpoint_id,
+	rows, err := s.conn.QueryContext(ctx, `SELECT a.id, a.user_id, a.chain_id, c.endpoint_id,
 		a.access_uuid, a.created_at FROM user_chain_assignments a
 		JOIN chains c ON c.id=a.chain_id WHERE a.user_id=? AND c.deleted_at IS NULL ORDER BY a.chain_id`, userID)
 	if err != nil {
@@ -535,7 +535,7 @@ func (s *Store) UserChainAssignments(ctx context.Context, userID int64) ([]UserC
 // 分组用户（属于任意用户分组）的生效客户端来自分组派生链路（确定性 UUIDv5）；
 // 其直接 user_chain_assignments 行被遮蔽。直接分配部分排除分组成员避免重复。
 func (s *Store) ActiveEndpointAssignments(ctx context.Context, endpointID int64, now time.Time) ([]UserChainAssignment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.user_id, a.chain_id, c.endpoint_id,
+	rows, err := s.conn.QueryContext(ctx, `SELECT a.id, a.user_id, a.chain_id, c.endpoint_id,
 		a.access_uuid, u.uuid, a.created_at FROM user_chain_assignments a
 		JOIN chains c ON c.id=a.chain_id
 		JOIN users u ON u.id=a.user_id
@@ -559,7 +559,7 @@ func (s *Store) ActiveEndpointAssignments(ctx context.Context, endpointID int64,
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	groupRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT u.id, u.uuid, lgc.chain_id, c.endpoint_id
+	groupRows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT u.id, u.uuid, lgc.chain_id, c.endpoint_id
 		FROM user_group_members ugm
 		JOIN user_group_links ugl ON ugl.user_group_id = ugm.user_group_id
 		JOIN link_group_chains lgc ON lgc.group_id = ugl.link_group_id
@@ -617,7 +617,7 @@ func (s *Store) ValidateAssignableChains(ctx context.Context, chainIDs []int64) 
 		}
 		seen[chainID] = true
 		var endpointID, serviceEndpointID int64
-		if err := s.db.QueryRowContext(ctx, `SELECT endpoint_id, service_endpoint_id FROM chains
+		if err := s.conn.QueryRowContext(ctx, `SELECT endpoint_id, service_endpoint_id FROM chains
 			WHERE id=? AND deleted_at IS NULL`, chainID).Scan(&endpointID, &serviceEndpointID); err != nil {
 			return fmt.Errorf("chain %d is not assignable: %w", chainID, err)
 		}
@@ -649,7 +649,7 @@ func (s *Store) SetUserChains(ctx context.Context, userID int64, chainIDs []int6
 			removed = append(removed, assignment)
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -689,7 +689,7 @@ func (s *Store) SetUserChains(ctx context.Context, userID int64, chainIDs []int6
 // 用于把 xray 共享端点身份（access:<assignment_id>）映射回业务用户（在线用户快照）。
 func (s *Store) UserUUIDByAssignment(ctx context.Context, assignmentID int64) (string, error) {
 	var uuid string
-	err := s.db.QueryRowContext(ctx,
+	err := s.conn.QueryRowContext(ctx,
 		`SELECT u.uuid FROM user_chain_assignments a JOIN users u ON u.id=a.user_id WHERE a.id=?`,
 		assignmentID).Scan(&uuid)
 	return uuid, err
@@ -697,7 +697,7 @@ func (s *Store) UserUUIDByAssignment(ctx context.Context, assignmentID int64) (s
 
 // SharedEndpointsByServer 返回指定服务器上的全部共享端点（端口段收窄越界校验用）。
 func (s *Store) SharedEndpointsByServer(ctx context.Context, serverID int64) ([]SharedEndpoint, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+endpointCols+` FROM shared_endpoints WHERE server_id=? ORDER BY id`, serverID)
 	if err != nil {
 		return nil, err
@@ -716,7 +716,7 @@ func (s *Store) SharedEndpointsByServer(ctx context.Context, serverID int64) ([]
 
 // NonActiveEndpointsByServer 返回指定服务器上状态非 active 的共享端点（自愈补发用）。
 func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) ([]SharedEndpoint, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+endpointCols+` FROM shared_endpoints WHERE server_id=? AND status<>?`, serverID, EndpointStatusActive)
 	if err != nil {
 		return nil, err
@@ -735,7 +735,7 @@ func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) 
 
 // ChainIDsByEndpoint 返回使用指定共享端点的链 ID 列表（端点→链状态联动用）。
 func (s *Store) ChainIDsByEndpoint(ctx context.Context, endpointID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT id FROM chains WHERE endpoint_id=? AND status IN (?, ?, ?)`,
 		endpointID, ChainStatusActive, ChainStatusDegraded, ChainStatusCleanupPending)
 	if err != nil {
@@ -756,7 +756,7 @@ func (s *Store) ChainIDsByEndpoint(ctx context.Context, endpointID int64) ([]int
 // StagedEntryEndpointRevisions returns the desired routes whose downstream
 // components are ready, while their published routes still serve the old endpoint.
 func (s *Store) StagedEntryEndpointRevisions(ctx context.Context, endpointID int64) (map[int64]*ChainRevision, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.chain_id,r.revision_no,r.status,r.forced,r.snapshot,r.error,r.created_at,r.published_at
+	rows, err := s.conn.QueryContext(ctx, `SELECT r.id,r.chain_id,r.revision_no,r.status,r.forced,r.snapshot,r.error,r.created_at,r.published_at
 		FROM chains c JOIN chain_revisions r ON r.id=c.desired_revision_id
 		WHERE c.status IN (?, ?, ?, ?) AND json_extract(r.snapshot,'$.entry_endpoint_staged')=1
 		AND json_extract(r.snapshot,'$.endpoint_id')=?`, ChainStatusApplying, ChainStatusActiveUnconfirmed, ChainStatusActive, ChainStatusDegraded, endpointID)
@@ -779,7 +779,7 @@ func (s *Store) StagedEntryEndpointRevisions(ctx context.Context, endpointID int
 // 不沿用 ChainIDsByEndpoint——它只统计处于运行时状态的链）。
 func (s *Store) EndpointChainCount(ctx context.Context, endpointID int64) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx,
+	err := s.conn.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM chains WHERE endpoint_id=? AND deleted_at IS NULL`, endpointID).Scan(&count)
 	return count, err
 }
@@ -803,7 +803,7 @@ func (s *Store) SharedEndpointIDsForAssignments(assignments ...[]UserChainAssign
 
 // ChainsByServiceEndpoint 返回引用指定出口共享监听（service_endpoint_id）的未删链（P4）。
 func (s *Store) ChainsByServiceEndpoint(ctx context.Context, endpointID int64) ([]Chain, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+chainCols+` FROM chains WHERE service_endpoint_id=? AND deleted_at IS NULL ORDER BY id`, endpointID)
 	if err != nil {
 		return nil, err
@@ -825,7 +825,7 @@ func (s *Store) ChainsByServiceEndpoint(ctx context.Context, endpointID int64) (
 // 排除 expired/disabled/quota_exhausted/未生效，分组成员的直接分配被分组派生遮蔽），供出口监听 users 填充。
 func (s *Store) ActiveServiceEndpointUsers(ctx context.Context, endpointID int64, now time.Time) ([]string, error) {
 	set := map[string]bool{}
-	rows, err := s.db.QueryContext(ctx, `SELECT u.uuid FROM user_chain_assignments a
+	rows, err := s.conn.QueryContext(ctx, `SELECT u.uuid FROM user_chain_assignments a
 		JOIN chains c ON c.id=a.chain_id
 		JOIN users u ON u.id=a.user_id
 		WHERE c.service_endpoint_id=? AND c.endpoint_id=0 AND c.deleted_at IS NULL
@@ -847,7 +847,7 @@ func (s *Store) ActiveServiceEndpointUsers(ctx context.Context, endpointID int64
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	groupRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT u.uuid
+	groupRows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT u.uuid
 		FROM user_group_members ugm
 		JOIN user_group_links ugl ON ugl.user_group_id = ugm.user_group_id
 		JOIN link_group_chains lgc ON lgc.group_id = ugl.link_group_id

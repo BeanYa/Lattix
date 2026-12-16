@@ -52,7 +52,7 @@ type UserGroup struct {
 
 // CreateLinkGroup 创建链路分组；name 重复返回错误。
 func (s *Store) CreateLinkGroup(ctx context.Context, name string, chainIDs []int64, extSubs []LinkGroupExternalSubscription) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin create link group: %w", err)
 	}
@@ -76,7 +76,7 @@ func (s *Store) CreateLinkGroup(ctx context.Context, name string, chainIDs []int
 
 // UpdateLinkGroup 整表替换链路分组（名称 + 链路 + 外部订阅）。
 func (s *Store) UpdateLinkGroup(ctx context.Context, id int64, name string, chainIDs []int64, extSubs []LinkGroupExternalSubscription) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin update link group: %w", err)
 	}
@@ -98,7 +98,7 @@ func (s *Store) UpdateLinkGroup(ctx context.Context, id int64, name string, chai
 }
 
 // insertLinkGroupMembers 先清空再写入链路分组成员（同一事务内）。
-func insertLinkGroupMembers(ctx context.Context, tx *sql.Tx, groupID int64, chainIDs []int64, extSubs []LinkGroupExternalSubscription) error {
+func insertLinkGroupMembers(ctx context.Context, tx sqlTx, groupID int64, chainIDs []int64, extSubs []LinkGroupExternalSubscription) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM link_group_chains WHERE group_id=?`, groupID); err != nil {
 		return fmt.Errorf("clear link group chains: %w", err)
 	}
@@ -125,7 +125,7 @@ func insertLinkGroupMembers(ctx context.Context, tx *sql.Tx, groupID int64, chai
 // 与外键文档声明无关，必须手工级联：link_group_chains / link_group_external_subscriptions /
 // user_group_links）。
 func (s *Store) DeleteLinkGroup(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete link group: %w", err)
 	}
@@ -151,7 +151,7 @@ func (s *Store) DeleteLinkGroup(ctx context.Context, id int64) error {
 
 // ListLinkGroups 返回全部链路分组（含成员与引用它的用户分组名）。
 func (s *Store) ListLinkGroups(ctx context.Context) ([]LinkGroup, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, created_at, updated_at FROM link_groups ORDER BY id`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, name, created_at, updated_at FROM link_groups ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list link groups: %w", err)
 	}
@@ -185,7 +185,7 @@ func (s *Store) fillLinkGroup(ctx context.Context, g *LinkGroup) error {
 	g.ChainIDs = make([]int64, 0)
 	g.ExternalSubscriptions = make([]LinkGroupExternalSubscription, 0)
 	g.UserGroupNames = make([]string, 0)
-	chainRows, err := s.db.QueryContext(ctx, `SELECT lgc.chain_id FROM link_group_chains lgc
+	chainRows, err := s.conn.QueryContext(ctx, `SELECT lgc.chain_id FROM link_group_chains lgc
 		JOIN chains c ON c.id = lgc.chain_id
 		WHERE lgc.group_id=? AND c.deleted_at IS NULL ORDER BY lgc.chain_id`, g.ID)
 	if err != nil {
@@ -204,7 +204,7 @@ func (s *Store) fillLinkGroup(ctx context.Context, g *LinkGroup) error {
 	if err := chainRows.Err(); err != nil {
 		return err
 	}
-	subRows, err := s.db.QueryContext(ctx, `SELECT subscription_id, mode FROM link_group_external_subscriptions WHERE group_id=? ORDER BY subscription_id`, g.ID)
+	subRows, err := s.conn.QueryContext(ctx, `SELECT subscription_id, mode FROM link_group_external_subscriptions WHERE group_id=? ORDER BY subscription_id`, g.ID)
 	if err != nil {
 		return err
 	}
@@ -221,7 +221,7 @@ func (s *Store) fillLinkGroup(ctx context.Context, g *LinkGroup) error {
 	if err := subRows.Err(); err != nil {
 		return err
 	}
-	refRows, err := s.db.QueryContext(ctx, `SELECT ug.name FROM user_group_links ugl
+	refRows, err := s.conn.QueryContext(ctx, `SELECT ug.name FROM user_group_links ugl
 		JOIN user_groups ug ON ug.id = ugl.user_group_id WHERE ugl.link_group_id=? ORDER BY ug.name`, g.ID)
 	if err != nil {
 		return err
@@ -241,7 +241,7 @@ func (s *Store) fillLinkGroup(ctx context.Context, g *LinkGroup) error {
 func (s *Store) LinkGroupByID(ctx context.Context, id int64) (*LinkGroup, error) {
 	var g LinkGroup
 	var created, updated string
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, created_at, updated_at FROM link_groups WHERE id=?`, id).
+	err := s.conn.QueryRowContext(ctx, `SELECT id, name, created_at, updated_at FROM link_groups WHERE id=?`, id).
 		Scan(&g.ID, &g.Name, &created, &updated)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -259,7 +259,7 @@ func (s *Store) LinkGroupByID(ctx context.Context, id int64) (*LinkGroup, error)
 
 func (s *Store) LinkGroupNameTaken(ctx context.Context, name string, excludeID int64) (bool, error) {
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM link_groups WHERE name=? AND id != ?`, name, excludeID).
+	if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM link_groups WHERE name=? AND id != ?`, name, excludeID).
 		Scan(&exists); err != nil {
 		return false, err
 	}
@@ -268,7 +268,7 @@ func (s *Store) LinkGroupNameTaken(ctx context.Context, name string, excludeID i
 
 // CreateUserGroup 创建用户分组；name 重复返回错误。
 func (s *Store) CreateUserGroup(ctx context.Context, name string, userIDs, linkGroupIDs []int64) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin create user group: %w", err)
 	}
@@ -292,7 +292,7 @@ func (s *Store) CreateUserGroup(ctx context.Context, name string, userIDs, linkG
 
 // UpdateUserGroup 整表替换用户分组（名称 + 成员 + 关联链路分组）。
 func (s *Store) UpdateUserGroup(ctx context.Context, id int64, name string, userIDs, linkGroupIDs []int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin update user group: %w", err)
 	}
@@ -316,7 +316,7 @@ func (s *Store) UpdateUserGroup(ctx context.Context, id int64, name string, user
 // SetUserGroupMembership 把单个用户加入指定用户分组（一用户一组：加入前先移出其他组）。
 // 供创建用户时直接选组使用，语义与 insertUserGroupMembers 的移组行为一致。
 func (s *Store) SetUserGroupMembership(ctx context.Context, userID, groupID int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin set user group membership: %w", err)
 	}
@@ -333,7 +333,7 @@ func (s *Store) SetUserGroupMembership(ctx context.Context, userID, groupID int6
 
 // insertUserGroupMembers 先清空再写入用户分组（成员 + 关联链路分组，同一事务内）。
 // 一用户一组约束：本组写入前把所选用户从其他用户分组移出（移组语义）。
-func insertUserGroupMembers(ctx context.Context, tx *sql.Tx, groupID int64, userIDs, linkGroupIDs []int64) error {
+func insertUserGroupMembers(ctx context.Context, tx sqlTx, groupID int64, userIDs, linkGroupIDs []int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM user_group_members WHERE user_group_id=?`, groupID); err != nil {
 		return fmt.Errorf("clear user group members: %w", err)
 	}
@@ -370,7 +370,7 @@ func insertUserGroupMembers(ctx context.Context, tx *sql.Tx, groupID int64, user
 // DeleteUserGroup 删除用户分组并手工级联清理（user_group_members / user_group_links；
 // 同 DeleteLinkGroup，SQLite 未开启 foreign_keys）。
 func (s *Store) DeleteUserGroup(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete user group: %w", err)
 	}
@@ -393,7 +393,7 @@ func (s *Store) DeleteUserGroup(ctx context.Context, id int64) error {
 
 // ListUserGroups 返回全部用户分组（含成员与关联链路分组）。
 func (s *Store) ListUserGroups(ctx context.Context) ([]UserGroup, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, created_at, updated_at FROM user_groups ORDER BY id`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, name, created_at, updated_at FROM user_groups ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list user groups: %w", err)
 	}
@@ -423,7 +423,7 @@ func (s *Store) ListUserGroups(ctx context.Context) ([]UserGroup, error) {
 func (s *Store) fillUserGroup(ctx context.Context, g *UserGroup) error {
 	g.UserIDs = make([]int64, 0)
 	g.LinkGroupIDs = make([]int64, 0)
-	userRows, err := s.db.QueryContext(ctx, `SELECT user_id FROM user_group_members WHERE user_group_id=? ORDER BY user_id`, g.ID)
+	userRows, err := s.conn.QueryContext(ctx, `SELECT user_id FROM user_group_members WHERE user_group_id=? ORDER BY user_id`, g.ID)
 	if err != nil {
 		return err
 	}
@@ -440,7 +440,7 @@ func (s *Store) fillUserGroup(ctx context.Context, g *UserGroup) error {
 	if err := userRows.Err(); err != nil {
 		return err
 	}
-	linkRows, err := s.db.QueryContext(ctx, `SELECT link_group_id FROM user_group_links WHERE user_group_id=? ORDER BY link_group_id`, g.ID)
+	linkRows, err := s.conn.QueryContext(ctx, `SELECT link_group_id FROM user_group_links WHERE user_group_id=? ORDER BY link_group_id`, g.ID)
 	if err != nil {
 		return err
 	}
@@ -460,7 +460,7 @@ func (s *Store) fillUserGroup(ctx context.Context, g *UserGroup) error {
 func (s *Store) UserGroupByID(ctx context.Context, id int64) (*UserGroup, error) {
 	var g UserGroup
 	var created, updated string
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, created_at, updated_at FROM user_groups WHERE id=?`, id).
+	err := s.conn.QueryRowContext(ctx, `SELECT id, name, created_at, updated_at FROM user_groups WHERE id=?`, id).
 		Scan(&g.ID, &g.Name, &created, &updated)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -478,7 +478,7 @@ func (s *Store) UserGroupByID(ctx context.Context, id int64) (*UserGroup, error)
 
 func (s *Store) UserGroupNameTaken(ctx context.Context, name string, excludeID int64) (bool, error) {
 	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_groups WHERE name=? AND id != ?`, name, excludeID).
+	if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_groups WHERE name=? AND id != ?`, name, excludeID).
 		Scan(&exists); err != nil {
 		return false, err
 	}
@@ -487,7 +487,7 @@ func (s *Store) UserGroupNameTaken(ctx context.Context, name string, excludeID i
 
 // UserGroupIDsForUser 返回用户所属的用户分组 ID 列表。
 func (s *Store) UserGroupIDsForUser(ctx context.Context, userID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT user_group_id FROM user_group_members WHERE user_id=? ORDER BY user_group_id`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("user group ids for user: %w", err)
@@ -516,7 +516,7 @@ func (s *Store) EffectiveUserChainAssignments(ctx context.Context, userID int64)
 	if len(groupIDs) == 0 {
 		return s.UserChainAssignments(ctx, userID)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT u.uuid, lgc.chain_id, c.endpoint_id
+	rows, err := s.conn.QueryContext(ctx, `SELECT u.uuid, lgc.chain_id, c.endpoint_id
 		FROM users u
 		JOIN user_group_members ugm ON ugm.user_id = u.id
 		JOIN user_group_links ugl ON ugl.user_group_id = ugm.user_group_id
@@ -559,7 +559,7 @@ func (s *Store) EffectiveUserExternalSubscriptions(ctx context.Context, userID i
 	if len(groupIDs) == 0 {
 		return s.ListUserExternalSubscriptions(ctx, userID)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT lges.subscription_id, lges.mode,
+	rows, err := s.conn.QueryContext(ctx, `SELECT lges.subscription_id, lges.mode,
 		es.name, es.upload, es.download, es.total, es.expire, es.node_count
 		FROM user_group_members ugm
 		JOIN user_group_links ugl ON ugl.user_group_id = ugm.user_group_id
@@ -595,7 +595,7 @@ func (s *Store) EffectiveUserExternalSubscriptions(ctx context.Context, userID i
 
 // SubscriptionUserIDsForLinkGroup 返回经用户分组引用该链路分组的全部用户。
 func (s *Store) SubscriptionUserIDsForLinkGroup(ctx context.Context, linkGroupID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT DISTINCT ugm.user_id
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT DISTINCT ugm.user_id
 		FROM user_group_members ugm
 		JOIN user_group_links ugl ON ugl.user_group_id = ugm.user_group_id
 		WHERE ugl.link_group_id=? ORDER BY ugm.user_id`, linkGroupID)
@@ -603,13 +603,13 @@ func (s *Store) SubscriptionUserIDsForLinkGroup(ctx context.Context, linkGroupID
 
 // UsersForUserGroup 返回用户分组全体成员。
 func (s *Store) UsersForUserGroup(ctx context.Context, userGroupID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db,
+	return querySubscriptionUserIDs(ctx, s.conn,
 		`SELECT user_id FROM user_group_members WHERE user_group_id=? ORDER BY user_id`, userGroupID)
 }
 
 // UsersByExternalSubscriptionThroughGroups 返回经链路分组引用指定外部订阅的用户。
 func (s *Store) UsersByExternalSubscriptionThroughGroups(ctx context.Context, subscriptionID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT DISTINCT ugm.user_id
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT DISTINCT ugm.user_id
 		FROM user_group_members ugm
 		JOIN user_group_links ugl ON ugl.user_group_id = ugm.user_group_id
 		JOIN link_group_external_subscriptions lges ON lges.group_id = ugl.link_group_id

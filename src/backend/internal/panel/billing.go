@@ -448,6 +448,64 @@ func (s *Server) serverTrafficUsageAt(ctx context.Context, serverID int64, plan 
 	return usage, nil
 }
 
+// trafficPlanUsageResult 是批量流量计划计算的单服务器结果（解析失败带上原始错误）。
+type trafficPlanUsageResult struct {
+	usage serverTrafficUsage
+	err   error
+}
+
+// earliestTrafficPeriodStart 返回全部计划中最小的当前周期起始日（YYYY-MM-DD），
+// 用于一次性查询 [最早起始日, today] 的网络用量日表。
+func earliestTrafficPeriodStart(plans map[int64]store.ServerTrafficPlan, loc *time.Location, today time.Time) string {
+	earliest := ""
+	for _, plan := range plans {
+		anchor, err := time.ParseInLocation("2006-01-02", plan.ResetAnchorOn, loc)
+		if err != nil {
+			continue
+		}
+		start, _ := trafficPeriod(anchor, today, plan.ResetCount, plan.ResetUnit)
+		date := start.Format("2006-01-02")
+		if earliest == "" || date < earliest {
+			earliest = date
+		}
+	}
+	return earliest
+}
+
+// computeTrafficUsageBatch 在内存中按计划周期汇总一次性查询得到的日用量
+// （ServerNetworkUsage -> 批量 NetworkUsageDailyRange），避免每台服务器一次 SQL。
+func computeTrafficUsageBatch(
+	plans map[int64]store.ServerTrafficPlan,
+	daily map[int64]map[string]store.NetworkUsageTotals,
+	loc *time.Location, today time.Time,
+) map[int64]trafficPlanUsageResult {
+	through := today.Format("2006-01-02")
+	results := make(map[int64]trafficPlanUsageResult, len(plans))
+	for serverID, plan := range plans {
+		var result trafficPlanUsageResult
+		anchor, err := time.ParseInLocation("2006-01-02", plan.ResetAnchorOn, loc)
+		if err != nil {
+			result.err = err
+			results[serverID] = result
+			continue
+		}
+		result.usage.Start, result.usage.Next = trafficPeriod(anchor, today, plan.ResetCount, plan.ResetUnit)
+		startDate := result.usage.Start.Format("2006-01-02")
+		var txBytes, rxBytes int64
+		for usageDate, totals := range daily[serverID] {
+			if usageDate < startDate || usageDate > through {
+				continue
+			}
+			txBytes += totals.TX
+			rxBytes += totals.RX
+		}
+		result.usage.TX, result.usage.RX = txBytes, rxBytes
+		result.usage.Used = trafficUsed(plan.AccountingMode, txBytes, rxBytes)
+		results[serverID] = result
+	}
+	return results
+}
+
 func (s *Server) enrichServerBilling(ctx context.Context, dto *serverDTO, billing map[int64]store.ServerBilling, plans map[int64]store.ServerTrafficPlan, providers map[int64]store.Provider) error {
 	if b, ok := billing[dto.ID]; ok {
 		value := billingDTO{Enabled: b.Enabled, AmountMinor: b.AmountMinor, Currency: b.Currency, ServiceStartedOn: b.ServiceStartedOn,
@@ -474,6 +532,42 @@ func (s *Server) enrichServerBilling(ctx context.Context, dto *serverDTO, billin
 	if err != nil {
 		return err
 	}
+	dto.TrafficPlan = trafficPlanDTO{QuotaBytes: p.QuotaBytes, AccountingMode: p.AccountingMode, ResetAnchorOn: p.ResetAnchorOn,
+		ResetCount: p.ResetCount, ResetUnit: p.ResetUnit, PeriodStartedOn: usage.Start.Format("2006-01-02"), NextResetOn: usage.Next.Format("2006-01-02"),
+		TXBytes: usage.TX, RXBytes: usage.RX, UsedBytes: usage.Used, Complete: p.TrackingStartedOn <= usage.Start.Format("2006-01-02")}
+	return nil
+}
+
+func (s *Server) enrichServerBillingFromSnapshot(dto *serverDTO, snapshot *serverListSnapshot) error {
+	if b, ok := snapshot.billing[dto.ID]; ok {
+		value := billingDTO{Enabled: b.Enabled, AmountMinor: b.AmountMinor, Currency: b.Currency, ServiceStartedOn: b.ServiceStartedOn,
+			IntervalCount: b.IntervalCount, IntervalUnit: b.IntervalUnit, NextRenewalOn: b.NextRenewalOn, Status: b.Status,
+			AssumedValidThrough: b.AssumedValidThrough, StatusChangedAt: b.StatusChangedAt}
+		if p, found := snapshot.providers[b.ProviderID]; found {
+			copy := p
+			value.Provider = &copy
+		}
+		if b.Enabled {
+			value.PublicConverted, value.CustomConverted = convertCostsFromPreloaded(
+				snapshot.reportingCurrency, snapshot.rates, snapshot.ratesErr,
+				snapshot.customRates, snapshot.customRatesErr, b.AmountMinor, b.Currency)
+		}
+		dto.Billing = &value
+	} else {
+		dto.Billing = &billingDTO{Enabled: false, Currency: "CNY", IntervalCount: 1, IntervalUnit: "month", Status: store.BillingDisabled}
+	}
+	p, ok := snapshot.plans[dto.ID]
+	if !ok {
+		return nil
+	}
+	result, ok := snapshot.planUsages[dto.ID]
+	if !ok {
+		return nil
+	}
+	if result.err != nil {
+		return result.err
+	}
+	usage := result.usage
 	dto.TrafficPlan = trafficPlanDTO{QuotaBytes: p.QuotaBytes, AccountingMode: p.AccountingMode, ResetAnchorOn: p.ResetAnchorOn,
 		ResetCount: p.ResetCount, ResetUnit: p.ResetUnit, PeriodStartedOn: usage.Start.Format("2006-01-02"), NextResetOn: usage.Next.Format("2006-01-02"),
 		TXBytes: usage.TX, RXBytes: usage.RX, UsedBytes: usage.Used, Complete: p.TrackingStartedOn <= usage.Start.Format("2006-01-02")}

@@ -62,18 +62,18 @@ func (s *Store) EnqueueSubscriptionTemplate(ctx context.Context, profile Subscri
 	if err != nil {
 		return SubscriptionPublicationJob{}, err
 	}
-	return enqueueSubscriptionPublication(ctx, s.db, profile.UserID, PublicationTemplate, baseURL, string(payload))
+	return enqueueSubscriptionPublication(ctx, s.conn, profile.UserID, PublicationTemplate, baseURL, string(payload))
 }
 
 func (s *Store) EnqueueSubscriptionTemplateReset(ctx context.Context, userID int64, baseURL string) (SubscriptionPublicationJob, error) {
-	return enqueueSubscriptionPublication(ctx, s.db, userID, PublicationTemplateReset, baseURL, "")
+	return enqueueSubscriptionPublication(ctx, s.conn, userID, PublicationTemplateReset, baseURL, "")
 }
 
 // EnqueueSubscriptionVisibility retains previously hidden items that the current
 // catalog cannot display. Reading the previous request and inserting the new
 // one in the same transaction also preserves those items under concurrent saves.
 func (s *Store) EnqueueSubscriptionVisibility(ctx context.Context, userID int64, requested []string, available map[string]bool, baseURL string) (SubscriptionPublicationJob, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return SubscriptionPublicationJob{}, err
 	}
@@ -141,7 +141,7 @@ func enqueueSubscriptionPublication(ctx context.Context, db subscriptionPublicat
 }
 
 func (s *Store) SubscriptionPublicationJobs(ctx context.Context, userID int64) ([]SubscriptionPublicationJob, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, status, queued_behind, error
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, kind, status, queued_behind, error
 		FROM subscription_publication_jobs WHERE user_id = ? ORDER BY sequence DESC LIMIT 64`, userID)
 	if err != nil {
 		return nil, err
@@ -160,7 +160,7 @@ func (s *Store) SubscriptionPublicationJobs(ctx context.Context, userID int64) (
 
 func (s *Store) SubscriptionPublicationJob(ctx context.Context, userID int64, id string) (SubscriptionPublicationJob, error) {
 	job := SubscriptionPublicationJob{ID: id, userID: userID}
-	err := s.db.QueryRowContext(ctx, `SELECT kind, status, queued_behind, error FROM subscription_publication_jobs
+	err := s.conn.QueryRowContext(ctx, `SELECT kind, status, queued_behind, error FROM subscription_publication_jobs
 		WHERE user_id = ? AND id = ?`, userID, id).Scan(&job.Kind, &job.Status, &job.QueuedBehind, &job.Error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubscriptionPublicationJob{}, ErrNotFound
@@ -169,12 +169,12 @@ func (s *Store) SubscriptionPublicationJob(ctx context.Context, userID int64, id
 }
 
 func (s *Store) RecoverSubscriptionPublicationJobs(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE subscription_publication_jobs SET status = 'queued' WHERE status = 'running'`)
+	_, err := s.conn.ExecContext(ctx, `UPDATE subscription_publication_jobs SET status = 'queued' WHERE status = 'running'`)
 	return err
 }
 
 func (s *Store) QueuedSubscriptionPublicationUserIDs(ctx context.Context) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id FROM subscription_publication_jobs
+	rows, err := s.conn.QueryContext(ctx, `SELECT user_id FROM subscription_publication_jobs
 		WHERE status IN ('queued', 'running') GROUP BY user_id ORDER BY MIN(sequence)`)
 	if err != nil {
 		return nil, err
@@ -195,7 +195,7 @@ func (s *Store) QueuedSubscriptionPublicationUserIDs(ctx context.Context) ([]int
 // running row under that lock survived an interruption and can be replayed.
 func (s *Store) ClaimSubscriptionPublicationJob(ctx context.Context, userID int64) (SubscriptionPublicationJob, error) {
 	job := SubscriptionPublicationJob{userID: userID, Status: PublicationRunning}
-	err := s.db.QueryRowContext(ctx, `UPDATE subscription_publication_jobs SET status = 'running'
+	err := s.conn.QueryRowContext(ctx, `UPDATE subscription_publication_jobs SET status = 'running'
 		WHERE sequence = (
 			SELECT sequence FROM subscription_publication_jobs WHERE user_id = ?
 			AND status IN ('queued', 'running') ORDER BY sequence LIMIT 1
@@ -209,13 +209,13 @@ func (s *Store) ClaimSubscriptionPublicationJob(ctx context.Context, userID int6
 }
 
 func (s *Store) FailSubscriptionPublicationJob(ctx context.Context, job SubscriptionPublicationJob, message string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE subscription_publication_jobs SET status = 'failed', error = ?,
+	_, err := s.conn.ExecContext(ctx, `UPDATE subscription_publication_jobs SET status = 'failed', error = ?,
 		payload = '', base_url = '' WHERE id = ? AND user_id = ? AND status = 'running'`, message, job.ID, job.userID)
 	return err
 }
 
 func (s *Store) RequeueSubscriptionPublicationJob(ctx context.Context, job SubscriptionPublicationJob) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE subscription_publication_jobs SET status = 'queued'
+	_, err := s.conn.ExecContext(ctx, `UPDATE subscription_publication_jobs SET status = 'queued'
 		WHERE id = ? AND user_id = ? AND status = 'running'`, job.ID, job.userID)
 	return err
 }
@@ -223,7 +223,7 @@ func (s *Store) RequeueSubscriptionPublicationJob(ctx context.Context, job Subsc
 // UserRequestedHiddenSubscriptionItems reports the most recent outstanding
 // choice for the editor, falling back to the published choice.
 func (s *Store) UserRequestedHiddenSubscriptionItems(ctx context.Context, userID int64) ([]string, error) {
-	return requestedSubscriptionVisibility(ctx, s.db, userID)
+	return requestedSubscriptionVisibility(ctx, s.conn, userID)
 }
 
 func requestedSubscriptionVisibility(ctx context.Context, db subscriptionPublicationQueryer, userID int64) ([]string, error) {
@@ -239,7 +239,7 @@ func (s *Store) UserHiddenSubscriptionItems(ctx context.Context, userID int64) (
 	if change := subscriptionPublicationFromContext(ctx, userID); change != nil && change.job.Kind == PublicationVisibility {
 		return change.hiddenIDs, nil
 	}
-	ids, err := readSubscriptionVisibility(s.db.QueryRowContext(ctx,
+	ids, err := readSubscriptionVisibility(s.conn.QueryRowContext(ctx,
 		`SELECT COALESCE((SELECT hidden_ids FROM user_subscription_visibility WHERE user_id = ?), '[]')`, userID))
 	if err != nil {
 		return nil, err
@@ -342,7 +342,7 @@ func (change *subscriptionPublicationChange) profile(current SubscriptionProfile
 	return current
 }
 
-func (change *subscriptionPublicationChange) complete(ctx context.Context, tx *sql.Tx) error {
+func (change *subscriptionPublicationChange) complete(ctx context.Context, tx sqlTx) error {
 	if change == nil {
 		return nil
 	}

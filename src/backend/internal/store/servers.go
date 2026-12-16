@@ -171,7 +171,7 @@ func (srv *Server) ParseExternalExit() *shared.ExternalExit {
 
 // CreateServer 插入一台服务器（§11），返回服务器 id。
 func (s *Store) CreateServer(ctx context.Context, draft ServerDraft) (int64, error) {
-	return s.createServer(ctx, s.db, draft)
+	return s.createServer(ctx, s.conn, draft)
 }
 
 func (s *Store) createServer(ctx context.Context, exec contextExecer, draft ServerDraft) (int64, error) {
@@ -216,7 +216,7 @@ func (s *Store) CreateServerWithPlans(
 	billing *ServerBilling,
 	traffic ServerTrafficPlan,
 ) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin server creation: %w", err)
 	}
@@ -243,7 +243,7 @@ func (s *Store) CreateServerWithPlans(
 
 // ServerByToken 按 token（bootstrap 或长期）查找服务器。
 func (s *Store) ServerByToken(ctx context.Context, token string) (*Server, error) {
-	srv, err := scanServer(s.db.QueryRowContext(ctx,
+	srv, err := scanServer(s.conn.QueryRowContext(ctx,
 		`SELECT `+serverCols+` FROM servers WHERE token = ? OR credential_pending_token = ?`, token, token))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -264,7 +264,7 @@ func (s *Store) ServerByToken(ctx context.Context, token string) (*Server, error
 // 同一 pending）；CommitPendingCredential 校验 exchange_id 且要求存在 pending，
 // 杜绝迟到 commit 与跨会话串线。
 func (s *Store) SetPendingCredential(ctx context.Context, id int64, token, exchangeID string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE servers
+	res, err := s.conn.ExecContext(ctx, `UPDATE servers
 		SET credential_pending_token = ?, credential_exchange_id = ?
 		WHERE id = ? AND credential_committed = 0 AND credential_pending_token = ''`,
 		token, exchangeID, id)
@@ -276,7 +276,7 @@ func (s *Store) SetPendingCredential(ctx context.Context, id int64, token, excha
 }
 
 func (s *Store) CommitPendingCredential(ctx context.Context, id int64, exchangeID string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE servers
+	res, err := s.conn.ExecContext(ctx, `UPDATE servers
 		SET token = credential_pending_token, credential_pending_token = '',
 			credential_exchange_id = '', credential_committed = 1
 		WHERE id = ? AND credential_committed = 0 AND credential_exchange_id = ?
@@ -290,26 +290,26 @@ func (s *Store) CommitPendingCredential(ctx context.Context, id int64, exchangeI
 
 func (s *Store) RecordServerConnected(ctx context.Context, id int64, reconnect bool) error {
 	if reconnect {
-		_, err := s.db.ExecContext(ctx, `UPDATE servers SET
+		_, err := s.conn.ExecContext(ctx, `UPDATE servers SET
 			last_connected_at = CURRENT_TIMESTAMP,
 			last_reconnected_at = CURRENT_TIMESTAMP,
 			reconnect_count = reconnect_count + 1 WHERE id = ?`, id)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET last_connected_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
 	return err
 }
 
 func (s *Store) RecordServerDisconnected(ctx context.Context, id int64, reason string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE servers SET
+	_, err := s.conn.ExecContext(ctx, `UPDATE servers SET
 		last_disconnected_at = CURRENT_TIMESTAMP, last_disconnect_reason = ? WHERE id = ?`, reason, id)
 	return err
 }
 
 // ServerByID 按 id 查找服务器。
 func (s *Store) ServerByID(ctx context.Context, id int64) (*Server, error) {
-	srv, err := scanServer(s.db.QueryRowContext(ctx,
+	srv, err := scanServer(s.conn.QueryRowContext(ctx,
 		`SELECT `+serverCols+` FROM servers WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -322,7 +322,7 @@ func (s *Store) ServerByID(ctx context.Context, id int64) (*Server, error) {
 
 // ListServers 列出全部服务器（按 sort_order 升序、id 升序回退）。
 func (s *Store) ListServers(ctx context.Context) ([]Server, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+serverCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT `+serverCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list servers: %w", err)
 	}
@@ -356,7 +356,7 @@ func (s *Store) ReorderServers(ctx context.Context, orderedIDs []int64) error {
 		seen[id] = true
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin reorder servers: %w", err)
 	}
@@ -420,7 +420,7 @@ func (s *Store) ReorderServers(ctx context.Context, orderedIDs []int64) error {
 
 // RotateServerToken 重写服务器 token：session.open 成功后 bootstrap token 换发为长期凭证（§11）。
 func (s *Store) RotateServerToken(ctx context.Context, id int64, newToken string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET token = ?, credential_committed = 0,
 			credential_pending_token = '', credential_exchange_id = '' WHERE id = ?`, newToken, id)
 	return err
@@ -436,7 +436,7 @@ func (s *Store) UpdateServerAddress(ctx context.Context, id int64, address strin
 	}
 	if address != "" {
 		// addresses 为 '' 时 json_each 报 malformed JSON，用 COALESCE 归一为 '[]'。
-		if _, err := s.db.ExecContext(ctx,
+		if _, err := s.conn.ExecContext(ctx,
 			`UPDATE servers SET address = ?, address_mode = ?,
 				addresses = CASE
 					WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(NULLIF(addresses, ''), '[]')) WHERE value = ?) THEN addresses
@@ -447,7 +447,7 @@ func (s *Store) UpdateServerAddress(ctx context.Context, id int64, address strin
 		}
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET address = ?, address_mode = ? WHERE id = ?`, address, mode, id)
 	return err
 }
@@ -516,7 +516,7 @@ func (s *Store) UpdateServerAddresses(ctx context.Context, id int64, addrs []str
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx,
+	_, err = s.conn.ExecContext(ctx,
 		`UPDATE servers SET address = ?, addresses = ?, address_mode = ? WHERE id = ?`,
 		defaultAddr, string(raw), mode, id)
 	return err
@@ -565,19 +565,19 @@ func (s *Store) RefreshServerAddresses(ctx context.Context, srv *Server, learned
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE servers SET addresses = ? WHERE id = ?`, string(raw), srv.ID)
+	_, err = s.conn.ExecContext(ctx, `UPDATE servers SET addresses = ? WHERE id = ?`, string(raw), srv.ID)
 	return err
 }
 
 // UpdateServerAlias modifies the administrator-facing server name.
 func (s *Store) UpdateServerAlias(ctx context.Context, id int64, alias string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE servers SET alias = ? WHERE id = ?`, alias, id)
+	_, err := s.conn.ExecContext(ctx, `UPDATE servers SET alias = ? WHERE id = ?`, alias, id)
 	return err
 }
 
 // UpdateServerAllowedPorts 修改 NAT 可用端口段（§21，JSON 串；收窄校验由 panel 负责）。
 func (s *Store) UpdateServerAllowedPorts(ctx context.Context, id int64, allowedPorts string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET allowed_ports = ? WHERE id = ?`, allowedPorts, id)
 	return err
 }
@@ -587,7 +587,7 @@ func (s *Store) UpdateServerMachineType(ctx context.Context, id int64, machineTy
 	if machineType == MachineTypeDirect {
 		allowedPorts = ""
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET machine_type = ?, allowed_ports = ? WHERE id = ?`, machineType, allowedPorts, id)
 	return err
 }
@@ -595,7 +595,7 @@ func (s *Store) UpdateServerMachineType(ctx context.Context, id int64, machineTy
 // ConvertServerToExternal 将托管服务器转换为未托管外部直链节点：
 // 吊销并轮换凭证 epoch、清空托管运行时状态与 Ban 观察、废弃在途/排队命令。
 func (s *Store) ConvertServerToExternal(ctx context.Context, id int64, newToken string, epoch int64, externalLink, externalConfig, address string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -644,7 +644,7 @@ func (s *Store) ConvertServerToManaged(ctx context.Context, id int64, newBootstr
 	if machineType == MachineTypeDirect {
 		allowedPorts = ""
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -671,14 +671,14 @@ func (s *Store) ConvertServerToManaged(ctx context.Context, id int64, newBootstr
 // UpdateServerPeerProbe 记录面板到该服务器的 TCP 连通延迟（外部直链节点用：
 // 无 Agent 时以面板侧拨号替代三网测速；latencyMS 为 nil 表示失败/超时，仍更新时间戳）。
 func (s *Store) UpdateServerPeerProbe(ctx context.Context, id int64, latencyMS *int, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE servers SET panel_latency_ms = ?, panel_probed_at = ? WHERE id = ?`,
+	_, err := s.conn.ExecContext(ctx, `UPDATE servers SET panel_latency_ms = ?, panel_probed_at = ? WHERE id = ?`,
 		latencyMS, at.UTC(), id)
 	return err
 }
 
 // UpdateServerExternalLink 更新未托管服务器的外部直链与解析规格（仅 kind=external）。
 func (s *Store) UpdateServerExternalLink(ctx context.Context, id int64, link, config, address string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET external_link = ?, external_config = ?, address = ?, address_mode = ? WHERE id = ?`,
 		link, config, address, AddressModeManual, id)
 	return err
@@ -686,13 +686,13 @@ func (s *Store) UpdateServerExternalLink(ctx context.Context, id int64, link, co
 
 // UpdateServerTags 整体替换服务器管理标签（JSON 字符串数组）。
 func (s *Store) UpdateServerTags(ctx context.Context, id int64, tags string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE servers SET tags = ? WHERE id = ?`, tags, id)
+	_, err := s.conn.ExecContext(ctx, `UPDATE servers SET tags = ? WHERE id = ?`, tags, id)
 	return err
 }
 
 // UpdateServerGeography 修改名称模板使用的国家与位置元数据。
 func (s *Store) UpdateServerGeography(ctx context.Context, id int64, countryCode, location string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET country_code = ?, location = ? WHERE id = ?`, countryCode, location, id)
 	return err
 }
@@ -700,7 +700,7 @@ func (s *Store) UpdateServerGeography(ctx context.Context, id int64, countryCode
 // UpdateServerNonDirect 更新「非直连」属性（大陆不可直连）：启用后 Ban 告警巡检
 // 跳过该服务器（§告警分类）；既有观察状态由巡检下一轮清除。
 func (s *Store) UpdateServerNonDirect(ctx context.Context, id int64, nonDirect bool) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE servers SET non_direct = ? WHERE id = ?`, nonDirect, id)
+	_, err := s.conn.ExecContext(ctx, `UPDATE servers SET non_direct = ? WHERE id = ?`, nonDirect, id)
 	if err != nil {
 		return fmt.Errorf("update server non_direct: %w", err)
 	}
@@ -712,12 +712,12 @@ func (s *Store) UpdateServerNonDirect(ctx context.Context, id int64, nonDirect b
 // nicAddrs 为 agent 上报的网卡非回环地址 JSON 数组（空串 = 本次未上报，保留旧值）。
 func (s *Store) TouchServer(ctx context.Context, id int64, xrayVersion, agentVersion, address, learnedAddr, nicAddrs string) error {
 	if nicAddrs == "" {
-		_, err := s.db.ExecContext(ctx,
+		_, err := s.conn.ExecContext(ctx,
 			`UPDATE servers SET last_seen_at = CURRENT_TIMESTAMP, xray_version = ?, agent_version = ?, address = ?, learned_addr = ? WHERE id = ?`,
 			xrayVersion, agentVersion, address, learnedAddr, id)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET last_seen_at = CURRENT_TIMESTAMP, xray_version = ?, agent_version = ?, address = ?, learned_addr = ?, nic_addresses = ? WHERE id = ?`,
 		xrayVersion, agentVersion, address, learnedAddr, nicAddrs, id)
 	return err
@@ -725,14 +725,14 @@ func (s *Store) TouchServer(ctx context.Context, id int64, xrayVersion, agentVer
 
 // UpdateServerVersion 仅更新 xray 版本（telemetry 周期携带，升级后据此刷新展示，§13）。
 func (s *Store) UpdateServerVersion(ctx context.Context, id int64, xrayVersion string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET xray_version = ? WHERE id = ?`, xrayVersion, id)
 	return err
 }
 
 // SetServerDrift 设置配置漂移标志（§17，agent drift_report 驱动）。
 func (s *Store) SetServerDrift(ctx context.Context, id int64, drifted bool) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers SET config_drift = ? WHERE id = ?`, drifted, id)
 	return err
 }
@@ -744,7 +744,7 @@ func (s *Store) ResetServerBootstrap(ctx context.Context, id int64, newBootstrap
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx,
+	_, err = s.conn.ExecContext(ctx,
 		`UPDATE servers SET token = ?, credential_epoch = ?, last_seen_at = NULL,
 			credential_committed = 0, credential_pending_token = '', credential_exchange_id = '' WHERE id = ?`,
 		newBootstrapToken, credential.Epoch, id)
@@ -754,7 +754,7 @@ func (s *Store) ResetServerBootstrap(ctx context.Context, id int64, newBootstrap
 // ReportAgentSettings records the last revision the Agent says it has applied.
 // Synchronization status is derived by comparing this value to global desired.
 func (s *Store) ReportAgentSettings(ctx context.Context, id, revision int64, applyError string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers
 		 SET agent_settings_revision = ?, agent_settings_error = ?, agent_settings_reported_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`, revision, applyError, id)
@@ -764,7 +764,7 @@ func (s *Store) ReportAgentSettings(ctx context.Context, id, revision int64, app
 // ServerCustomSettings 读取服务器覆盖；无覆盖返回 (nil, nil)。
 func (s *Store) ServerCustomSettings(ctx context.Context, id int64) (*serverSettingsValue, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT custom_settings FROM servers WHERE id = ?`, id).Scan(&raw)
+	err := s.conn.QueryRowContext(ctx, `SELECT custom_settings FROM servers WHERE id = ?`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -784,7 +784,7 @@ func (s *Store) ServerCustomSettings(ctx context.Context, id int64) (*serverSett
 // UpdateServerCustomSettings 写入服务器覆盖；settings 为 nil 时写入 tombstone
 // （XrayVersion=nil）清除覆盖。每次写入（含清除）revision+1，保证 effective revision 单调递增。
 func (s *Store) UpdateServerCustomSettings(ctx context.Context, id int64, settings *shared.ServerSettings) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -855,7 +855,7 @@ func (s *Store) EffectiveServerSettings(ctx context.Context, id int64) (shared.S
 
 // ReportServerSettings records the last effective revision the Agent applied.
 func (s *Store) ReportServerSettings(ctx context.Context, id, revision int64, applyError string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE servers
 		 SET server_settings_revision = ?, server_settings_error = ?, server_settings_reported_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`, revision, applyError, id)
@@ -864,7 +864,7 @@ func (s *Store) ReportServerSettings(ctx context.Context, id, revision int64, ap
 
 // DeleteServerCascade 删除服务器及其节点与命令记录（§10 删除服务器）。
 func (s *Store) DeleteServerCascade(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}

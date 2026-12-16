@@ -13,25 +13,6 @@ import (
 // node/chain_hop/endpoint 一样计入该服务器的实体流量。
 const trafficStatDimExternal = "external"
 
-// addTrafficStatTx 将一笔遥测增量同时累加进分钟明细桶与日汇总（同一事务）。
-// 记录原始字节，不乘链路倍率（计费口径归 chain_traffic_daily）。
-// dimType: "user" | "node" | "endpoint" | "chain_hop" | "external"；dimID: 用户UUID或十进制ID字符串。
-func (s *Store) addTrafficStatTx(tx *sql.Tx, serverID int64, bucketTS int64, usageDate, dimType, dimID string, up, down int64) error {
-	if _, err := tx.Exec(`INSERT INTO traffic_stats_bucket (server_id, dim_type, dim_id, bucket_ts, up, down)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(server_id, dim_type, dim_id, bucket_ts) DO UPDATE SET
-		up=up+excluded.up, down=down+excluded.down`,
-		serverID, dimType, dimID, bucketTS, up, down); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`INSERT INTO traffic_stats_daily (server_id, dim_type, dim_id, usage_date, up, down)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(server_id, dim_type, dim_id, usage_date) DO UPDATE SET
-		up=up+excluded.up, down=down+excluded.down`,
-		serverID, dimType, dimID, usageDate, up, down)
-	return err
-}
-
 // TrafficStatPoint 单个聚合桶：TS 语义按粒度——粒度≤1h 为桶起始 Unix 秒，
 // day 为本地当日零点，month 为本地当月一日零点。
 type TrafficStatPoint struct {
@@ -142,7 +123,7 @@ func (s *Store) TrafficStatSeries(ctx context.Context, dim string, serverID int6
 		// SELECT 中的两个 window 占位符位于 dim 片段之前，参数按出现顺序排列。
 		args := append([]any{window, window}, dimArgs...)
 		args = append(args, from.Unix(), to.Unix())
-		rows, err := s.db.QueryContext(ctx, `SELECT (bucket_ts/?)*? AS window_ts, SUM(up), SUM(down)
+		rows, err := s.conn.QueryContext(ctx, `SELECT (bucket_ts/?)*? AS window_ts, SUM(up), SUM(down)
 			FROM traffic_stats_bucket
 			WHERE `+dimWhere+` AND bucket_ts>=? AND bucket_ts<?
 			GROUP BY window_ts ORDER BY window_ts`, args...)
@@ -161,13 +142,17 @@ func (s *Store) TrafficStatSeries(ctx context.Context, dim string, serverID int6
 				WHERE ` + dimWhere + ` AND usage_date>=? AND usage_date<=?
 				GROUP BY usage_date ORDER BY usage_date`
 		} else {
-			args = append(args, from.In(location).Format("2006-01"), to.In(location).Format("2006-01"))
+			fromLocal := from.In(location)
+			toLocal := to.In(location)
+			fromMonth := time.Date(fromLocal.Year(), fromLocal.Month(), 1, 0, 0, 0, 0, location)
+			toExclusive := time.Date(toLocal.Year(), toLocal.Month(), 1, 0, 0, 0, 0, location).AddDate(0, 1, 0)
+			args = append(args, fromMonth.Format("2006-01-02"), toExclusive.Format("2006-01-02"))
 			query = `SELECT substr(usage_date,1,7) AS usage_month, SUM(up), SUM(down)
 				FROM traffic_stats_daily
-				WHERE ` + dimWhere + ` AND substr(usage_date,1,7)>=? AND substr(usage_date,1,7)<=?
+				WHERE ` + dimWhere + ` AND usage_date>=? AND usage_date<?
 				GROUP BY usage_month ORDER BY usage_month`
 		}
-		rows, err := s.db.QueryContext(ctx, query, args...)
+		rows, err := s.conn.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -208,25 +193,28 @@ func (s *Store) TrafficStatsOverview(ctx context.Context, topN int) (*TrafficSta
 	now := time.Now().In(location)
 	startToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, location)
 	startMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, location)
+	nextMonth := startMonth.AddDate(0, 1, 0)
+	startMonthDate := startMonth.Format("2006-01-02")
+	nextMonthDate := nextMonth.Format("2006-01-02")
 	startLastMonth := startMonth.AddDate(0, -1, 0)
 	elapsed := now.Sub(startMonth)
 
 	overview := &TrafficStatsOverview{TopServers: make([]TrafficStatTopItem, 0), TopUsers: make([]TrafficStatTopItem, 0)}
 	// Today / Month：用户维度日汇总（本地今日 / 本月日期前缀）。
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.conn.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_stats_daily
 			WHERE dim_type='user' AND usage_date=?`, now.Format("2006-01-02")).
 		Scan(&overview.Today.Up, &overview.Today.Down); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.conn.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_stats_daily
-			WHERE dim_type='user' AND substr(usage_date,1,7)=?`, startMonth.Format("2006-01")).
+			WHERE dim_type='user' AND usage_date>=? AND usage_date<?`, startMonthDate, nextMonthDate).
 		Scan(&overview.Month.Up, &overview.Month.Down); err != nil {
 		return nil, err
 	}
 	// TodayPrev：用户维度分钟桶，昨日同进度窗口。
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.conn.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_stats_bucket
 			WHERE dim_type='user' AND bucket_ts>=? AND bucket_ts<?`,
 		startToday.Add(-24*time.Hour).Unix(), now.Add(-24*time.Hour).Unix()).
@@ -235,13 +223,14 @@ func (s *Store) TrafficStatsOverview(ctx context.Context, topN int) (*TrafficSta
 	}
 	// MonthPrev：上月全月日汇总 − 同进度之后的尾部分钟桶。
 	lastMonth, tail := TrafficVolume{}, TrafficVolume{}
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.conn.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_stats_daily
-			WHERE dim_type='user' AND substr(usage_date,1,7)=?`, startLastMonth.Format("2006-01")).
+			WHERE dim_type='user' AND usage_date>=? AND usage_date<?`,
+		startLastMonth.Format("2006-01-02"), startMonthDate).
 		Scan(&lastMonth.Up, &lastMonth.Down); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.conn.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_stats_bucket
 			WHERE dim_type='user' AND bucket_ts>=? AND bucket_ts<?`,
 		startLastMonth.Add(elapsed).Unix(), startMonth.Unix()).
@@ -251,11 +240,11 @@ func (s *Store) TrafficStatsOverview(ctx context.Context, topN int) (*TrafficSta
 	overview.MonthPrev = TrafficVolume{Up: lastMonth.Up - tail.Up, Down: lastMonth.Down - tail.Down}
 
 	// Top 服务器：实体维度按本月日汇总 GROUP BY server_id，label 取 servers.alias。
-	serverRows, err := s.db.QueryContext(ctx, `SELECT t.server_id, s.alias, SUM(t.up), SUM(t.down)
+	serverRows, err := s.conn.QueryContext(ctx, `SELECT t.server_id, s.alias, SUM(t.up), SUM(t.down)
 		FROM traffic_stats_daily t JOIN servers s ON s.id=t.server_id
-		WHERE t.dim_type IN ('node','chain_hop','endpoint','external') AND substr(t.usage_date,1,7)=?
+		WHERE t.dim_type IN ('node','chain_hop','endpoint','external') AND t.usage_date>=? AND t.usage_date<?
 		GROUP BY t.server_id ORDER BY SUM(t.up)+SUM(t.down) DESC, t.server_id LIMIT ?`,
-		startMonth.Format("2006-01"), topN)
+		startMonthDate, nextMonthDate, topN)
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +261,11 @@ func (s *Store) TrafficStatsOverview(ctx context.Context, topN int) (*TrafficSta
 	}
 
 	// Top 用户：用户维度按本月日汇总 GROUP BY dim_id，label 取 users.name。
-	userRows, err := s.db.QueryContext(ctx, `SELECT t.dim_id, u.name, SUM(t.up), SUM(t.down)
+	userRows, err := s.conn.QueryContext(ctx, `SELECT t.dim_id, u.name, SUM(t.up), SUM(t.down)
 		FROM traffic_stats_daily t JOIN users u ON u.uuid=t.dim_id
-		WHERE t.dim_type='user' AND substr(t.usage_date,1,7)=?
+		WHERE t.dim_type='user' AND t.usage_date>=? AND t.usage_date<?
 		GROUP BY t.dim_id ORDER BY SUM(t.up)+SUM(t.down) DESC, t.dim_id LIMIT ?`,
-		startMonth.Format("2006-01"), topN)
+		startMonthDate, nextMonthDate, topN)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +291,7 @@ func (s *Store) TrafficStatBreakdown(ctx context.Context, serverID int64, userUU
 		return rows, nil
 	}
 	if serverID > 0 {
-		result, err := s.db.QueryContext(ctx, `SELECT t.dim_type, t.dim_id,
+		result, err := s.conn.QueryContext(ctx, `SELECT t.dim_type, t.dim_id,
 			CASE WHEN t.dim_type='user' THEN COALESCE(u.name,'')
 			     WHEN t.dim_type='node' THEN COALESCE(n.name,'')
 			     WHEN t.dim_type='external' THEN COALESCE(c.name,'')
@@ -330,7 +319,7 @@ func (s *Store) TrafficStatBreakdown(ctx context.Context, serverID int64, userUU
 		return rows, result.Err()
 	}
 	if userUUID != "" {
-		result, err := s.db.QueryContext(ctx, `SELECT t.server_id, s.alias, SUM(t.up), SUM(t.down)
+		result, err := s.conn.QueryContext(ctx, `SELECT t.server_id, s.alias, SUM(t.up), SUM(t.down)
 			FROM traffic_stats_bucket t JOIN servers s ON s.id=t.server_id
 			WHERE t.dim_type='user' AND t.dim_id=? AND t.bucket_ts>=? AND t.bucket_ts<?
 			GROUP BY t.server_id
@@ -361,7 +350,7 @@ func (s *Store) ServerTrafficBuckets(ctx context.Context, serverID int64, from, 
 	if !to.After(from) {
 		return make([]TrafficStatPoint, 0), nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT bucket_ts, SUM(up), SUM(down)
+	rows, err := s.conn.QueryContext(ctx, `SELECT bucket_ts, SUM(up), SUM(down)
 		FROM traffic_stats_bucket
 		WHERE server_id=? AND dim_type IN ('node','chain_hop','endpoint','external') AND bucket_ts>=? AND bucket_ts<?
 		GROUP BY bucket_ts ORDER BY bucket_ts`, serverID, from.Unix(), to.Unix())
@@ -376,7 +365,7 @@ func (s *Store) ServerTrafficBuckets(ctx context.Context, serverID int64, from, 
 // 返回删除行数。
 func (s *Store) DeleteExpiredTrafficStatBuckets(ctx context.Context, retentionDays int) (int64, error) {
 	cutoff := time.Now().UTC().Add(-time.Duration(retentionDays) * 24 * time.Hour)
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`DELETE FROM traffic_stats_bucket WHERE bucket_ts < ?`, cutoff.Unix())
 	if err != nil {
 		return 0, fmt.Errorf("delete expired traffic stat buckets: %w", err)

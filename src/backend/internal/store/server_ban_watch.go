@@ -33,7 +33,7 @@ type ServerBanWatch struct {
 
 // ServerBanWatchMap 返回全部服务器的 Ban 观察快照（按 server_id 索引；无行 = 从未进入观察）。
 func (s *Store) ServerBanWatchMap(ctx context.Context) (map[int64]ServerBanWatch, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT server_id, loss_streak, state,
+	rows, err := s.conn.QueryContext(ctx, `SELECT server_id, loss_streak, state,
 		streak_started_at, suspected_at, banned_at, last_confirm_at, updated_at
 		FROM server_ban_watch`)
 	if err != nil {
@@ -57,7 +57,7 @@ func (s *Store) UpsertServerBanWatch(ctx context.Context, row ServerBanWatch) er
 	if row.State == "" {
 		row.State = BanStateNormal
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO server_ban_watch
+	if _, err := s.conn.ExecContext(ctx, `INSERT INTO server_ban_watch
 		(server_id, loss_streak, state, streak_started_at, suspected_at, banned_at, last_confirm_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(server_id) DO UPDATE SET
@@ -75,7 +75,7 @@ func (s *Store) UpsertServerBanWatch(ctx context.Context, row ServerBanWatch) er
 // DeleteServerBanWatch 清除一台服务器的 Ban 观察快照（服务器标记非直连后巡检
 // 跳过并清场；行不存在时静默成功）。
 func (s *Store) DeleteServerBanWatch(ctx context.Context, serverID int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM server_ban_watch WHERE server_id = ?`, serverID); err != nil {
+	if _, err := s.conn.ExecContext(ctx, `DELETE FROM server_ban_watch WHERE server_id = ?`, serverID); err != nil {
 		return fmt.Errorf("delete server ban watch: %w", err)
 	}
 	return nil
@@ -112,7 +112,7 @@ func (s *Store) CatalogCarrierOutcomes(ctx context.Context, fromServer int64, ta
 		args = append(args, key)
 	}
 	query += `) GROUP BY target_key`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("catalog carrier outcomes: %w", err)
 	}

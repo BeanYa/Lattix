@@ -39,6 +39,29 @@ func (s *Server) convertCosts(ctx context.Context, amountMinor int64, source str
 	})
 }
 
+// convertCostsFromPreloaded 使用列表批量预加载的汇率/自定义汇率换算，避免逐服务器
+// 查询汇率表；错误语义与调用方忽略 convertCosts error 的既有行为一致。
+func convertCostsFromPreloaded(
+	reportingCurrency string, rates []store.ExchangeRate, ratesErr error,
+	customRates []store.CustomExchangeRate, customErr error,
+	amountMinor int64, source string,
+) (public, custom *convertedCost) {
+	if ratesErr != nil {
+		return nil, nil
+	}
+	target := strings.ToUpper(reportingCurrency)
+	if target == "" {
+		target = "CNY"
+	}
+	public, custom, _ = exchange.Convert(amountMinor, source, target, rates, func() ([]store.CustomExchangeRate, error) {
+		if customErr != nil {
+			return nil, customErr
+		}
+		return customRates, nil
+	})
+	return public, custom
+}
+
 func (s *Server) handleExchangeRates(w http.ResponseWriter, r *http.Request) {
 	rates, err := s.st.ExchangeRates(r.Context())
 	if err != nil {

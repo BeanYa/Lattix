@@ -120,7 +120,7 @@ func scanChainHops(rows *sql.Rows) ([]ChainHop, error) {
 
 // InsertChain 插入一条链（pending），返回链 id。
 func (s *Store) InsertChain(ctx context.Context, name string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO chains (name) VALUES (?)`, name)
+	res, err := s.conn.ExecContext(ctx, `INSERT INTO chains (name) VALUES (?)`, name)
 	if err != nil {
 		return 0, fmt.Errorf("insert chain: %w", err)
 	}
@@ -128,7 +128,7 @@ func (s *Store) InsertChain(ctx context.Context, name string) (int64, error) {
 }
 
 func (s *Store) SetChainServiceNode(ctx context.Context, chainID, nodeID int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chains SET service_node_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, nodeID, chainID)
+	_, err := s.conn.ExecContext(ctx, `UPDATE chains SET service_node_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, nodeID, chainID)
 	return err
 }
 
@@ -136,7 +136,7 @@ func (s *Store) SetChainServiceNode(ctx context.Context, chainID, nodeID int64) 
 // tunnelUUID 仅反向链 portal 所在跳（上游机）非空。address 为可选的本跳所选公网地址
 // （空 = 跟随服务器默认地址，§9 引用语义）。
 func (s *Store) InsertChainHop(ctx context.Context, chainID int64, seq int, serverID int64, role string, nodeID int64, forwardPort int, tunnelUUID string, address ...string) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -167,7 +167,7 @@ func (s *Store) InsertChainHop(ctx context.Context, chainID int64, seq int, serv
 
 // ChainByID 按 id 查找链。
 func (s *Store) ChainByID(ctx context.Context, id int64) (*Chain, error) {
-	c, err := scanChain(s.db.QueryRowContext(ctx,
+	c, err := scanChain(s.conn.QueryRowContext(ctx,
 		`SELECT `+chainCols+` FROM chains WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -180,7 +180,7 @@ func (s *Store) ChainByID(ctx context.Context, id int64) (*Chain, error) {
 
 // ListChains 列出全部链（按 id 升序）。
 func (s *Store) ListChains(ctx context.Context) ([]Chain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+chainCols+` FROM chains WHERE deleted_at IS NULL ORDER BY id`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT `+chainCols+` FROM chains WHERE deleted_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list chains: %w", err)
 	}
@@ -199,7 +199,7 @@ func (s *Store) ListChains(ctx context.Context) ([]Chain, error) {
 // ChainByServiceNode 返回以指定节点为出口业务节点的未删链（P4 用户扇出改道用）；
 // 未命中返回 nil, nil（独立节点不属于任何链）。
 func (s *Store) ChainByServiceNode(ctx context.Context, nodeID int64) (*Chain, error) {
-	c, err := scanChain(s.db.QueryRowContext(ctx,
+	c, err := scanChain(s.conn.QueryRowContext(ctx,
 		`SELECT `+chainCols+` FROM chains WHERE service_node_id=? AND deleted_at IS NULL ORDER BY id LIMIT 1`, nodeID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -212,7 +212,7 @@ func (s *Store) ChainByServiceNode(ctx context.Context, nodeID int64) (*Chain, e
 
 // ChainHops 列出一条链的全部跳（按 seq 升序：seq 0 = 入口，末位 = 出口）。
 func (s *Store) ChainHops(ctx context.Context, chainID int64) ([]ChainHop, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+chainHopCols+` FROM chain_hops WHERE chain_id = ? ORDER BY seq`, chainID)
 	if err != nil {
 		return nil, fmt.Errorf("list chain hops: %w", err)
@@ -222,7 +222,7 @@ func (s *Store) ChainHops(ctx context.Context, chainID int64) ([]ChainHop, error
 
 // ChainHopByID 按 id 查找跳。
 func (s *Store) ChainHopByID(ctx context.Context, id int64) (*ChainHop, error) {
-	h, err := scanChainHop(s.db.QueryRowContext(ctx,
+	h, err := scanChainHop(s.conn.QueryRowContext(ctx,
 		`SELECT `+chainHopCols+` FROM chain_hops WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -235,7 +235,7 @@ func (s *Store) ChainHopByID(ctx context.Context, id int64) (*ChainHop, error) {
 
 // ChainHopsByServerID 按 server 查跳（degraded 推导用，§21.1）。
 func (s *Store) ChainHopsByServerID(ctx context.Context, serverID int64) ([]ChainHop, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+chainHopCols+` FROM chain_hops WHERE server_id = ? ORDER BY chain_id, seq`, serverID)
 	if err != nil {
 		return nil, fmt.Errorf("list chain hops by server: %w", err)
@@ -245,7 +245,7 @@ func (s *Store) ChainHopsByServerID(ctx context.Context, serverID int64) ([]Chai
 
 // ChainHopByNodeID 按业务节点查出口跳（apply_node 回执路由链编排用；无关联返回 ErrNotFound）。
 func (s *Store) ChainHopByNodeID(ctx context.Context, nodeID int64) (*ChainHop, error) {
-	h, err := scanChainHop(s.db.QueryRowContext(ctx,
+	h, err := scanChainHop(s.conn.QueryRowContext(ctx,
 		`SELECT `+chainHopCols+` FROM chain_hops WHERE node_id = ?`, nodeID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -266,7 +266,7 @@ func (s *Store) SetChainStatus(ctx context.Context, id int64, status, errMsg str
 		query += ` AND status = ?`
 		args = append(args, fromStatus[0])
 	}
-	result, err := s.db.ExecContext(ctx, query, args...)
+	result, err := s.conn.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ func (s *Store) SetChainHopStatus(ctx context.Context, id int64, status, errMsg 
 	for _, state := range from {
 		args = append(args, state)
 	}
-	result, err := s.db.ExecContext(ctx, query, args...)
+	result, err := s.conn.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -323,7 +323,7 @@ func (s *Store) SetChainHopStatus(ctx context.Context, id int64, status, errMsg 
 
 // SetChainHopPortalRealized 写回 portal 回执的生效端口、公钥与 Reality SNI（§21.1）。
 func (s *Store) SetChainHopPortalRealized(ctx context.Context, id int64, port int, publicKey, serverName string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE chain_hops SET portal_port = ?, portal_public_key = ?, portal_server_name = ? WHERE id = ?`,
 		port, publicKey, serverName, id)
 	return err
@@ -332,12 +332,12 @@ func (s *Store) SetChainHopPortalRealized(ctx context.Context, id int64, port in
 // SetChainHopForwardPort 写回 forward 回执的生效端口（entry 跳 = 订阅端口，监听侧）。
 // SetChainHopAddress 写回本跳所选公网地址（编排图当前节点同步用）。
 func (s *Store) SetChainHopAddress(ctx context.Context, id int64, address string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chain_hops SET address = ? WHERE id = ?`, address, id)
+	_, err := s.conn.ExecContext(ctx, `UPDATE chain_hops SET address = ? WHERE id = ?`, address, id)
 	return err
 }
 
 func (s *Store) SetChainHopForwardPort(ctx context.Context, id int64, port int) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`UPDATE chain_hops SET forward_port = ? WHERE id = ?`, port, id)
 	return err
 }
@@ -347,7 +347,7 @@ func (s *Store) SetChainHopForwardPort(ctx context.Context, id int64, port int) 
 // 可选 fromStatus 参数开启 CAS 守卫：仅当链仍处于调用方已校验的状态时删除，
 // 否则整体回滚并返回 ErrChainStatusChanged（并发编辑/发布保护）。
 func (s *Store) DeleteChain(ctx context.Context, id int64, fromStatus ...string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -418,7 +418,7 @@ func ChainHopPieces(hops []ChainHop, i int) []string {
 
 // ChainExitNodeIDs 返回全部链出口业务节点 id 集合（订阅排除单机条目用，§21）。
 func (s *Store) ChainExitNodeIDs(ctx context.Context) (map[int64]bool, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT service_node_id FROM chains WHERE service_node_id!=0 AND deleted_at IS NULL
 		UNION SELECT json_extract(r.snapshot,'$.service_node_id') FROM chains c
 		JOIN chain_revisions r ON r.id=c.published_revision_id
@@ -443,7 +443,7 @@ func (s *Store) ChainExitNodeIDs(ctx context.Context) (map[int64]bool, error) {
 // 经阶段 1 镜像 realized 转 active），repair/rebuild 的 apply_node 重放必须排除，
 // 否则 agent 会建第二个 hy2 inbound 并对同一 port_hop 段重复建 DNAT。
 func (s *Store) ServiceSharedExitNodeIDs(ctx context.Context) (map[int64]bool, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT DISTINCT service_node_id FROM chains
 			WHERE service_node_id != 0 AND service_endpoint_id != 0 AND deleted_at IS NULL`)
 	if err != nil {
@@ -463,7 +463,7 @@ func (s *Store) ServiceSharedExitNodeIDs(ctx context.Context) (map[int64]bool, e
 
 // CommandsByType 列出指定类型的全部命令（链编排器从 commands 表推导 piece 进度用，§21.1）。
 func (s *Store) CommandsByType(ctx context.Context, typ string) ([]Command, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT id, request_id, trace_id, server_id, type, data, status, attempts
 		 FROM commands WHERE type = ? ORDER BY id`, typ)
 	if err != nil {

@@ -207,6 +207,8 @@ func (l *clientDownloadLimiter) evictOldest() {
 }
 
 func (s *Server) HandleSubClientDownloadStart(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	if _, err := s.subDownloadUser(r); err != nil {
 		subDownloadError(w, err)
 		return
@@ -251,6 +253,8 @@ func (s *Server) HandleSubClientDownloadStart(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) HandleSubClientDownloadStatus(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	if _, err := s.subDownloadUser(r); err != nil {
 		subDownloadError(w, err)
 		return
@@ -277,6 +281,8 @@ func writeClientDownloadJSON(w http.ResponseWriter, status int, value any) {
 // HandleSubClientDownloadTicket 为已完成的下载任务签发短期票据，
 // 前端凭票据换取普通 HTTP 下载链接（浏览器原生下载，支持断点续传）。
 func (s *Server) HandleSubClientDownloadTicket(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	if _, err := s.subDownloadUser(r); err != nil {
 		subDownloadError(w, err)
 		return
@@ -308,6 +314,8 @@ func (s *Server) HandleSubClientDownloadTicket(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) HandleSubClientDownloadFile(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	if _, err := s.subDownloadUser(r); err != nil {
 		subDownloadError(w, err)
 		return

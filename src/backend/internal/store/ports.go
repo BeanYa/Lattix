@@ -25,7 +25,7 @@ func (s *Store) PortOccupants(ctx context.Context, serverID int64) ([]PortOccupa
 	var out []PortOccupant
 
 	appendRows := func(query, source string, fixedLayers string, args ...any) error {
-		rows, err := s.db.QueryContext(ctx, query, args...)
+		rows, err := s.conn.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -88,7 +88,7 @@ func (s *Store) PortOccupants(ctx context.Context, serverID int64) ([]PortOccupa
 		return fmt.Sprintf(`CAST(substr(%s, instr(%s, '-') + 1) AS INTEGER)`, e, e)
 	}
 	appendDetailedRows := func(query string, args ...any) error {
-		rows, err := s.db.QueryContext(ctx, query, args...)
+		rows, err := s.conn.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

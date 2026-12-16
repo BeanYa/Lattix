@@ -17,7 +17,7 @@ func (s *Store) ExpectedXrayState(ctx context.Context, serverID int64) ([]string
 	pieces := []string{}
 
 	// 3.1 直连节点：全部状态（pending/applying/active/failed）均计入——面板仍管理。
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM nodes WHERE server_id = ?`, serverID)
+	rows, err := s.conn.QueryContext(ctx, `SELECT id FROM nodes WHERE server_id = ?`, serverID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("expected xray nodes: %w", err)
 	}
@@ -35,7 +35,7 @@ func (s *Store) ExpectedXrayState(ctx context.Context, serverID int64) ([]string
 
 	// 3.2 中转链跳：该服务器关联的全部未删除链的全部跳（入口/内部/出口）。
 	// bridge 归属取决于同链上一跳的 tunnel_uuid（可能在其他服务器），故取整链再按服务器过滤。
-	hopRows, err := s.db.QueryContext(ctx, `SELECT h.id, h.chain_id, h.seq, h.server_id, h.role,
+	hopRows, err := s.conn.QueryContext(ctx, `SELECT h.id, h.chain_id, h.seq, h.server_id, h.role,
 		h.node_id, h.status, h.error, h.forward_port, h.address, h.portal_port, h.portal_public_key,
 		h.portal_server_name, h.tunnel_uuid, h.created_at
 		FROM chain_hops h JOIN chains c ON c.id = h.chain_id
@@ -107,7 +107,7 @@ func (s *Store) ExpectedXrayState(ctx context.Context, serverID int64) ([]string
 	// 链未删除——后者为 hy2 出口共享监听，P4）。
 	// 链删除时端点记录不删（流量/审计引用），孤儿端点（无存活链引用）不在面板有效
 	// 管理范围内，xray.cleanup 应将其从 config.json 中清理。
-	epRows, err := s.db.QueryContext(ctx, `SELECT id FROM shared_endpoints
+	epRows, err := s.conn.QueryContext(ctx, `SELECT id FROM shared_endpoints
 		WHERE server_id = ? AND (id IN (SELECT endpoint_id FROM chains
 			WHERE deleted_at IS NULL AND endpoint_id <> 0)
 		OR id IN (SELECT service_endpoint_id FROM chains

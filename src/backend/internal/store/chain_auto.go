@@ -55,7 +55,7 @@ type ChainFailoverEvent struct {
 
 // ServerPairWatchMap 返回所有有向服务器对的连通性观察快照，键为 [2]int64{from, to}。
 func (s *Store) ServerPairWatchMap(ctx context.Context) (map[[2]int64]ServerPairWatch, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT from_server, to_server, loss_streak, state, updated_at
+	rows, err := s.conn.QueryContext(ctx, `SELECT from_server, to_server, loss_streak, state, updated_at
 		FROM server_pair_watch`)
 	if err != nil {
 		return nil, fmt.Errorf("list server pair watch: %w", err)
@@ -77,7 +77,7 @@ func (s *Store) UpsertServerPairWatch(ctx context.Context, row ServerPairWatch) 
 	if row.State == "" {
 		row.State = PairStateNormal
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO server_pair_watch
+	_, err := s.conn.ExecContext(ctx, `INSERT INTO server_pair_watch
 		(from_server, to_server, loss_streak, state, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(from_server, to_server) DO UPDATE SET
@@ -91,7 +91,7 @@ func (s *Store) UpsertServerPairWatch(ctx context.Context, row ServerPairWatch) 
 
 // RecordChainFailoverEvent 记录一条自动编排或快捷切换历史事件。
 func (s *Store) RecordChainFailoverEvent(ctx context.Context, ev ChainFailoverEvent) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO chain_failover_events
+	res, err := s.conn.ExecContext(ctx, `INSERT INTO chain_failover_events
 		(chain_id, seq, from_server_id, to_server_id, reason_code, reason_detail, revision_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		ev.ChainID, ev.Seq, ev.FromServerID, ev.ToServerID, ev.ReasonCode, ev.ReasonDetail, ev.RevisionID)
@@ -106,7 +106,7 @@ func (s *Store) ChainFailoverEvents(ctx context.Context, chainID int64, limit in
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, chain_id, seq, from_server_id, to_server_id,
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, chain_id, seq, from_server_id, to_server_id,
 		reason_code, reason_detail, revision_id, created_at
 		FROM chain_failover_events WHERE chain_id = ?
 		ORDER BY created_at DESC, id DESC LIMIT ?`, chainID, limit)

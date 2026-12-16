@@ -33,7 +33,11 @@ import (
 // v36: versioned orchestration templates, bindings and durable synchronization.
 // v37: shared endpoints persist the command ID of their latest apply result.
 // v38: servers.sort_order persists customizable server card display order.
-const schemaVersion = 38
+// v39: 性能快赢热点索引——chain_hops(chain_id,seq)/(server_id,chain_id,seq)、
+// commands(server_id,status,id)、traffic_stats_daily(dim_type,usage_date)、
+// chain_traffic_daily(usage_date,chain_id,hop_id)、server_metric_history(sampled_at)
+// 与 (latency_probe_active,server_id,sampled_at)、user_nodes(node_id,user_id)。
+const schemaVersion = 39
 
 type columnMigration struct {
 	name       string
@@ -84,7 +88,7 @@ func initializeSchema(db *sql.DB) error {
 	return tx.Commit()
 }
 
-func migrateSchema(tx *sql.Tx) error {
+func migrateSchema(tx sqlTx) error {
 	serversAdded, err := ensureColumns(tx, "servers", []columnMigration{
 		{"config_drift", "INTEGER NOT NULL DEFAULT 0"},
 		{"agent_version", "TEXT"},
@@ -272,13 +276,44 @@ func migrateSchema(tx *sql.Tx) error {
 	if err := migrateUserGroupMembersUnique(tx); err != nil {
 		return err
 	}
-	return migrateCommands(tx)
+	if err := migrateCommands(tx); err != nil {
+		return err
+	}
+	return migratePerformanceIndexes(tx)
+}
+
+// migratePerformanceIndexes 创建 v39 热点查询索引（幂等；旧库升级与迁移单测均走此路径）。
+func migratePerformanceIndexes(tx sqlTx) error {
+	statements := []string{
+		`CREATE INDEX IF NOT EXISTS idx_chain_hops_chain_seq
+			ON chain_hops(chain_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_chain_hops_server_chain_seq
+			ON chain_hops(server_id, chain_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_commands_server_status_id
+			ON commands(server_id, status, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_traffic_stats_daily_dim_type_date
+			ON traffic_stats_daily(dim_type, usage_date)`,
+		`CREATE INDEX IF NOT EXISTS idx_chain_traffic_daily_date_chain_hop
+			ON chain_traffic_daily(usage_date, chain_id, hop_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_server_metric_history_sampled
+			ON server_metric_history(sampled_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_server_metric_history_active_server_sampled
+			ON server_metric_history(latency_probe_active, server_id, sampled_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_nodes_node_user
+			ON user_nodes(node_id, user_id)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("create performance index: %w", err)
+		}
+	}
+	return nil
 }
 
 // migrateUserGroupMembersUnique 实施「一用户仅属一个用户分组」约束：先为存量
 // 重复成员行去重（每用户保留最小 user_group_id），再建唯一索引兜底。
 // 不能在 Schema 中直接声明：旧库带重复行时 CREATE UNIQUE INDEX 会失败。
-func migrateUserGroupMembersUnique(tx *sql.Tx) error {
+func migrateUserGroupMembersUnique(tx sqlTx) error {
 	if _, err := tx.Exec(`DELETE FROM user_group_members
 		WHERE EXISTS (SELECT 1 FROM user_group_members o
 			WHERE o.user_id = user_group_members.user_id
@@ -292,7 +327,7 @@ func migrateUserGroupMembersUnique(tx *sql.Tx) error {
 	return nil
 }
 
-func ensureColumns(tx *sql.Tx, table string, migrations []columnMigration) (map[string]bool, error) {
+func ensureColumns(tx sqlTx, table string, migrations []columnMigration) (map[string]bool, error) {
 	columns, err := tableColumns(tx, table)
 	if err != nil {
 		return nil, err
@@ -311,7 +346,7 @@ func ensureColumns(tx *sql.Tx, table string, migrations []columnMigration) (map[
 	return added, nil
 }
 
-func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
+func tableColumns(tx sqlTx, table string) (map[string]bool, error) {
 	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return nil, fmt.Errorf("inspect table %s: %w", table, err)
@@ -330,7 +365,7 @@ func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
 	return columns, rows.Err()
 }
 
-func migrateCommands(tx *sql.Tx) error {
+func migrateCommands(tx sqlTx) error {
 	columns, err := tableColumns(tx, "commands")
 	if err != nil {
 		return err
@@ -393,7 +428,7 @@ func migrateCommands(tx *sql.Tx) error {
 	return nil
 }
 
-func migrateServerMetrics(tx *sql.Tx) error {
+func migrateServerMetrics(tx sqlTx) error {
 	rows, err := tx.Query(`PRAGMA table_info(server_metrics)`)
 	if err != nil {
 		return fmt.Errorf("inspect server_metrics: %w", err)
@@ -454,7 +489,7 @@ func migrateServerMetrics(tx *sql.Tx) error {
 	return nil
 }
 
-func migrateCustomExchangeRates(tx *sql.Tx) error {
+func migrateCustomExchangeRates(tx sqlTx) error {
 	// The latest row wins for databases that allowed several destinations for
 	// the same source currency.
 	if _, err := tx.Exec(`DELETE FROM custom_exchange_rates
@@ -470,7 +505,7 @@ func migrateCustomExchangeRates(tx *sql.Tx) error {
 // xray 26.7.11+ 在 realitySettings 缺省时默认要求客户端版本 ≥ 26.3.27，会拒绝
 // 版本声明较旧的客户端（mihomo/clash 等）；面板在 26.7 默认值引入前创建的模板
 // 缺失该字段，须在升级后修复存量数据。幂等：已含 minClientVer 的模板原样保留。
-func migrateNodeRealityMinClientVer(tx *sql.Tx) error {
+func migrateNodeRealityMinClientVer(tx sqlTx) error {
 	rows, err := tx.Query(`SELECT id, config_template FROM nodes`)
 	if err != nil {
 		return fmt.Errorf("query node templates: %w", err)

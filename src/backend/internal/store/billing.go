@@ -54,7 +54,7 @@ type contextExecer interface {
 }
 
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, website_url FROM providers ORDER BY name COLLATE NOCASE`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, name, website_url FROM providers ORDER BY name COLLATE NOCASE`)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +71,7 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 }
 
 func (s *Store) CreateProvider(ctx context.Context, name, website string) (Provider, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO providers (name, website_url) VALUES (?, ?)`, strings.TrimSpace(name), strings.TrimSpace(website))
+	res, err := s.conn.ExecContext(ctx, `INSERT INTO providers (name, website_url) VALUES (?, ?)`, strings.TrimSpace(name), strings.TrimSpace(website))
 	if err != nil {
 		return Provider{}, err
 	}
@@ -80,7 +80,7 @@ func (s *Store) CreateProvider(ctx context.Context, name, website string) (Provi
 }
 
 func (s *Store) UpdateProvider(ctx context.Context, id int64, name, website string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE providers SET name = ?, website_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, strings.TrimSpace(name), strings.TrimSpace(website), id)
+	res, err := s.conn.ExecContext(ctx, `UPDATE providers SET name = ?, website_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, strings.TrimSpace(name), strings.TrimSpace(website), id)
 	if err != nil {
 		return err
 	}
@@ -93,13 +93,13 @@ func (s *Store) UpdateProvider(ctx context.Context, id int64, name, website stri
 
 func (s *Store) DeleteProvider(ctx context.Context, id int64) error {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM server_billing WHERE provider_id = ?`, id).Scan(&count); err != nil {
+	if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM server_billing WHERE provider_id = ?`, id).Scan(&count); err != nil {
 		return err
 	}
 	if count > 0 {
 		return errors.New("provider is in use")
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, id)
+	_, err := s.conn.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, id)
 	return err
 }
 
@@ -112,7 +112,7 @@ func scanBilling(scanner interface{ Scan(...any) error }) (ServerBilling, error)
 }
 
 func (s *Store) ServerBillingMap(ctx context.Context) (map[int64]ServerBilling, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT server_id, enabled, COALESCE(provider_id, 0), amount_minor, currency,
+	rows, err := s.conn.QueryContext(ctx, `SELECT server_id, enabled, COALESCE(provider_id, 0), amount_minor, currency,
 		service_started_on, interval_count, interval_unit, next_renewal_on, status,
 		assumed_valid_through, last_inspected_on, status_changed_at FROM server_billing`)
 	if err != nil {
@@ -131,7 +131,7 @@ func (s *Store) ServerBillingMap(ctx context.Context) (map[int64]ServerBilling, 
 }
 
 func (s *Store) UpsertServerBilling(ctx context.Context, b ServerBilling) error {
-	return upsertServerBilling(ctx, s.db, b)
+	return upsertServerBilling(ctx, s.conn, b)
 }
 
 func upsertServerBilling(ctx context.Context, exec contextExecer, b ServerBilling) error {
@@ -151,7 +151,7 @@ func upsertServerBilling(ctx context.Context, exec contextExecer, b ServerBillin
 }
 
 func (s *Store) ServerTrafficPlanMap(ctx context.Context) (map[int64]ServerTrafficPlan, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT server_id, quota_bytes, accounting_mode, reset_anchor_on, reset_count, reset_unit, tracking_started_on FROM server_traffic_plans`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT server_id, quota_bytes, accounting_mode, reset_anchor_on, reset_count, reset_unit, tracking_started_on FROM server_traffic_plans`)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func (s *Store) ServerTrafficPlanMap(ctx context.Context) (map[int64]ServerTraff
 }
 
 func (s *Store) UpsertServerTrafficPlan(ctx context.Context, p ServerTrafficPlan) error {
-	return upsertServerTrafficPlan(ctx, s.db, p)
+	return upsertServerTrafficPlan(ctx, s.conn, p)
 }
 
 func upsertServerTrafficPlan(ctx context.Context, exec contextExecer, p ServerTrafficPlan) error {
@@ -187,13 +187,13 @@ func upsertServerTrafficPlan(ctx context.Context, exec contextExecer, p ServerTr
 }
 
 func (s *Store) ServerNetworkUsage(ctx context.Context, serverID int64, from, through string) (txBytes, rxBytes int64, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0)
+	err = s.conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0)
 		FROM server_network_usage_daily WHERE server_id = ? AND usage_date >= ? AND usage_date <= ?`, serverID, from, through).Scan(&txBytes, &rxBytes)
 	return
 }
 
 func (s *Store) InspectableBilling(ctx context.Context) ([]ServerBilling, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT server_id, enabled, COALESCE(provider_id, 0), amount_minor, currency,
+	rows, err := s.conn.QueryContext(ctx, `SELECT server_id, enabled, COALESCE(provider_id, 0), amount_minor, currency,
 		service_started_on, interval_count, interval_unit, next_renewal_on, status,
 		assumed_valid_through, last_inspected_on, status_changed_at FROM server_billing WHERE enabled = 1`)
 	if err != nil {
@@ -217,7 +217,7 @@ func DateString(value time.Time) string { return value.Format("2006-01-02") }
 
 func (s *Store) ProviderByID(ctx context.Context, id int64) (Provider, error) {
 	var p Provider
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, website_url FROM providers WHERE id = ?`, id).Scan(&p.ID, &p.Name, &p.WebsiteURL)
+	err := s.conn.QueryRowContext(ctx, `SELECT id, name, website_url FROM providers WHERE id = ?`, id).Scan(&p.ID, &p.Name, &p.WebsiteURL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, ErrNotFound
 	}

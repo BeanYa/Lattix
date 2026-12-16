@@ -25,13 +25,7 @@ func (s *Server) releaseInspectionSettings(ctx context.Context) releases.Inspect
 }
 
 func (s *Server) inspectionLocation(ctx context.Context) *time.Location {
-	name := s.getSetting(ctx, store.SettingTimezone)
-	if name != "" {
-		if loc, err := time.LoadLocation(name); err == nil {
-			return loc
-		}
-	}
-	return time.Local
+	return s.st.TimezoneLocation(ctx)
 }
 
 func (s *Server) handleListReleaseVersions(w http.ResponseWriter, r *http.Request) {

@@ -18,11 +18,12 @@ type IdentityResolver func(identity string) string
 
 // OnlineUsersTracker 聚合各服务器上报的在线用户快照（telemetry 帧全量覆盖）。
 type OnlineUsersTracker struct {
-	mu        sync.Mutex
-	servers   map[int64]map[string]map[string]struct{} // serverID → user → IP set
-	updatedAt map[int64]time.Time
-	resolve   IdentityResolver     // 将 access:<assignment_id> 身份换算为用户 UUID（nil = 不换算）
-	isRelay   func(ip string) bool // 过滤面板自身服务器的中继源地址（直连链路出口回环）；nil = 不过滤
+	mu           sync.Mutex
+	servers      map[int64]map[string]map[string]struct{} // serverID → user → IP set
+	updatedAt    map[int64]time.Time
+	resolve      IdentityResolver               // 将 access:<assignment_id> 身份换算为用户 UUID（nil = 不换算）
+	resolveBatch func([]int64) map[int64]string // 批量解析 access 分配（nil = 退回逐个 resolve）
+	isRelay      func(ip string) bool           // 过滤面板自身服务器的中继源地址（直连链路出口回环）；nil = 不过滤
 }
 
 // FreshnessWindow 是服务器快照的新鲜度窗口：窗口内无更新的服务器记录不计入。
@@ -32,6 +33,7 @@ const FreshnessWindow = 2 * time.Minute
 // 顺带清扫超出 FreshnessWindow 的陈旧服务器记录（O(servers) 每帧），
 // 查询时的新鲜度检查仍保留（ConnectionsByUser 按 updatedAt 过滤）。
 func (t *OnlineUsersTracker) ApplySnapshot(serverID int64, users []shared.OnlineUserStat, now time.Time) {
+	byUser := t.buildSnapshotUsers(users)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.servers == nil {
@@ -49,20 +51,73 @@ func (t *OnlineUsersTracker) ApplySnapshot(serverID int64, users []shared.Online
 		delete(t.updatedAt, serverID)
 		return
 	}
+	// 锁内只做纯内存 map 替换；身份解析（含数据库批量查询）与 IP 归一化均在锁外完成。
+	t.servers[serverID] = byUser
+	t.updatedAt[serverID] = now
+}
+
+// buildSnapshotUsers 在锁外完成身份解析、IP 归一化与中继过滤，避免持锁访问数据库。
+func (t *OnlineUsersTracker) buildSnapshotUsers(users []shared.OnlineUserStat) map[string]map[string]struct{} {
+	if len(users) == 0 {
+		return nil
+	}
+	var batchMap map[int64]string
+	if t.resolveBatch != nil {
+		idSet := make(map[int64]struct{})
+		ids := make([]int64, 0)
+		for _, u := range users {
+			if !strings.HasPrefix(u.User, "access:") {
+				continue
+			}
+			id, err := strconv.ParseInt(strings.TrimPrefix(u.User, "access:"), 10, 64)
+			if err != nil || id <= 0 {
+				continue
+			}
+			if _, ok := idSet[id]; ok {
+				continue
+			}
+			idSet[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		if len(ids) > 0 {
+			batchMap = t.resolveBatch(ids)
+		}
+	}
 	byUser := make(map[string]map[string]struct{}, len(users))
 	for _, u := range users {
 		key := u.User
 		switch {
 		case strings.HasPrefix(key, "tunnel:"):
 			continue // 链内部转发身份，不是业务用户
-		case strings.HasPrefix(key, "access:"), strings.HasPrefix(key, "group:"):
+		case strings.HasPrefix(key, "access:"):
+			if batchMap != nil {
+				id, err := strconv.ParseInt(strings.TrimPrefix(key, "access:"), 10, 64)
+				if err != nil || id <= 0 {
+					continue
+				}
+				mapped := batchMap[id]
+				if mapped == "" {
+					continue // 分配已删除等无法归属的 access 身份
+				}
+				key = mapped
+				break
+			}
 			if t.resolve == nil {
 				continue
 			}
 			if mapped := t.resolve(key); mapped != "" {
 				key = mapped
 			} else {
-				continue // 分配已删除等无法归属的 access/group 身份
+				continue
+			}
+		case strings.HasPrefix(key, "group:"):
+			if t.resolve == nil {
+				continue
+			}
+			if mapped := t.resolve(key); mapped != "" {
+				key = mapped
+			} else {
+				continue // 分配已删除等无法归属的 group 身份
 			}
 		}
 		ips := make(map[string]struct{}, len(u.IPs))
@@ -81,8 +136,7 @@ func (t *OnlineUsersTracker) ApplySnapshot(serverID int64, users []shared.Online
 		}
 		byUser[key] = ips
 	}
-	t.servers[serverID] = byUser
-	t.updatedAt[serverID] = now
+	return byUser
 }
 
 // onlineUserResolver 构造把 xray 身份映射为用户 UUID 的解析器（面板注入 store）：
@@ -109,6 +163,20 @@ func onlineUserResolver(st *store.Store) IdentityResolver {
 			}
 		}
 		return ""
+	}
+}
+
+// onlineUserBatchResolver 构造批量 access 分配解析器：一次查询把帧内全部
+// access:<assignment_id> 映射为用户 UUID，避免逐身份查库且不占用 tracker 锁。
+func onlineUserBatchResolver(st *store.Store) func([]int64) map[int64]string {
+	return func(ids []int64) map[int64]string {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		mapped, err := st.UserUUIDsByAssignmentIDs(ctx, ids)
+		if err != nil {
+			return map[int64]string{}
+		}
+		return mapped
 	}
 }
 
@@ -151,17 +219,49 @@ func serverRelayFilter(st *store.Store) func(string) bool {
 
 // ConnectionsByUser 返回某用户跨服务器去重后的在线连接数；超过 FreshnessWindow 的服务器记录不计入。
 func (t *OnlineUsersTracker) ConnectionsByUser(userUUID string, now time.Time) int {
+	if t == nil {
+		return 0
+	}
+	return t.ConnectionsByUsers([]string{userUUID}, now)[userUUID]
+}
+
+// ConnectionsByUsers 一次加锁批量返回多用户跨服务器去重后的在线连接数（O(S×U×IPs)
+// 替换用户列表逐用户重复扫锁/扫描全部服务器）。缺失用户计数为 0。
+func (t *OnlineUsersTracker) ConnectionsByUsers(userUUIDs []string, now time.Time) map[string]int {
+	counts := make(map[string]int, len(userUUIDs))
+	if t == nil || len(userUUIDs) == 0 {
+		return counts
+	}
+	wanted := make(map[string]struct{}, len(userUUIDs))
+	for _, userUUID := range userUUIDs {
+		counts[userUUID] = 0
+		wanted[userUUID] = struct{}{}
+	}
+	seen := make(map[string]map[string]struct{}, len(wanted))
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	seen := make(map[string]struct{})
 	for serverID, byUser := range t.servers {
 		updatedAt, ok := t.updatedAt[serverID]
 		if !ok || now.Sub(updatedAt) > FreshnessWindow {
 			continue
 		}
-		for ip := range byUser[userUUID] {
-			seen[ip] = struct{}{}
+		for userUUID := range wanted {
+			ips := byUser[userUUID]
+			if len(ips) == 0 {
+				continue
+			}
+			set := seen[userUUID]
+			if set == nil {
+				set = make(map[string]struct{}, len(ips))
+				seen[userUUID] = set
+			}
+			for ip := range ips {
+				set[ip] = struct{}{}
+			}
 		}
 	}
-	return len(seen)
+	t.mu.Unlock()
+	for userUUID, ips := range seen {
+		counts[userUUID] = len(ips)
+	}
+	return counts
 }

@@ -39,7 +39,13 @@ func (s *Server) PublishUser(ctx context.Context, userID int64, baseURL string) 
 // publishUserLocked 的调用方必须持有用户发布锁。渲染库对病态数据可能直接
 // panic（yaml.v3 对 inline 键与类型化字段冲突即 panic 整个进程），发布必须
 // 把 panic 转化为错误落库并返回，绝不允许带崩面板进程。
-func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL string) (result PublishResult, err error) {
+func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL string) (PublishResult, error) {
+	return s.publishUserLockedMode(ctx, userID, baseURL, false)
+}
+
+// publishUserLockedMode 发布单个用户快照；allowSkip 为 true 且 source_sha256 与
+// 当前已发布快照一致（且 profile 为 ready、不携带发布任务上下文）时跳过渲染与写库。
+func (s *Server) publishUserLockedMode(ctx context.Context, userID int64, baseURL string, allowSkip bool) (result PublishResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("subscription: publish user %d panic: %v\n%s", userID, r, debug.Stack())
@@ -90,10 +96,6 @@ func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL st
 	if err != nil {
 		return s.publishFailure(ctx, userID, err)
 	}
-	ruleFiles, err := buildRuleArtifacts(cachedRules)
-	if err != nil {
-		return s.publishFailure(ctx, userID, err)
-	}
 	mihomoPolicy, err := rewriteRemoteRuleURLs(policy, cachedRules, "mihomo", baseURL, user.SubToken)
 	if err != nil {
 		return s.publishFailure(ctx, userID, err)
@@ -103,6 +105,45 @@ func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL st
 		return s.publishFailure(ctx, userID, err)
 	}
 	quanxPolicy, err := rewriteRemoteRuleURLs(policy, cachedRules, "quanx", baseURL, user.SubToken)
+	if err != nil {
+		return s.publishFailure(ctx, userID, err)
+	}
+	// 预加载原生模板（避免渲染后重复查询）并按原顺序拼入 source_sha256。
+	type nativeOverride struct {
+		format   string
+		template store.SubscriptionTemplate
+	}
+	overrides := make([]nativeOverride, 0, 3)
+	for _, override := range []struct{ format, templateID string }{
+		{"clash", profile.MihomoTemplateID},
+		{"singbox", profile.SingboxTemplateID},
+		{"quanx-config", profile.QuanXTemplateID},
+	} {
+		if override.templateID == "" {
+			continue
+		}
+		nativeTemplate, templateErr := s.st.SubscriptionTemplateByID(ctx, override.templateID)
+		if templateErr != nil {
+			return s.publishFailure(ctx, userID, fmt.Errorf("load native template %s: %w", override.templateID, templateErr))
+		}
+		overrides = append(overrides, nativeOverride{format: override.format, template: nativeTemplate})
+	}
+	sourceSHA := snapshotSourceSHA(policy, cachedRules, nodes,
+		user.UUID, user.SubToken, baseURL, panelShort, sourceLabel, strings.Join(warnings, "\x00"))
+	for _, override := range overrides {
+		sourceSHA = contentSHA(sourceSHA + "\n" + override.format + ":" + override.template.ContentSHA256)
+	}
+	if allowSkip && profile.GenerationStatus == store.SubscriptionGenerationReady && !store.SubscriptionPublicationActive(ctx, userID) {
+		meta, ok, metaErr := s.st.PublishedSubscriptionMeta(ctx, userID)
+		if metaErr == nil && ok && meta.SourceSHA256 == sourceSHA {
+			status := store.SubscriptionSnapshotStatus{
+				Status: profile.GenerationStatus, Error: profile.GenerationError,
+				Revision: meta.Revision, SourceLabel: meta.SourceLabel, GeneratedAt: meta.GeneratedAt,
+			}
+			return PublishResult{SubscriptionSnapshotStatus: status, Warnings: warnings}, nil
+		}
+	}
+	ruleFiles, err := s.buildRuleArtifactsCached(cachedRules)
 	if err != nil {
 		return s.publishFailure(ctx, userID, err)
 	}
@@ -177,27 +218,15 @@ func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL st
 
 	// Native templates replace only their matching renderer. Other formats keep
 	// the portable policy output from the same snapshot.
-	sourceSHA := snapshotSourceSHA(policy, cachedRules)
-	for _, override := range []struct{ format, templateID string }{
-		{"clash", profile.MihomoTemplateID},
-		{"singbox", profile.SingboxTemplateID},
-		{"quanx-config", profile.QuanXTemplateID},
-	} {
-		format, templateID := override.format, override.templateID
-		if templateID == "" {
-			continue
-		}
-		template, templateErr := s.st.SubscriptionTemplateByID(ctx, templateID)
-		if templateErr != nil {
-			return s.publishFailure(ctx, userID, fmt.Errorf("load native template %s: %w", templateID, templateErr))
-		}
+	for _, override := range overrides {
+		format, nativeTemplate := override.format, override.template
 		nativePolicy := mihomoPolicy
 		if format == "singbox" {
 			nativePolicy = singboxPolicy
 		} else if format == "quanx-config" {
 			nativePolicy = quanxPolicy
 		}
-		preContent, finalContent, templateErr := applyNativeTemplateFull(format, template.Content, nativePolicy, nodes, panelShort)
+		preContent, finalContent, templateErr := applyNativeTemplateFull(format, nativeTemplate.Content, nativePolicy, nodes, panelShort)
 		if templateErr != nil {
 			return s.publishFailure(ctx, userID, templateErr)
 		}
@@ -211,14 +240,14 @@ func (s *Server) publishUserLocked(ctx context.Context, userID int64, baseURL st
 		preFile := files[format+"-pre"]
 		preFile.Content = preContent
 		files[format+"-pre"] = preFile
-		sourceSHA = contentSHA(sourceSHA + "\n" + format + ":" + template.ContentSHA256)
 	}
 
 	status, err := s.st.PublishSubscriptionSnapshot(ctx, userID, sourceLabel, sourceSHA, files, ruleFiles, warnings)
 	if err != nil {
 		return s.publishFailure(ctx, userID, err)
 	}
-	// 订阅文件快照更新：链路状态缓存随之失效（下一次 /status 读取时重建）。
+	// 订阅文件快照更新：发布缓存与链路状态缓存随之失效。
+	s.invalidatePublishedFiles(userID)
 	s.invalidateLinkStatus()
 	return PublishResult{SubscriptionSnapshotStatus: status, Files: visible, Warnings: warnings}, nil
 }

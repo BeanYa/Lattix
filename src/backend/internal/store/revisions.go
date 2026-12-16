@@ -160,7 +160,7 @@ func (s *Store) CreateInitialChainDeployment(
 	if input.Hops[len(input.Hops)-1].TunnelUUID != "" {
 		return out, errors.New("initial chain exit hop cannot open a tunnel to a missing downstream hop")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return out, fmt.Errorf("begin initial chain deployment: %w", err)
 	}
@@ -311,7 +311,7 @@ func (s *Store) CreateInitialChainDeployment(
 }
 
 func (s *Store) CreateHopIdentity(ctx context.Context, chainID, serverID int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO chain_hop_identities (chain_id, server_id) VALUES (?, ?)`, chainID, serverID)
+	res, err := s.conn.ExecContext(ctx, `INSERT INTO chain_hop_identities (chain_id, server_id) VALUES (?, ?)`, chainID, serverID)
 	if err != nil {
 		return 0, err
 	}
@@ -323,7 +323,7 @@ func (s *Store) CreateChainRevision(ctx context.Context, chainID int64, snapshot
 	if err != nil {
 		return nil, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +338,7 @@ func (s *Store) CreateChainRevision(ctx context.Context, chainID int64, snapshot
 	return s.ChainRevisionByID(ctx, id)
 }
 
-func insertChainRevisionTx(ctx context.Context, tx *sql.Tx, chainID int64, raw []byte) (int64, error) {
+func insertChainRevisionTx(ctx context.Context, tx sqlTx, chainID int64, raw []byte) (int64, error) {
 	var next int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision_no),0)+1 FROM chain_revisions WHERE chain_id=?`, chainID).Scan(&next); err != nil {
 		return 0, err
@@ -374,7 +374,7 @@ func scanRevision(row interface{ Scan(...any) error }) (*ChainRevision, error) {
 }
 
 func (s *Store) ChainRevisionByID(ctx context.Context, id int64) (*ChainRevision, error) {
-	revision, err := scanRevision(s.db.QueryRowContext(ctx, `SELECT id, chain_id, revision_no, status, forced,
+	revision, err := scanRevision(s.conn.QueryRowContext(ctx, `SELECT id, chain_id, revision_no, status, forced,
 		snapshot, error, created_at, published_at FROM chain_revisions WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -383,7 +383,7 @@ func (s *Store) ChainRevisionByID(ctx context.Context, id int64) (*ChainRevision
 }
 
 func (s *Store) DesiredChainRevision(ctx context.Context, chainID int64) (*ChainRevision, error) {
-	revision, err := scanRevision(s.db.QueryRowContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
+	revision, err := scanRevision(s.conn.QueryRowContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
 		r.snapshot, r.error, r.created_at, r.published_at FROM chain_revisions r
 		JOIN chains c ON c.desired_revision_id=r.id WHERE c.id=?`, chainID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -393,7 +393,7 @@ func (s *Store) DesiredChainRevision(ctx context.Context, chainID int64) (*Chain
 }
 
 func (s *Store) PublishedChainRevision(ctx context.Context, chainID int64) (*ChainRevision, error) {
-	revision, err := scanRevision(s.db.QueryRowContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
+	revision, err := scanRevision(s.conn.QueryRowContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
 		r.snapshot, r.error, r.created_at, r.published_at FROM chain_revisions r
 		JOIN chains c ON c.published_revision_id=r.id WHERE c.id=?`, chainID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -404,7 +404,7 @@ func (s *Store) PublishedChainRevision(ctx context.Context, chainID int64) (*Cha
 
 // LatestChainRevision 返回该链最近一条修订（exchange_failed 尚无已发布修订时的兜底编辑基线）。
 func (s *Store) LatestChainRevision(ctx context.Context, chainID int64) (*ChainRevision, error) {
-	revision, err := scanRevision(s.db.QueryRowContext(ctx, `SELECT id, chain_id, revision_no, status, forced,
+	revision, err := scanRevision(s.conn.QueryRowContext(ctx, `SELECT id, chain_id, revision_no, status, forced,
 		snapshot, error, created_at, published_at FROM chain_revisions
 		WHERE chain_id=? ORDER BY revision_no DESC, id DESC LIMIT 1`, chainID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -414,7 +414,7 @@ func (s *Store) LatestChainRevision(ctx context.Context, chainID int64) (*ChainR
 }
 
 func (s *Store) ChainDeploymentRevisions(ctx context.Context, chainID int64) ([]ChainRevision, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
+	rows, err := s.conn.QueryContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
 		r.snapshot, r.error, r.created_at, r.published_at FROM chain_revisions r
 		JOIN chains c ON c.id=r.chain_id
 		WHERE c.id=? AND (r.id=c.published_revision_id OR r.id=c.desired_revision_id)
@@ -479,7 +479,7 @@ func (s *Store) ChainsReferencingServer(ctx context.Context, serverID int64) ([]
 // InvalidateChainForServerDeletion 服务器删除时级联失效链。可选 fromStatus 开启 CAS：
 // 仅当链仍处于链状态机已校验的状态时写入 invalid，否则回滚并返回 ErrChainStatusChanged。
 func (s *Store) InvalidateChainForServerDeletion(ctx context.Context, chainID, serverID int64, reason string, fromStatus ...string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -531,7 +531,7 @@ func (s *Store) InvalidateChainForServerDeletion(ctx context.Context, chainID, s
 // MarkChainExchangeFailed 服务器类型转换无法自动适配链路时将链标记为 exchange_failed：
 // 废弃未完成的 desired_revision 与在途任务/命令，但保留 chain_hops 供管理员在链路页查看与编辑。
 func (s *Store) MarkChainExchangeFailed(ctx context.Context, chainID int64, reason string, fromStatus ...string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -633,7 +633,7 @@ func (s *Store) updateChainRevisionCAS(ctx context.Context, revisionID int64, st
 			OR (chain_revisions.published_at IS NULL AND published_revision_id<>chain_revisions.id)))))`
 		args = append(args, RevisionStatusActive)
 	}
-	result, err := s.db.ExecContext(ctx, query, args...)
+	result, err := s.conn.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -665,7 +665,7 @@ func (s *Store) SetChainRevisionStatus(ctx context.Context, revisionID int64, st
 // §21.1 离线等待后再编辑）：未投递/在途的任务与命令置 abandoned（不再送达 Agent
 // 产生过期配置），revision 置 cancelled；acked/failed 等终态不受影响。
 func (s *Store) AbandonChainRevision(ctx context.Context, revisionID int64, reason string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -689,7 +689,7 @@ func (s *Store) AbandonChainRevision(ctx context.Context, revisionID int64, reas
 }
 
 func (s *Store) AddRevisionTask(ctx context.Context, task ChainRevisionTask) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO chain_revision_tasks
+	res, err := s.conn.ExecContext(ctx, `INSERT INTO chain_revision_tasks
 		(revision_id, task_key, phase, action, kind, hop_id, server_id, status)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(revision_id, task_key) DO NOTHING`, task.RevisionID, task.TaskKey, task.Phase,
@@ -701,7 +701,7 @@ func (s *Store) AddRevisionTask(ctx context.Context, task ChainRevisionTask) (in
 }
 
 func (s *Store) RevisionTasks(ctx context.Context, revisionID int64) ([]ChainRevisionTask, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, revision_id, task_key, phase, action, kind, hop_id,
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, revision_id, task_key, phase, action, kind, hop_id,
 		server_id, status, command_id, error FROM chain_revision_tasks WHERE revision_id=? ORDER BY id`, revisionID)
 	if err != nil {
 		return nil, err
@@ -721,7 +721,7 @@ func (s *Store) RevisionTasks(ctx context.Context, revisionID int64) ([]ChainRev
 
 func (s *Store) EntryEndpointRevisionTask(ctx context.Context, revisionID int64) (ChainRevisionTask, error) {
 	task := ChainRevisionTask{RevisionID: revisionID, TaskKey: RevisionPieceEntry, Kind: RevisionPieceEntry}
-	err := s.db.QueryRowContext(ctx, `SELECT id,status,command_id,error,hop_id FROM chain_revision_tasks WHERE revision_id=? AND task_key=?`, revisionID, task.TaskKey).
+	err := s.conn.QueryRowContext(ctx, `SELECT id,status,command_id,error,hop_id FROM chain_revision_tasks WHERE revision_id=? AND task_key=?`, revisionID, task.TaskKey).
 		Scan(&task.ID, &task.Status, &task.CommandID, &task.Error, &task.HopID)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
@@ -730,13 +730,13 @@ func (s *Store) EntryEndpointRevisionTask(ctx context.Context, revisionID int64)
 }
 
 func (s *Store) LinkRevisionTaskCommand(ctx context.Context, taskID, commandID int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chain_revision_tasks SET command_id=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+	_, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET command_id=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		commandID, RevisionTaskQueued, taskID)
 	return err
 }
 
 func (s *Store) LinkRevisionTaskByKey(ctx context.Context, revisionID int64, taskKey string, commandID int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chain_revision_tasks SET command_id=?, status=?, updated_at=CURRENT_TIMESTAMP
+	_, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET command_id=?, status=?, updated_at=CURRENT_TIMESTAMP
 		WHERE revision_id=? AND task_key=?`, commandID, RevisionTaskQueued, revisionID, taskKey)
 	return err
 }
@@ -745,7 +745,7 @@ func (s *Store) LinkRevisionTaskByKey(ctx context.Context, revisionID int64, tas
 // revision task before the dispatcher can deliver it to an Agent.
 func (s *Store) EnqueueRevisionTaskCommand(ctx context.Context, requestID, traceID string, serverID int64,
 	typ string, data json.RawMessage, revisionID int64, taskKey string) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -781,7 +781,7 @@ func (s *Store) EnqueueRevisionTaskCommand(ctx context.Context, requestID, trace
 
 func (s *Store) RevisionTaskByCommandID(ctx context.Context, commandID int64) (*ChainRevisionTask, error) {
 	var task ChainRevisionTask
-	err := s.db.QueryRowContext(ctx, `SELECT id, revision_id, task_key, phase, action, kind, hop_id,
+	err := s.conn.QueryRowContext(ctx, `SELECT id, revision_id, task_key, phase, action, kind, hop_id,
 		server_id, status, command_id, error FROM chain_revision_tasks WHERE command_id=?`, commandID).
 		Scan(&task.ID, &task.RevisionID, &task.TaskKey, &task.Phase, &task.Action, &task.Kind,
 			&task.HopID, &task.ServerID, &task.Status, &task.CommandID, &task.Error)
@@ -806,7 +806,7 @@ func (s *Store) SetRevisionTaskResult(ctx context.Context, taskID int64, success
 		query += ` AND command_id=?`
 		args = append(args, commandID[0])
 	}
-	result, err := s.db.ExecContext(ctx, query, args...)
+	result, err := s.conn.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -823,7 +823,7 @@ func (s *Store) SetRevisionTaskResult(ctx context.Context, taskID int64, success
 func (s *Store) SyncRevisionTaskResult(ctx context.Context, commandID int64) (int64, error) {
 	var revisionID int64
 	var phase string
-	err := s.db.QueryRowContext(ctx, `UPDATE chain_revision_tasks
+	err := s.conn.QueryRowContext(ctx, `UPDATE chain_revision_tasks
 		SET status=cmd.status, error=cmd.error, updated_at=CURRENT_TIMESTAMP
 		FROM commands AS cmd
 		WHERE cmd.id=? AND chain_revision_tasks.command_id=cmd.id
@@ -846,7 +846,7 @@ func (s *Store) SyncRevisionTaskResult(ctx context.Context, commandID int64) (in
 // AbandonRevisionTask 把仍未终结（pending/queued）的 revision 任务置 abandoned。
 // CAS 守卫：仅当任务仍为未终结状态时生效（并发回执/级联不得翻写终态），返回是否实际废弃。
 func (s *Store) AbandonRevisionTask(ctx context.Context, taskID int64, reason string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, error=?, updated_at=CURRENT_TIMESTAMP
+	result, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, error=?, updated_at=CURRENT_TIMESTAMP
 		WHERE id=? AND status IN (?, ?)`,
 		RevisionTaskAbandoned, reason, taskID, RevisionTaskPending, RevisionTaskQueued)
 	if err != nil {
@@ -863,7 +863,7 @@ func (s *Store) AbandonRevisionTask(ctx context.Context, taskID int64, reason st
 // command_id 悬空时重新入队）。CAS 守卫：command_id 必须仍为调用方观察到的值，
 // 避免覆盖并发的入队/回写；返回是否实际复位。
 func (s *Store) ResetQueuedRevisionTask(ctx context.Context, taskID, commandID int64) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
+	result, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
 		updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND command_id=?`,
 		RevisionTaskPending, taskID, RevisionTaskQueued, commandID)
 	if err != nil {
@@ -877,7 +877,7 @@ func (s *Store) ResetQueuedRevisionTask(ctx context.Context, taskID, commandID i
 }
 
 func (s *Store) ResetFailedRevisionTasks(ctx context.Context, revisionID int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
+	_, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
 		updated_at=CURRENT_TIMESTAMP WHERE revision_id=? AND phase='apply' AND status=?`,
 		RevisionTaskPending, revisionID, RevisionTaskFailed)
 	return err
@@ -899,7 +899,7 @@ func (s *Store) PublishChainRevision(ctx context.Context, revisionID int64, forc
 		status = RevisionStatusActiveUnconfirmed
 		chainStatus = ChainStatusActiveUnconfirmed
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -1003,7 +1003,7 @@ func (s *Store) RevisionByCommandID(ctx context.Context, commandID int64) (*Chai
 // 并在同一事务内把链状态 CAS 写入 applying。可选 fromStatus 开启守卫：仅当链仍处于
 // 调用方（链状态机）已校验的编辑前置状态时写入，否则回滚并返回 ErrChainStatusChanged。
 func (s *Store) ReplaceWorkingChainTopology(ctx context.Context, revision *ChainRevision, protocol string, port *int, serviceChanged bool, fromStatus ...string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -1102,7 +1102,7 @@ func (s *Store) ReplaceWorkingChainTopology(ctx context.Context, revision *Chain
 }
 
 func (s *Store) NextChainHopID(ctx context.Context, chainID, serverID int64) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
 	}

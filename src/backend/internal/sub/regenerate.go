@@ -6,16 +6,24 @@ import (
 	"log"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"lattix/backend/internal/store"
 )
 
-const regenerationDebounce = 150 * time.Millisecond
+const (
+	regenerationDebounce = 150 * time.Millisecond
+	// regeneratorWorkers 是有界并发发布 worker 数：不同用户并行发布（复用 64 桶
+	// 用户发布锁保证同一用户互斥），把全员重发布的墙钟时间降到约 1/4。
+	regeneratorWorkers = 4
+)
 
 type pendingPublication struct {
 	version uint64
 	baseURL string
+	force   bool // 显式手动刷新：即使 sourceSHA 未变也强制生成新修订，禁止后台跳过
 }
 
 func (s *Server) StartRegenerator(ctx context.Context) {
@@ -47,17 +55,33 @@ func (s *Server) WaitRegenerator(ctx context.Context) error {
 }
 
 func (s *Server) EnqueueUsers(userIDs []int64, baseURL string) {
+	s.enqueueUsers(userIDs, baseURL, false)
+}
+
+// EnqueueUsersForce 入队手动/强制重发布：pending 记录显式 force 标记，后台
+// worker 即使 allowSkip=true 也不得按 sourceSHA 未变吞掉强制刷新请求。
+func (s *Server) EnqueueUsersForce(userIDs []int64, baseURL string) {
+	s.enqueueUsers(userIDs, baseURL, true)
+}
+
+func (s *Server) enqueueUsers(userIDs []int64, baseURL string, force bool) {
 	if len(userIDs) == 0 {
 		return
 	}
 	s.rememberBaseURL(baseURL)
+	baseURL = strings.TrimRight(baseURL, "/")
 	s.queueMu.Lock()
 	for _, userID := range userIDs {
-		if userID > 0 {
-			s.queueSeq++
-			s.pending[userID] = pendingPublication{version: s.queueSeq, baseURL: strings.TrimRight(baseURL, "/")}
-			s.queued[userID] = strings.TrimRight(baseURL, "/")
+		if userID <= 0 {
+			continue
 		}
+		s.queueSeq++
+		pendingForce := force
+		if existing := s.pending[userID]; existing.version != 0 && existing.force {
+			pendingForce = true
+		}
+		s.pending[userID] = pendingPublication{version: s.queueSeq, baseURL: baseURL, force: pendingForce}
+		s.queued[userID] = baseURL
 	}
 	s.queueMu.Unlock()
 	s.wakeRegenerator()
@@ -71,9 +95,10 @@ func (s *Server) wakeRegenerator() {
 }
 
 // RegenerateUser 用于管理员显式刷新：返回时全部格式已经原子发布，失败直接返回。
+// 显式刷新总是强制重生成（即使 source_sha256 未变），确保升级自愈等场景落新修订。
 func (s *Server) RegenerateUser(ctx context.Context, userID int64, baseURL string) error {
-	s.EnqueueUsers([]int64{userID}, baseURL)
-	return s.publishPendingUser(ctx, userID)
+	s.EnqueueUsersForce([]int64{userID}, baseURL)
+	return s.publishPendingUserMode(ctx, userID, false)
 }
 
 func (s *Server) EnqueueUsersForNode(ctx context.Context, nodeID int64) error {
@@ -132,15 +157,9 @@ func (s *Server) runRegenerator(ctx context.Context) {
 		}
 		for ctx.Err() == nil {
 			processed := s.processQueuedSubscriptionJobs(ctx)
-			for userID := range s.takeQueued() {
-				publishCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				err := s.publishPendingUser(publishCtx, userID)
-				cancel()
-				if err != nil {
-					log.Printf("subscription: regenerate user %d: %v", userID, err)
-				}
-			}
-			if !processed {
+			queued := s.takeQueued()
+			s.publishPendingUsersPool(ctx, queued)
+			if !processed && len(queued) == 0 {
 				break
 			}
 		}
@@ -153,23 +172,101 @@ func (s *Server) processQueuedSubscriptionJobs(ctx context.Context) bool {
 		log.Printf("subscription: list queued publication users: %v", err)
 		return false
 	}
-	processed := false
+	if len(users) == 0 {
+		return false
+	}
+	workerCount := regeneratorWorkers
+	if len(users) < workerCount {
+		workerCount = len(users)
+	}
+	jobs := make(chan int64)
+	var wg sync.WaitGroup
+	var processed atomic.Bool
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for userID := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				lock := s.publishLock(userID)
+				lock.Lock()
+				err := s.processNextSubscriptionJobLocked(ctx, userID)
+				lock.Unlock()
+				switch {
+				case err == nil:
+					processed.Store(true)
+				case !errors.Is(err, store.ErrNotFound):
+					log.Printf("subscription: process queued publication for user %d: %v", userID, err)
+				}
+			}
+		}()
+	}
 	for _, userID := range users {
 		if ctx.Err() != nil {
 			break
 		}
-		lock := s.publishLock(userID)
-		lock.Lock()
-		err := s.processNextSubscriptionJobLocked(ctx, userID)
-		lock.Unlock()
-		switch {
-		case err == nil:
-			processed = true
-		case !errors.Is(err, store.ErrNotFound):
-			log.Printf("subscription: process queued publication for user %d: %v", userID, err)
+		select {
+		case jobs <- userID:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	return processed
+	close(jobs)
+	wg.Wait()
+	return processed.Load()
+}
+
+// publishPendingUsersPool 用有界 worker 池并行发布在内存队列中的用户（每个 worker
+// 复用发布锁保证同用户互斥；背景重发布允许按 source_sha256 跳过无变化用户）。
+func (s *Server) publishPendingUsersPool(ctx context.Context, queued map[int64]string) {
+	if len(queued) == 0 {
+		return
+	}
+	ids := make([]int64, 0, len(queued))
+	for userID := range queued {
+		ids = append(ids, userID)
+	}
+	workerCount := regeneratorWorkers
+	if len(ids) < workerCount {
+		workerCount = len(ids)
+	}
+	jobs := make(chan int64)
+	var wg sync.WaitGroup
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for userID := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				publishCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				err := s.publishPendingUserMode(publishCtx, userID, true)
+				cancel()
+				if err != nil {
+					log.Printf("subscription: regenerate user %d: %v", userID, err)
+				}
+			}
+		}()
+	}
+	for _, userID := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case jobs <- userID:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 func (s *Server) processNextSubscriptionJobLocked(ctx context.Context, userID int64) error {
@@ -232,6 +329,12 @@ func (s *Server) clearPendingPublication(userID int64, version uint64) bool {
 // publishPendingUser 使后台任务与订阅请求共用同一用户发布锁；读取待更新版本必须
 // 在锁内完成，防止后台已经发布后请求重复编译。发布中再次入队则继续生成新版本。
 func (s *Server) publishPendingUser(ctx context.Context, userID int64) error {
+	return s.publishPendingUserMode(ctx, userID, true)
+}
+
+// publishPendingUserMode 是 publishPendingUser 的实现；需要更新待发布版本时，
+// 允许按 source_sha256 跳过无变化用户（显式手动刷新与发布任务始终强制）。
+func (s *Server) publishPendingUserMode(ctx context.Context, userID int64, allowSkip bool) error {
 	if s.pendingPublication(userID).version == 0 {
 		return nil
 	}
@@ -247,7 +350,8 @@ func (s *Server) publishPendingUser(ctx context.Context, userID int64) error {
 		if baseURL == "" {
 			baseURL = s.currentBaseURL()
 		}
-		_, err := s.publishUserLocked(ctx, userID, baseURL)
+		skipAllowed := allowSkip && !job.force
+		_, err := s.publishUserLockedMode(ctx, userID, baseURL, skipAllowed)
 		if err != nil {
 			if s.observer != nil {
 				s.observer.NotifyUserPublished(userID, err)

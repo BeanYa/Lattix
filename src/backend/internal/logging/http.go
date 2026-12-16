@@ -2,6 +2,8 @@ package logging
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -152,7 +154,7 @@ func buildRequestEntry(r *http.Request, recorder *responseRecorder, started time
 	if errorSummary == "" && rpcCode != "" && rpcCode != shared.CodeOK && rpcCode != shared.CodeAccepted {
 		errorSummary = safeMessage
 	} else if errorSummary == "" && status >= 400 {
-		errorSummary = responseError(recorder.capture)
+		errorSummary = responseError(recorder.decodedCapture())
 	}
 	entry := RequestEntry{
 		Timestamp:           time.Now().UTC(),
@@ -342,6 +344,25 @@ func safeValue(name, value string) string {
 		return "[REDACTED]"
 	}
 	return truncate(value, maxParameterValue)
+}
+
+// decodedCapture 返回用于错误摘要采样的响应体：若响应经 gzip 压缩，先解压
+// （最多 maxCapturedResponse 字节），避免请求日志记录到压缩二进制垃圾。
+func (w *responseRecorder) decodedCapture() []byte {
+	data := w.capture
+	if len(data) == 0 || !strings.EqualFold(w.Header().Get("Content-Encoding"), "gzip") {
+		return data
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return data
+	}
+	defer reader.Close()
+	decoded, _ := io.ReadAll(io.LimitReader(reader, maxCapturedResponse))
+	if len(decoded) > 0 {
+		return decoded
+	}
+	return data
 }
 
 func responseError(data []byte) string {
