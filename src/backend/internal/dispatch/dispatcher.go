@@ -530,37 +530,25 @@ func (d *Dispatcher) send(ctx context.Context, serverID int64, env shared.Envelo
 		isBusinessCommand(env) {
 		return ErrPanelNotActive
 	}
-	// 发送端大帧判定与连接协商一致：支持 frame_chunk_v1 的连接按 16MiB 硬上限
-	// （超过 512KiB 由 WS 层分片），未声明能力的旧版连接维持 1MiB 上限。
+	// 发送端预检只做与连接状态无关的 16MiB 协议硬上限（超过即永久超限）；
+	// 1MiB 旧版上限必须由在线且非 draining 的 Hub.Send 确认对端不支持
+	// frame_chunk_v1 后才能判定为 ErrFrameTooLarge，避免把离线/重连握手未完成/
+	// draining 误判成旧版连接而永久杀掉本可在重连后分片下发的大命令。
 	// 仅当 Data 已超过普通小帧量级时才序列化精确计量，正常小消息零额外开销。
 	if len(env.Data) > dispatchFrameCheckThreshold {
 		payload, err := json.Marshal(env)
 		if err != nil {
 			return fmt.Errorf("dispatch: encode outbound envelope type=%s: %w", env.Type, err)
 		}
-		limit := dispatchFrameLimit(d.req, serverID)
-		if len(payload) > limit {
-			return ws.FrameTooLargeError(len(payload), limit)
+		if len(payload) > shared.MaxChunkedMessageBytes {
+			return ws.FrameTooLargeError(len(payload), shared.MaxChunkedMessageBytes)
 		}
 	}
 	return d.req.Send(ctx, serverID, env)
 }
 
-// dispatchFrameCheckThreshold 是触发精确帧体积校验的 data 阈值（远小于 1MiB 上限）。
+// dispatchFrameCheckThreshold 是触发精确帧体积校验的 data 阈值（远小于 16MiB 硬上限）。
 const dispatchFrameCheckThreshold = 256 << 10
-
-// frameChunkCapabilityProvider 由支持能力协商的 Requester（ws.Hub）实现。
-type frameChunkCapabilityProvider interface {
-	SupportsFrameChunk(serverID int64) bool
-}
-
-// dispatchFrameLimit 返回目标连接协商后的单帧上限（未协商分片时为 1MiB）。
-func dispatchFrameLimit(req ws.AgentRequester, serverID int64) int {
-	if provider, ok := req.(frameChunkCapabilityProvider); ok && provider.SupportsFrameChunk(serverID) {
-		return shared.MaxChunkedMessageBytes
-	}
-	return ws.MaxMessageBytes
-}
 
 // panelLifecycleSnapshot 读取面板生命周期快照；未注入时视为 active（测试直调场景）。
 func (d *Dispatcher) panelLifecycleSnapshot() shared.PanelLifecycleSnapshot {

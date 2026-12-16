@@ -392,3 +392,85 @@ func TestChunkAssemblerConcurrentAssembliesRace(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkAssemblerTotalBufferLimit(t *testing.T) {
+	payload := testChunkPayload(t, FrameChunkSize+1024) // 2 chunks
+	chunks, err := EncodeFrameChunks(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultChunkAssemblerOptions()
+	if opts.MaxBufferedBytes != MaxBufferedChunkBytes {
+		t.Fatalf("default MaxBufferedBytes = %d, want %d", opts.MaxBufferedBytes, MaxBufferedChunkBytes)
+	}
+	opts.MaxBufferedBytes = 300 << 10 // 仅够容纳一条 ~256KiB 消息
+	assembler := NewChunkAssembler(opts)
+	if _, complete, err := assembler.Accept(chunks[0]); err != nil || complete {
+		t.Fatalf("first accept complete=%v err=%v", complete, err)
+	}
+	// 第二条未完成消息的声明总字节超过单连接总缓冲上限：拒绝且不污染计数。
+	other, err := EncodeFrameChunks(testChunkPayload(t, FrameChunkSize+2048))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := assembler.Accept(other[0]); !errors.Is(err, ErrChunkBufferLimit) {
+		t.Fatalf("buffer limit error = %v, want ErrChunkBufferLimit", err)
+	}
+	if messages, buffered := assembler.Pending(); messages != 1 || buffered == 0 {
+		t.Fatalf("pending after buffer-limit rejection = %d/%d, want 1 positive", messages, buffered)
+	}
+	// 第一条完成后释放预留额度，后续新消息可以继续接收。
+	if _, complete, err := assembler.Accept(chunks[1]); err != nil || !complete {
+		t.Fatalf("finish first message complete=%v err=%v", complete, err)
+	}
+	if _, _, err := assembler.Accept(other[0]); err != nil {
+		t.Fatalf("accept after buffer freed: %v", err)
+	}
+	assembler.Reset()
+	if messages, buffered := assembler.Pending(); messages != 0 || buffered != 0 {
+		t.Fatalf("pending after Reset = %d/%d", messages, buffered)
+	}
+	if _, _, err := assembler.Accept(other[0]); err != nil {
+		t.Fatalf("accept after Reset: %v", err)
+	}
+}
+
+func TestDecodeFrameChunkWithDataSingleDecodePath(t *testing.T) {
+	payload := testChunkPayload(t, 2*FrameChunkSize+17)
+	chunks, err := EncodeFrameChunks(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assembler := NewChunkAssembler(DefaultChunkAssemblerOptions())
+	var assembled []byte
+	for i, chunk := range chunks {
+		raw := mustMarshalChunk(t, chunk)
+		decodedChunk, decodedData, err := DecodeFrameChunkWithData(raw)
+		if err != nil {
+			t.Fatalf("DecodeFrameChunkWithData[%d]: %v", i, err)
+		}
+		wantData, err := base64.StdEncoding.DecodeString(chunk.Data)
+		if err != nil || !bytes.Equal(decodedData, wantData) {
+			t.Fatalf("decoded data mismatch at %d: err=%v", i, err)
+		}
+		out, complete, err := assembler.AcceptDecoded(decodedChunk, decodedData)
+		if err != nil {
+			t.Fatalf("AcceptDecoded[%d]: %v", i, err)
+		}
+		if complete {
+			assembled = out
+		}
+	}
+	if !bytes.Equal(assembled, payload) {
+		t.Fatalf("reassembled payload mismatch")
+	}
+	bad := chunks[0]
+	bad.Data = "***"
+	if _, _, err := DecodeFrameChunkWithData(mustMarshalChunk(t, bad)); !errors.Is(err, ErrChunkInvalid) {
+		t.Fatalf("bad base64 error = %v, want ErrChunkInvalid", err)
+	}
+	// AcceptDecoded 仍校验解码后长度上限。
+	if _, _, err := assembler.AcceptDecoded(chunks[0], make([]byte, FrameChunkSize+1)); !errors.Is(err, ErrChunkInvalid) {
+		t.Fatalf("oversized decoded data error = %v, want ErrChunkInvalid", err)
+	}
+}

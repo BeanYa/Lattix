@@ -38,6 +38,9 @@ const (
 	MaxFrameChunks = 128
 	// MaxConcurrentChunkMessages 是单连接同时进行中的重组消息上限。
 	MaxConcurrentChunkMessages = 8
+	// MaxBufferedChunkBytes 是单连接全部未完成重组消息声明的总字节上限（32 MiB），
+	// 防止 8 条 16 MiB 消息并发重组造成 128 MiB 内存放大。
+	MaxBufferedChunkBytes = 32 << 20
 	// ChunkAssemblyTimeout 是单条未完成重组消息的存活上限（30s）。
 	ChunkAssemblyTimeout = 30 * time.Second
 	// ChunkGCInterval 是连接级重组器定时清理过期缓冲的默认周期。
@@ -50,6 +53,7 @@ var (
 	ErrChunkTooLarge          = errors.New("shared: chunked frame exceeds maximum message size")
 	ErrChunkTooMany           = errors.New("shared: frame chunk count exceeds limit")
 	ErrChunkTooManyConcurrent = errors.New("shared: too many concurrent chunked messages")
+	ErrChunkBufferLimit       = errors.New("shared: chunk assembler buffer limit exceeded")
 	ErrChunkDuplicate         = errors.New("shared: duplicate frame chunk")
 	ErrChunkOutOfOrder        = errors.New("shared: frame chunk out of order")
 	ErrChunkMetadataMismatch  = errors.New("shared: frame chunk metadata mismatch")
@@ -126,8 +130,8 @@ type FrameChunk struct {
 	Data       string `json:"data"`
 }
 
-// Validate 校验分片信封的结构、序号、体积与 base64 载荷。
-func (c FrameChunk) Validate() error {
+// validateFrameChunkFields 校验分片信封的结构字段（不解码 base64 载荷）。
+func validateFrameChunkFields(c FrameChunk) error {
 	if c.Type != TypeFrameChunk {
 		return fmt.Errorf("%w: type must be %q", ErrChunkInvalid, TypeFrameChunk)
 	}
@@ -150,14 +154,31 @@ func (c FrameChunk) Validate() error {
 	if err != nil || len(rawSHA) != sha256.Size {
 		return fmt.Errorf("%w: invalid sha256", ErrChunkInvalid)
 	}
-	raw, err := base64.StdEncoding.DecodeString(c.Data)
-	if err != nil {
-		return fmt.Errorf("%w: invalid base64 data: %v", ErrChunkInvalid, err)
-	}
-	if len(raw) == 0 || len(raw) > FrameChunkSize {
-		return fmt.Errorf("%w: chunk data length %d out of range", ErrChunkInvalid, len(raw))
-	}
 	return nil
+}
+
+// decodeFrameChunkData 解码并校验单个分片的 base64 原始字节载荷（唯一解码点）。
+func decodeFrameChunkData(data string, maxChunkBytes int) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid base64 data: %v", ErrChunkInvalid, err)
+	}
+	if maxChunkBytes <= 0 || maxChunkBytes > FrameChunkSize {
+		maxChunkBytes = FrameChunkSize
+	}
+	if len(raw) == 0 || len(raw) > maxChunkBytes {
+		return nil, fmt.Errorf("%w: chunk data length %d out of range", ErrChunkInvalid, len(raw))
+	}
+	return raw, nil
+}
+
+// Validate 校验分片信封的结构、序号、体积与 base64 载荷（单次解码）。
+func (c FrameChunk) Validate() error {
+	if err := validateFrameChunkFields(c); err != nil {
+		return err
+	}
+	_, err := decodeFrameChunkData(c.Data, FrameChunkSize)
+	return err
 }
 
 // IsFrameChunk 报告原始 WS 文本帧是否为分片帧信封。
@@ -171,18 +192,30 @@ func IsFrameChunk(raw []byte) bool {
 	return probe.Type == TypeFrameChunk
 }
 
-// DecodeFrameChunk 解析并校验一条分片帧。
+// DecodeFrameChunk 解析并校验一条分片帧（单次 base64 解码）。
 func DecodeFrameChunk(raw []byte) (FrameChunk, error) {
+	chunk, _, err := DecodeFrameChunkWithData(raw)
+	return chunk, err
+}
+
+// DecodeFrameChunkWithData 解析一条分片帧并同时返回已解码的原始字节。
+// 网络收包路径使用本函数 + AcceptDecoded，避免 DecodeFrameChunk/Validate/Accept
+// 对同一分片重复做三次 base64 解码。
+func DecodeFrameChunkWithData(raw []byte) (FrameChunk, []byte, error) {
 	var chunk FrameChunk
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&chunk); err != nil {
-		return FrameChunk{}, fmt.Errorf("%w: decode: %v", ErrChunkInvalid, err)
+		return FrameChunk{}, nil, fmt.Errorf("%w: decode: %v", ErrChunkInvalid, err)
 	}
-	if err := chunk.Validate(); err != nil {
-		return FrameChunk{}, err
+	if err := validateFrameChunkFields(chunk); err != nil {
+		return FrameChunk{}, nil, err
 	}
-	return chunk, nil
+	data, err := decodeFrameChunkData(chunk.Data, FrameChunkSize)
+	if err != nil {
+		return FrameChunk{}, nil, err
+	}
+	return chunk, data, nil
 }
 
 // EncodeFrameChunks 将原始消息字节切分为分片帧列表（<= FrameChunkSize 原始字节/片）。
@@ -223,22 +256,24 @@ func EncodeFrameChunks(payload []byte) ([]FrameChunk, error) {
 
 // ChunkAssemblerOptions 配置 ChunkAssembler；零值字段回退到协议默认值。
 type ChunkAssemblerOptions struct {
-	MaxMessageBytes int
-	MaxChunks       int
-	MaxConcurrent   int
-	MaxChunkBytes   int
-	Timeout         time.Duration
-	Now             func() time.Time
+	MaxMessageBytes  int
+	MaxChunks        int
+	MaxConcurrent    int
+	MaxChunkBytes    int
+	MaxBufferedBytes int
+	Timeout          time.Duration
+	Now              func() time.Time
 }
 
 // DefaultChunkAssemblerOptions 返回协议默认的重组器限额。
 func DefaultChunkAssemblerOptions() ChunkAssemblerOptions {
 	return ChunkAssemblerOptions{
-		MaxMessageBytes: MaxChunkedMessageBytes,
-		MaxChunks:       MaxFrameChunks,
-		MaxConcurrent:   MaxConcurrentChunkMessages,
-		MaxChunkBytes:   FrameChunkSize,
-		Timeout:         ChunkAssemblyTimeout,
+		MaxMessageBytes:  MaxChunkedMessageBytes,
+		MaxChunks:        MaxFrameChunks,
+		MaxConcurrent:    MaxConcurrentChunkMessages,
+		MaxChunkBytes:    FrameChunkSize,
+		MaxBufferedBytes: MaxBufferedChunkBytes,
+		Timeout:          ChunkAssemblyTimeout,
 	}
 }
 
@@ -255,6 +290,9 @@ func (o ChunkAssemblerOptions) withDefaults() ChunkAssemblerOptions {
 	if o.MaxChunkBytes <= 0 || o.MaxChunkBytes > FrameChunkSize {
 		o.MaxChunkBytes = FrameChunkSize
 	}
+	if o.MaxBufferedBytes <= 0 || o.MaxBufferedBytes > MaxBufferedChunkBytes {
+		o.MaxBufferedBytes = MaxBufferedChunkBytes
+	}
 	if o.Timeout <= 0 {
 		o.Timeout = ChunkAssemblyTimeout
 	}
@@ -264,10 +302,11 @@ func (o ChunkAssemblerOptions) withDefaults() ChunkAssemblerOptions {
 // ChunkAssembler 是单连接使用的大帧分片重组器：线程安全、有界内存、带超时 GC。
 // 每个连接独立持有一个实例，断连时调用 Reset 立即释放全部未完成缓冲。
 type ChunkAssembler struct {
-	mu      sync.Mutex
-	opts    ChunkAssemblerOptions
-	pending map[string]*chunkAssembly
-	bytes   int // 所有未完成重组已缓存的原始字节总量
+	mu       sync.Mutex
+	opts     ChunkAssemblerOptions
+	pending  map[string]*chunkAssembly
+	bytes    int // 所有未完成重组已缓存的原始字节总量
+	reserved int // 所有未完成重组已声明的 total_bytes 预留总量
 }
 
 type chunkAssembly struct {
@@ -297,25 +336,38 @@ func (a *ChunkAssembler) now() time.Time {
 
 // Accept 接收一条分片；收齐时返回重组后的原始字节与 complete=true。
 // 任何协议违规都会丢弃对应的未完成重组缓冲（防止损坏缓冲长期占用内存）。
+// base64 载荷只在本方法内解码一次。
 func (a *ChunkAssembler) Accept(chunk FrameChunk) (assembled []byte, complete bool, err error) {
 	if a == nil {
 		return nil, false, fmt.Errorf("%w: assembler is nil", ErrChunkInvalid)
 	}
-	if err := chunk.Validate(); err != nil {
+	if err := validateFrameChunkFields(chunk); err != nil {
 		return nil, false, err
+	}
+	raw, err := decodeFrameChunkData(chunk.Data, a.opts.MaxChunkBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	return a.AcceptDecoded(chunk, raw)
+}
+
+// AcceptDecoded 接收一条已解码的分片载荷（网络路径配合 DecodeFrameChunkWithData
+// 使用，整条收包链路仅做一次 base64 解码）。
+func (a *ChunkAssembler) AcceptDecoded(chunk FrameChunk, raw []byte) (assembled []byte, complete bool, err error) {
+	if a == nil {
+		return nil, false, fmt.Errorf("%w: assembler is nil", ErrChunkInvalid)
+	}
+	if err := validateFrameChunkFields(chunk); err != nil {
+		return nil, false, err
+	}
+	if len(raw) == 0 || len(raw) > a.opts.MaxChunkBytes {
+		return nil, false, fmt.Errorf("%w: chunk data length %d out of range", ErrChunkInvalid, len(raw))
 	}
 	if chunk.Total > a.opts.MaxChunks {
 		return nil, false, fmt.Errorf("%w: %d chunks > %d chunks", ErrChunkTooMany, chunk.Total, a.opts.MaxChunks)
 	}
 	if chunk.TotalBytes > a.opts.MaxMessageBytes {
 		return nil, false, fmt.Errorf("%w: %d bytes > %d bytes", ErrChunkTooLarge, chunk.TotalBytes, a.opts.MaxMessageBytes)
-	}
-	raw, err := base64.StdEncoding.DecodeString(chunk.Data)
-	if err != nil {
-		return nil, false, fmt.Errorf("%w: invalid base64 data: %v", ErrChunkInvalid, err)
-	}
-	if len(raw) == 0 || len(raw) > a.opts.MaxChunkBytes {
-		return nil, false, fmt.Errorf("%w: chunk data length %d out of range", ErrChunkInvalid, len(raw))
 	}
 
 	a.mu.Lock()
@@ -331,6 +383,10 @@ func (a *ChunkAssembler) Accept(chunk FrameChunk) (assembled []byte, complete bo
 		if chunk.Index != 0 {
 			return nil, false, fmt.Errorf("%w: first chunk index %d, want 0", ErrChunkOutOfOrder, chunk.Index)
 		}
+		if a.reserved+chunk.TotalBytes > a.opts.MaxBufferedBytes {
+			return nil, false, fmt.Errorf("%w: reserved %d bytes + %d bytes > %d bytes",
+				ErrChunkBufferLimit, a.reserved, chunk.TotalBytes, a.opts.MaxBufferedBytes)
+		}
 		assembly = &chunkAssembly{
 			chunkID:    chunk.ChunkID,
 			total:      chunk.Total,
@@ -341,33 +397,29 @@ func (a *ChunkAssembler) Accept(chunk FrameChunk) (assembled []byte, complete bo
 			createdAt: now,
 		}
 		a.pending[chunk.ChunkID] = assembly
+		a.reserved += assembly.totalBytes
 	} else {
 		if assembly.total != chunk.Total || assembly.totalBytes != chunk.TotalBytes ||
 			assembly.sha256 != strings.ToLower(chunk.SHA256) {
-			delete(a.pending, chunk.ChunkID)
-			a.bytes -= len(assembly.data)
+			a.dropLocked(chunk.ChunkID, assembly)
 			return nil, false, fmt.Errorf("%w: chunk metadata differs from first chunk", ErrChunkMetadataMismatch)
 		}
 		if chunk.Index < assembly.nextIndex {
-			delete(a.pending, chunk.ChunkID)
-			a.bytes -= len(assembly.data)
+			a.dropLocked(chunk.ChunkID, assembly)
 			return nil, false, fmt.Errorf("%w: index %d already received", ErrChunkDuplicate, chunk.Index)
 		}
 		if chunk.Index > assembly.nextIndex {
-			delete(a.pending, chunk.ChunkID)
-			a.bytes -= len(assembly.data)
+			a.dropLocked(chunk.ChunkID, assembly)
 			return nil, false, fmt.Errorf("%w: index %d, want %d", ErrChunkOutOfOrder, chunk.Index, assembly.nextIndex)
 		}
 	}
 
 	if assembly.nextIndex+1 > assembly.total {
-		delete(a.pending, chunk.ChunkID)
-		a.bytes -= len(assembly.data)
+		a.dropLocked(chunk.ChunkID, assembly)
 		return nil, false, fmt.Errorf("%w: too many chunks received", ErrChunkSizeMismatch)
 	}
 	if len(assembly.data)+len(raw) > assembly.totalBytes {
-		delete(a.pending, chunk.ChunkID)
-		a.bytes -= len(assembly.data)
+		a.dropLocked(chunk.ChunkID, assembly)
 		return nil, false, fmt.Errorf("%w: reassembled bytes exceed total_bytes %d", ErrChunkSizeMismatch, assembly.totalBytes)
 	}
 	assembly.data = append(assembly.data, raw...)
@@ -377,8 +429,7 @@ func (a *ChunkAssembler) Accept(chunk FrameChunk) (assembled []byte, complete bo
 	if assembly.nextIndex < assembly.total {
 		return nil, false, nil
 	}
-	delete(a.pending, chunk.ChunkID)
-	a.bytes -= len(assembly.data)
+	a.dropLocked(chunk.ChunkID, assembly)
 	if len(assembly.data) != assembly.totalBytes {
 		return nil, false, fmt.Errorf("%w: got %d bytes, want %d bytes", ErrChunkSizeMismatch, len(assembly.data), assembly.totalBytes)
 	}
@@ -389,6 +440,21 @@ func (a *ChunkAssembler) Accept(chunk FrameChunk) (assembled []byte, complete bo
 	out := make([]byte, len(assembly.data))
 	copy(out, assembly.data)
 	return out, true, nil
+}
+
+func (a *ChunkAssembler) dropLocked(id string, assembly *chunkAssembly) {
+	if assembly == nil {
+		return
+	}
+	delete(a.pending, id)
+	a.bytes -= len(assembly.data)
+	a.reserved -= assembly.totalBytes
+	if a.bytes < 0 {
+		a.bytes = 0
+	}
+	if a.reserved < 0 {
+		a.reserved = 0
+	}
 }
 
 // GCExpired 清理超过 Timeout 未完成的缓冲，返回清理条数。
@@ -410,8 +476,7 @@ func (a *ChunkAssembler) gcExpiredLocked(now time.Time) int {
 		if now.Sub(assembly.createdAt) < a.opts.Timeout {
 			continue
 		}
-		a.bytes -= len(assembly.data)
-		delete(a.pending, id)
+		a.dropLocked(id, assembly)
 		removed++
 	}
 	if a.bytes < 0 {
@@ -428,6 +493,7 @@ func (a *ChunkAssembler) Reset() {
 	a.mu.Lock()
 	a.pending = make(map[string]*chunkAssembly)
 	a.bytes = 0
+	a.reserved = 0
 	a.mu.Unlock()
 }
 

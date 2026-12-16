@@ -530,33 +530,33 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	}
 	defer conn.Close()
 	peerCapabilities := responseCapabilities(response)
-	allowChunk := peerCapabilities.SupportsFrameChunk()
-	var assembler *shared.ChunkAssembler
-	if allowChunk {
+	// 发送端严格按对端响应头声明决定是否分片；接收端始终具备 ChunkAssembler，
+	// 即使反向代理单向剥离了响应能力头，Panel 发来的合法 frame.chunk（每片约
+	// 350KiB < 1MiB 读上限）仍可被安全重组，避免断连死循环。
+	if peerCapabilities.SupportsFrameChunk() {
 		conn.SetReadLimit(shared.MaxChunkedMessageBytes)
-		assembler = shared.NewChunkAssembler(agentChunkAssemblerOptions)
 	} else {
 		conn.SetReadLimit(maxWSMessageBytes)
 	}
 	done := make(chan struct{})
 	defer close(done)
 	sc := &safeConn{conn: conn, peerCapabilities: peerCapabilities}
-	if assembler != nil {
-		defer assembler.Reset()
-		go func() {
-			defer recoverGoroutine("chunk gc")
-			ticker := time.NewTicker(agentChunkGCInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					assembler.GCExpired()
-				case <-done:
-					return
-				}
+	assembler := shared.NewChunkAssembler(agentChunkAssemblerOptions)
+	allowChunk := true
+	defer assembler.Reset()
+	go func() {
+		defer recoverGoroutine("chunk gc")
+		ticker := time.NewTicker(agentChunkGCInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				assembler.GCExpired()
+			case <-done:
+				return
 			}
-		}()
-	}
+		}
+	}()
 
 	// 独立的 liveness Ping 负责保活；latency Ping 只在 active 生命周期采样。
 	conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
@@ -800,9 +800,11 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 }
 
 // readChunkedEnvelope 读取下一条完整业务信封：普通文本帧保持原有解码语义；
-// 分片帧（仅对端协商 frame_chunk_v1 后允许）经 ChunkAssembler 重组并校验
-// 总字节与 sha256 后返回原始 JSON，上层 handle 完全无感。
+// 分片帧经连接自带的 ChunkAssembler 重组并校验总字节与 sha256 后返回原始 JSON，
+// 上层 handle 完全无感。接收端不依赖对端能力头（allowChunk 仅保留签名兼容），
+// 避免反向代理单向剥离响应头导致合法分片被拒绝；安全护栏完全由 assembler 承担。
 func readChunkedEnvelope(conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, target *shared.Envelope) error {
+	_ = allowChunk
 	for {
 		messageType, data, err := conn.ReadMessage()
 		if err != nil {
@@ -812,14 +814,14 @@ func readChunkedEnvelope(conn *websocket.Conn, assembler *shared.ChunkAssembler,
 			return errors.New("message must be a JSON text frame")
 		}
 		if shared.IsFrameChunk(data) {
-			if !allowChunk || assembler == nil {
-				return errors.New("frame.chunk received without negotiated frame_chunk_v1 capability")
+			if assembler == nil {
+				return errors.New("frame.chunk received without chunk assembler")
 			}
-			chunk, err := shared.DecodeFrameChunk(data)
+			chunk, chunkData, err := shared.DecodeFrameChunkWithData(data)
 			if err != nil {
 				return err
 			}
-			assembled, complete, err := assembler.Accept(chunk)
+			assembled, complete, err := assembler.AcceptDecoded(chunk, chunkData)
 			if err != nil {
 				return err
 			}

@@ -52,7 +52,11 @@ func TestTelemetryAggregatorCoalescesManyServersIntoOneBatch(t *testing.T) {
 	agg := NewTelemetryAggregator(TelemetryAggregatorOptions{
 		Persist: func(ctx context.Context, batch store.TelemetryBatch) error {
 			persistCalls.Add(1)
-			batchServers.Add(int64(len(batch.Traffic)))
+			seen := make(map[int64]struct{}, serverCount)
+			for _, entry := range batch.Traffic {
+				seen[entry.ServerID] = struct{}{}
+			}
+			batchServers.Add(int64(len(seen)))
 			return st.ApplyTelemetryBatch(ctx, batch)
 		},
 		OnMetricsCommitted: func(_ context.Context, serverID int64) {
@@ -711,5 +715,299 @@ func TestDispatcherLargeApplyNodeUsesNegotiatedChunkLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTelemetryAggregatorPreservesCounterResetBoundaries(t *testing.T) {
+	type frame struct{ up, down int64 }
+	cases := []struct {
+		name             string
+		frames           []frame
+		wantUp, wantDown int64
+	}{
+		{name: "200→50→250", frames: []frame{{200, 0}, {50, 0}, {250, 0}}, wantUp: 450},
+		{name: "200→50→200", frames: []frame{{200, 0}, {50, 0}, {200, 0}}, wantUp: 400},
+		{name: "monotonic 100→250→300", frames: []frame{{100, 0}, {250, 0}, {300, 0}}, wantUp: 300},
+		{name: "100→250→200", frames: []frame{{100, 0}, {250, 0}, {200, 0}}, wantUp: 450},
+		{name: "multiple resets 200→50→250→50→200", frames: []frame{{200, 0}, {50, 0}, {250, 0}, {50, 0}, {200, 0}}, wantUp: 650},
+		{name: "up rollback down monotonic", frames: []frame{{200, 10}, {50, 20}, {250, 30}}, wantUp: 450, wantDown: 30},
+		{name: "down rollback while up increases", frames: []frame{{200, 20}, {250, 10}, {300, 30}}, wantUp: 300, wantDown: 50},
+		{name: "up equal down rollback", frames: []frame{{100, 50}, {100, 20}, {100, 40}}, wantUp: 100, wantDown: 90},
+		{name: "both rollback", frames: []frame{{200, 100}, {50, 10}, {80, 40}}, wantUp: 280, wantDown: 140},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			serverID := createAggregatorTestServers(t, st, 1)[0]
+			agg := NewTelemetryAggregator(TelemetryAggregatorOptions{Persist: st.ApplyTelemetryBatch})
+			base := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+			for i, f := range tc.frames {
+				if err := agg.Ingest(TelemetrySnapshot{
+					ServerID: serverID, InstanceID: "inst",
+					Counters:  []store.TrafficCounterSnapshot{{User: "reset-u", Up: f.up, Down: f.down}},
+					SampledAt: base.Add(time.Duration(i) * time.Second),
+				}); err != nil {
+					t.Fatalf("Ingest frame %d: %v", i, err)
+				}
+			}
+			if err := agg.Flush(ctx); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			total, err := st.UserTraffic(ctx, "reset-u")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if total.Up != tc.wantUp || total.Down != tc.wantDown {
+				t.Fatalf("traffic = %d/%d, want %d/%d (frames=%+v)", total.Up, total.Down, tc.wantUp, tc.wantDown, tc.frames)
+			}
+		})
+	}
+}
+
+func TestTelemetryAggregatorResetBoundaryWithExistingDBCursor(t *testing.T) {
+	cases := []struct {
+		name      string
+		cursor    int64
+		wantTotal int64
+	}{
+		{name: "DB cursor 200 then batch 50→250", cursor: 200, wantTotal: 450},
+		{name: "DB cursor 30 then batch 50→250", cursor: 30, wantTotal: 250},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			serverID := createAggregatorTestServers(t, st, 1)[0]
+			base := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+			if err := st.ApplyTrafficSnapshot(ctx, serverID, "inst",
+				[]store.TrafficCounterSnapshot{{User: "cursor-u", Up: tc.cursor, Down: tc.cursor}},
+				base); err != nil {
+				t.Fatalf("seed cursor: %v", err)
+			}
+			agg := NewTelemetryAggregator(TelemetryAggregatorOptions{Persist: st.ApplyTelemetryBatch})
+			for i, value := range []int64{50, 250} {
+				if err := agg.Ingest(TelemetrySnapshot{
+					ServerID: serverID, InstanceID: "inst",
+					Counters:  []store.TrafficCounterSnapshot{{User: "cursor-u", Up: value, Down: value}},
+					SampledAt: base.Add(time.Duration(i+1) * time.Second),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := agg.Flush(ctx); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			total, err := st.UserTraffic(ctx, "cursor-u")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if total.Up != tc.wantTotal || total.Down != tc.wantTotal {
+				t.Fatalf("traffic = %d/%d, want %d/%d", total.Up, total.Down, tc.wantTotal, tc.wantTotal)
+			}
+		})
+	}
+}
+
+func TestTelemetryAggregatorMergeBackPreservesResetBoundary(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID := createAggregatorTestServers(t, st, 1)[0]
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var attempts atomic.Int64
+	base := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	agg := NewTelemetryAggregator(TelemetryAggregatorOptions{
+		Persist: func(ctx context.Context, batch store.TelemetryBatch) error {
+			if attempts.Add(1) == 1 {
+				close(entered)
+				<-release
+				return errors.New("SQLITE_BUSY: simulated failure")
+			}
+			return st.ApplyTelemetryBatch(ctx, batch)
+		},
+	})
+	if err := agg.Ingest(TelemetrySnapshot{
+		ServerID: serverID, InstanceID: "inst",
+		Counters:  []store.TrafficCounterSnapshot{{User: "merge-reset-u", Up: 200, Down: 20}},
+		SampledAt: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- agg.Flush(ctx) }()
+	<-entered
+	// 首次刷盘阻塞期间，新到 50（回退）与 250（回涨）写入新的脏缓冲；
+	// 失败回滚合并必须保留回退边界，不能把 [200] 与 [50,250] 压成 [200,250]。
+	for i, value := range []int64{50, 250} {
+		if err := agg.Ingest(TelemetrySnapshot{
+			ServerID: serverID, InstanceID: "inst",
+			Counters:  []store.TrafficCounterSnapshot{{User: "merge-reset-u", Up: value, Down: value / 10}},
+			SampledAt: base.Add(time.Duration(i+1) * time.Second),
+		}); err != nil {
+			t.Fatalf("Ingest while flush in flight: %v", err)
+		}
+	}
+	close(release)
+	if err := <-flushErr; err == nil {
+		t.Fatal("first Flush succeeded despite simulated failure")
+	}
+	if err := agg.Flush(ctx); err != nil {
+		t.Fatalf("retry Flush: %v", err)
+	}
+	total, err := st.UserTraffic(ctx, "merge-reset-u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 逐帧语义：200/20 → 50/5（两维均回退，按新值计 50/5）→ 250/25（增量 200/20）
+	// 合计 Up=450 Down=45；旧实现压缩为 [200,250] 只得 250/25。
+	if total.Up != 450 || total.Down != 45 {
+		t.Fatalf("traffic after mergeBack retry = %d/%d, want 450/45", total.Up, total.Down)
+	}
+}
+
+func TestTelemetryAggregatorFreezeSegmentKeepsSampledAtAcrossDayBoundary(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID := createAggregatorTestServers(t, st, 1)[0]
+	_, location := st.TrafficLocation(ctx)
+	oldDay := time.Date(2026, 8, 5, 15, 59, 58, 0, time.UTC) // 2026-08-05 23:59:58 Asia/Shanghai
+	newDay := time.Date(2026, 8, 5, 16, 0, 1, 0, time.UTC)   // 2026-08-06 00:00:01 Asia/Shanghai
+	agg := NewTelemetryAggregator(TelemetryAggregatorOptions{Persist: st.ApplyTelemetryBatch})
+	frames := []struct {
+		at       time.Time
+		up, down int64
+	}{
+		{oldDay, 200, 20},
+		{newDay, 50, 5},                  // 跨日回退：旧的 200/20 冻结在旧日期
+		{newDay.Add(time.Second), 80, 8}, // 新日期内回涨：50/5 重置段保留对应新日期
+	}
+	for i, frame := range frames {
+		if err := agg.Ingest(TelemetrySnapshot{
+			ServerID: serverID, InstanceID: "inst",
+			Counters:  []store.TrafficCounterSnapshot{{User: "midnight-u", Up: frame.up, Down: frame.down}},
+			SampledAt: frame.at,
+		}); err != nil {
+			t.Fatalf("Ingest frame %d: %v", i, err)
+		}
+	}
+	if err := agg.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	points, err := st.TrafficStatSeries(ctx, "user", 0, "midnight-u", "day",
+		time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC), time.Date(2026, 8, 9, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDate := map[string]store.TrafficStatPoint{}
+	for _, point := range points {
+		byDate[time.Unix(point.TS, 0).In(location).Format("2006-01-02")] = point
+	}
+	gotOld, okOld := byDate["2026-08-05"]
+	gotNew, okNew := byDate["2026-08-06"]
+	if !okOld || !okNew || len(byDate) != 2 {
+		t.Fatalf("daily buckets = %+v, want 2 dates 2026-08-05 and 2026-08-06", points)
+	}
+	if gotOld.Up != 200 || gotOld.Down != 20 {
+		t.Fatalf("old-day bucket = %+v, want 200/20 (frozen segment keeps original sampledAt)", gotOld)
+	}
+	if gotNew.Up != 80 || gotNew.Down != 8 {
+		t.Fatalf("new-day bucket = %+v, want 80/8", gotNew)
+	}
+}
+
+func TestTelemetryAggregatorStopConvergesShutdownWindowIngest(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	servers := createAggregatorTestServers(t, st, 2)
+	first, second := servers[0], servers[1]
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var attempts atomic.Int64
+	agg := NewTelemetryAggregator(TelemetryAggregatorOptions{
+		FlushInterval:    time.Hour,
+		HighWaterServers: 1000,
+		Persist: func(ctx context.Context, batch store.TelemetryBatch) error {
+			if attempts.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return st.ApplyTelemetryBatch(ctx, batch)
+		},
+	})
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	agg.Start(runCtx)
+	if err := agg.Ingest(TelemetrySnapshot{
+		ServerID: first, XrayVersion: "v-first", InstanceID: "inst",
+		Counters: []store.TrafficCounterSnapshot{{User: "shutdown-first", Up: 100, Down: 10}},
+		Metrics:  &store.ServerMetrics{Load1: 1, NetworkInterface: "eth0", NetworkTXBytes: 100, NetworkRXBytes: 200, UptimeSeconds: 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cancelRun()
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- agg.Stop(context.Background()) }()
+	<-entered // 后台 worker 已停，Stop 正在做最终 Flush
+
+	// 关停窗口内新解包的遥测仍应被接收并纳入收敛最终 Flush，而不是直接丢弃。
+	if err := agg.Ingest(TelemetrySnapshot{
+		ServerID: second, XrayVersion: "v-second", InstanceID: "inst",
+		Counters: []store.TrafficCounterSnapshot{{User: "shutdown-second", Up: 200, Down: 20}},
+		Metrics:  &store.ServerMetrics{Load1: 2, NetworkInterface: "eth0", NetworkTXBytes: 300, NetworkRXBytes: 400, UptimeSeconds: 20},
+	}); err != nil {
+		t.Fatalf("Ingest during Stop window was rejected: %v", err)
+	}
+	close(release)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not converge")
+	}
+	for user, want := range map[string]int64{"shutdown-first": 100, "shutdown-second": 200} {
+		total, err := st.UserTraffic(ctx, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total.Up != want {
+			t.Fatalf("%s traffic = %+v, want up=%d", user, total, want)
+		}
+	}
+	for id, wantVersion := range map[int64]string{first: "v-first", second: "v-second"} {
+		server, err := st.ServerByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if server.XrayVersion != wantVersion {
+			t.Fatalf("server %d version = %q, want %q", id, server.XrayVersion, wantVersion)
+		}
+	}
+	if pendingServers, pendingSegments := agg.Pending(); pendingServers != 0 || pendingSegments != 0 {
+		t.Fatalf("pending after converged Stop = %d/%d", pendingServers, pendingSegments)
+	}
+	if err := agg.Ingest(TelemetrySnapshot{ServerID: first, XrayVersion: "late"}); !errors.Is(err, ErrTelemetryAggregatorStopped) {
+		t.Fatalf("Ingest after converged Stop error = %v, want ErrTelemetryAggregatorStopped", err)
 	}
 }

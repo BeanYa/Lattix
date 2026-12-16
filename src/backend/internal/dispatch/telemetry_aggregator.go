@@ -52,13 +52,86 @@ type TelemetryAggregatorStats struct {
 	PendingSegments  int
 }
 
-// telemetryTrafficSegment 是一段同一 xray 实例的绝对计数器快照。
-// 同一实例内单调递增的帧直接合并为最新值（游标折算等价于增量累加）；
-// 仅在实例切换或同一计数器回退时保留旧段，保证与逐帧落库完全等价、不丢流量。
-type telemetryTrafficSegment struct {
+// telemetryTrafficSnapshot 是某个计数器的一次绝对快照快照。
+//
+// 同一 (server, instance, counter) 的多个快照按时间顺序组成序列：
+//   - 首帧快照作为起点段永久保留（DB 历史游标未知，可能高于首帧）；
+//   - 每次计数器回退（Up 或 Down 变小）都会冻结旧尾段并追加一个不可变的重置段；
+//   - 仅在非回退的递增帧上覆盖可变的尾段（mutable=true）。
+//
+// 该序列对任意未知的 DB 历史游标与 Store 逐帧结算 100% 数学等价：
+// 例如 200→50→250 保留为 [200, 50, 250]，逐段增量合计 200+50+200=450；
+// DB 游标为 200 且本批为 50→250 时保留 [50, 250]，增量 50+200=250
+// （累计 450），不会把回退低谷 50 合并掉而丢失重置边界。
+type telemetryTrafficSnapshot struct {
+	counter    store.TrafficCounterSnapshot
 	instanceID string
-	counters   map[string]store.TrafficCounterSnapshot
 	sampledAt  time.Time
+	mutable    bool
+}
+
+// telemetryKeyBuffer 是单个计数器键的快照序列。
+type telemetryKeyBuffer struct {
+	snapshots []telemetryTrafficSnapshot
+}
+
+func (k *telemetryKeyBuffer) ingest(counter store.TrafficCounterSnapshot, instanceID string, sampledAt time.Time, maxSnapshots int) {
+	if len(k.snapshots) == 0 {
+		k.snapshots = append(k.snapshots, telemetryTrafficSnapshot{
+			counter: counter, instanceID: instanceID, sampledAt: sampledAt,
+		})
+		return
+	}
+	last := &k.snapshots[len(k.snapshots)-1]
+	if last.instanceID != instanceID {
+		// 实例切换：旧实例尾段冻结，新实例首帧作为不可变起点段保留。
+		last.mutable = false
+		k.snapshots = append(k.snapshots, telemetryTrafficSnapshot{
+			counter: counter, instanceID: instanceID, sampledAt: sampledAt,
+		})
+		k.trim(maxSnapshots)
+		return
+	}
+	if counter.Up == last.counter.Up && counter.Down == last.counter.Down {
+		// 数值未变化：仅刷新可覆盖尾段的时间戳；起点/重置边界保持原采样时间。
+		if last.mutable {
+			last.sampledAt = sampledAt
+		}
+		return
+	}
+	if counter.Up < last.counter.Up || counter.Down < last.counter.Down {
+		// 任一维度回退：冻结旧尾段（保留其原始 sampledAt，见 N2），
+		// 并把回退点作为不可变重置段固定下来，后续递增只能写入新的 active 尾段。
+		last.mutable = false
+		k.snapshots = append(k.snapshots, telemetryTrafficSnapshot{
+			counter: counter, instanceID: instanceID, sampledAt: sampledAt,
+		})
+		k.trim(maxSnapshots)
+		return
+	}
+	// 单调递增：可覆盖尾段直接合并为最新值；若尾段是起点/重置边界则追加新的可覆盖尾段。
+	if last.mutable {
+		last.counter = counter
+		last.sampledAt = sampledAt
+		return
+	}
+	k.snapshots = append(k.snapshots, telemetryTrafficSnapshot{
+		counter: counter, instanceID: instanceID, sampledAt: sampledAt, mutable: true,
+	})
+	k.trim(maxSnapshots)
+}
+
+func (k *telemetryKeyBuffer) trim(maxSnapshots int) {
+	if maxSnapshots <= 0 {
+		maxSnapshots = telemetryMaxFrozenSegmentsDefault
+	}
+	maxLen := maxSnapshots + 1
+	if len(k.snapshots) <= maxLen {
+		return
+	}
+	drop := len(k.snapshots) - maxLen
+	log.Printf("dispatch: telemetry counter buffered %d snapshots, dropping %d oldest segments", len(k.snapshots), drop)
+	k.snapshots = append([]telemetryTrafficSnapshot(nil), k.snapshots[drop:]...)
 }
 
 type telemetryMetricsSnapshot struct {
@@ -67,90 +140,105 @@ type telemetryMetricsSnapshot struct {
 }
 
 type telemetryServerBuffer struct {
-	version  string
-	metrics  *telemetryMetricsSnapshot
-	segments []telemetryTrafficSegment
+	version string
+	metrics *telemetryMetricsSnapshot
+	traffic map[string]*telemetryKeyBuffer
 }
 
 func (b *telemetryServerBuffer) ingestTraffic(instanceID string, counters []store.TrafficCounterSnapshot, sampledAt time.Time, maxFrozen int) {
 	if instanceID == "" {
 		return
 	}
-	valid := make([]store.TrafficCounterSnapshot, 0, len(counters))
+	if sampledAt.IsZero() {
+		sampledAt = time.Now().UTC()
+	} else {
+		sampledAt = sampledAt.UTC()
+	}
+	if b.traffic == nil {
+		b.traffic = make(map[string]*telemetryKeyBuffer)
+	}
 	for _, counter := range counters {
 		// 与 store.applyTrafficSnapshotTx 的输入语义一致：负值忽略。
 		if counter.Up < 0 || counter.Down < 0 {
 			continue
 		}
-		if store.TrafficCounterKey(counter) == "" {
+		key := store.TrafficCounterKey(counter)
+		if key == "" {
 			continue
 		}
-		valid = append(valid, counter)
+		kb := b.traffic[key]
+		if kb == nil {
+			kb = &telemetryKeyBuffer{}
+			b.traffic[key] = kb
+		}
+		kb.ingest(counter, instanceID, sampledAt, maxFrozen)
 	}
-	if len(valid) == 0 {
-		return
+}
+
+func (b *telemetryServerBuffer) snapshotCount() int {
+	total := 0
+	for _, kb := range b.traffic {
+		total += len(kb.snapshots)
 	}
-	if len(b.segments) == 0 {
-		b.segments = append(b.segments, telemetryTrafficSegment{
-			instanceID: instanceID, counters: make(map[string]store.TrafficCounterSnapshot), sampledAt: sampledAt,
-		})
-	} else {
-		last := &b.segments[len(b.segments)-1]
-		if last.instanceID != instanceID {
-			b.segments = append(b.segments, telemetryTrafficSegment{
-				instanceID: instanceID, counters: make(map[string]store.TrafficCounterSnapshot), sampledAt: sampledAt,
-			})
-		} else if sampledAt.After(last.sampledAt) {
-			last.sampledAt = sampledAt
+	return total
+}
+
+// telemetryEntryGroup 把同一层中具有相同实例与采样时间的计数器合并为一个
+// store.TelemetryTrafficEntry，避免按计数器逐条落库导致事务内 SQL 放大。
+type telemetryEntryGroup struct {
+	instanceID string
+	sampledAt  time.Time
+}
+
+// buildTrafficEntries 按快照层号把各计数器的快照序列编织为 store 批次条目：
+// 第 0 层包含所有计数器的起点快照，第 1 层包含各自的第二段快照……同一计数器
+// 在条目中的出现顺序严格保持其快照时间顺序；不同计数器互不影响，跨维度共享
+// 同层同时间戳的计数器可合并进同一事务条目。
+func buildTrafficEntries(serverID int64, traffic map[string]*telemetryKeyBuffer) []store.TelemetryTrafficEntry {
+	maxSnapshots := 0
+	for _, kb := range traffic {
+		if len(kb.snapshots) > maxSnapshots {
+			maxSnapshots = len(kb.snapshots)
 		}
 	}
-	activeIndex := len(b.segments) - 1
-	for _, counter := range valid {
-		key := store.TrafficCounterKey(counter)
-		prev, ok := b.segments[activeIndex].counters[key]
-		if ok && (counter.Up < prev.Up || counter.Down < prev.Down) {
-			// 同一实例内计数器回退（重置）：保留旧的一段，保证与逐帧落库语义一致。
-			frozen := telemetryTrafficSegment{
-				instanceID: b.segments[activeIndex].instanceID,
-				counters:   map[string]store.TrafficCounterSnapshot{key: prev},
-				sampledAt:  b.segments[activeIndex].sampledAt,
+	if maxSnapshots == 0 {
+		return nil
+	}
+	entries := make([]store.TelemetryTrafficEntry, 0, maxSnapshots)
+	for layer := 0; layer < maxSnapshots; layer++ {
+		groups := make(map[telemetryEntryGroup][]store.TrafficCounterSnapshot)
+		for _, kb := range traffic {
+			if layer >= len(kb.snapshots) {
+				continue
 			}
-			b.segments = append(b.segments, telemetryTrafficSegment{})
-			copy(b.segments[activeIndex+1:], b.segments[activeIndex:])
-			b.segments[activeIndex] = frozen
-			activeIndex++
+			snapshot := kb.snapshots[layer]
+			group := telemetryEntryGroup{instanceID: snapshot.instanceID, sampledAt: snapshot.sampledAt}
+			groups[group] = append(groups[group], snapshot.counter)
 		}
-		b.segments[activeIndex].counters[key] = counter
+		if len(groups) == 0 {
+			continue
+		}
+		ordered := make([]telemetryEntryGroup, 0, len(groups))
+		for group := range groups {
+			ordered = append(ordered, group)
+		}
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].instanceID != ordered[j].instanceID {
+				return ordered[i].instanceID < ordered[j].instanceID
+			}
+			return ordered[i].sampledAt.Before(ordered[j].sampledAt)
+		})
+		for _, group := range ordered {
+			counters := groups[group]
+			sort.Slice(counters, func(i, j int) bool {
+				return store.TrafficCounterKey(counters[i]) < store.TrafficCounterKey(counters[j])
+			})
+			entries = append(entries, store.TelemetryTrafficEntry{
+				ServerID: serverID, InstanceID: group.instanceID, Counters: counters, SampledAt: group.sampledAt,
+			})
+		}
 	}
-	b.trimSegments(maxFrozen)
-}
-
-func (b *telemetryServerBuffer) ingestSegment(seg telemetryTrafficSegment, maxFrozen int) {
-	if seg.instanceID == "" || len(seg.counters) == 0 {
-		return
-	}
-	counters := make([]store.TrafficCounterSnapshot, 0, len(seg.counters))
-	for _, counter := range seg.counters {
-		counters = append(counters, counter)
-	}
-	sort.Slice(counters, func(i, j int) bool {
-		return store.TrafficCounterKey(counters[i]) < store.TrafficCounterKey(counters[j])
-	})
-	b.ingestTraffic(seg.instanceID, counters, seg.sampledAt, maxFrozen)
-}
-
-func (b *telemetryServerBuffer) trimSegments(maxFrozen int) {
-	if maxFrozen <= 0 {
-		maxFrozen = telemetryMaxFrozenSegmentsDefault
-	}
-	// 最后一段是当前活跃段，其余为冻结段。
-	maxSegments := maxFrozen + 1
-	if len(b.segments) <= maxSegments {
-		return
-	}
-	drop := len(b.segments) - maxSegments
-	log.Printf("dispatch: telemetry buffer exceeded %d frozen segments, dropping %d oldest segments", maxFrozen, drop)
-	b.segments = append([]telemetryTrafficSegment(nil), b.segments[drop:]...)
+	return entries
 }
 
 // TelemetryAggregator 是控制面遥测 CQRS 写缓冲：立即更新实时读态（最新主机指标），
@@ -233,7 +321,7 @@ func (a *TelemetryAggregator) Ingest(snapshot TelemetrySnapshot) error {
 		}
 		buf.ingestTraffic(snapshot.InstanceID, snapshot.Counters, sampledAt, a.opts.MaxFrozenSegments)
 	}
-	if buf.version == "" && buf.metrics == nil && len(buf.segments) == 0 {
+	if buf.version == "" && buf.metrics == nil && len(buf.traffic) == 0 {
 		delete(a.dirty, snapshot.ServerID)
 	}
 	dirtyServers := len(a.dirty)
@@ -260,7 +348,7 @@ func (a *TelemetryAggregator) LatestMetrics(serverID int64) (store.ServerMetrics
 	return metrics, ok
 }
 
-// Pending 返回当前未落库的服务器数与流量段数。
+// Pending 返回当前未落库的服务器数与计数器快照段数。
 func (a *TelemetryAggregator) Pending() (servers int, segments int) {
 	if a == nil {
 		return 0, 0
@@ -268,7 +356,7 @@ func (a *TelemetryAggregator) Pending() (servers int, segments int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, buf := range a.dirty {
-		segments += len(buf.segments)
+		segments += buf.snapshotCount()
 	}
 	return len(a.dirty), segments
 }
@@ -283,7 +371,7 @@ func (a *TelemetryAggregator) Stats() TelemetryAggregatorStats {
 	stats := a.stats
 	stats.PendingServers = len(a.dirty)
 	for _, buf := range a.dirty {
-		stats.PendingSegments += len(buf.segments)
+		stats.PendingSegments += buf.snapshotCount()
 	}
 	return stats
 }
@@ -382,21 +470,7 @@ func (a *TelemetryAggregator) take() (telemetryFlushPlan, bool) {
 			})
 			plan.metricsServers = append(plan.metricsServers, id)
 		}
-		for _, seg := range buf.segments {
-			if len(seg.counters) == 0 {
-				continue
-			}
-			counters := make([]store.TrafficCounterSnapshot, 0, len(seg.counters))
-			for _, counter := range seg.counters {
-				counters = append(counters, counter)
-			}
-			sort.Slice(counters, func(i, j int) bool {
-				return store.TrafficCounterKey(counters[i]) < store.TrafficCounterKey(counters[j])
-			})
-			plan.batch.Traffic = append(plan.batch.Traffic, store.TelemetryTrafficEntry{
-				ServerID: id, InstanceID: seg.instanceID, Counters: counters, SampledAt: seg.sampledAt,
-			})
-		}
+		plan.batch.Traffic = append(plan.batch.Traffic, buildTrafficEntries(id, buf.traffic)...)
 	}
 	return plan, true
 }
@@ -451,8 +525,8 @@ func (a *TelemetryAggregator) flush(ctx context.Context) error {
 }
 
 // mergeBack 把一次失败落库的整批数据按时间顺序合并回当前缓冲：
-// 同一实例单调递增的新值直接覆盖旧值（游标仍停在旧位置，下次折算自然包含全部增量）；
-// 实例切换或计数器回退则保留旧段再追加新段，保证流量累计不丢失。
+// 旧批次的全部快照边界原样保留在前，期间新到的快照序列逐条喂入并保持
+// 起点段/重置边界不可被后续递增覆盖，保证流量累计不丢失。
 func (a *TelemetryAggregator) mergeBack(plan telemetryFlushPlan) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -463,7 +537,7 @@ func (a *TelemetryAggregator) mergeBack(plan telemetryFlushPlan) {
 	}
 }
 
-func mergeTelemetryBuffers(old, current *telemetryServerBuffer, maxFrozen int) *telemetryServerBuffer {
+func mergeTelemetryBuffers(old, current *telemetryServerBuffer, maxSnapshots int) *telemetryServerBuffer {
 	if old == nil {
 		return current
 	}
@@ -481,16 +555,36 @@ func mergeTelemetryBuffers(old, current *telemetryServerBuffer, maxFrozen int) *
 	} else {
 		merged.metrics = old.metrics
 	}
-	// 旧段原样保留在前；把期间新到的段按时间顺序喂入合并逻辑。
-	merged.segments = append([]telemetryTrafficSegment(nil), old.segments...)
-	for _, seg := range current.segments {
-		merged.ingestSegment(seg, maxFrozen)
+	merged.traffic = make(map[string]*telemetryKeyBuffer, len(old.traffic)+len(current.traffic))
+	for key, kb := range old.traffic {
+		merged.traffic[key] = &telemetryKeyBuffer{
+			snapshots: append([]telemetryTrafficSnapshot(nil), kb.snapshots...),
+		}
+	}
+	keys := make([]string, 0, len(current.traffic))
+	for key := range current.traffic {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		currentKB := current.traffic[key]
+		target := merged.traffic[key]
+		if target == nil {
+			target = &telemetryKeyBuffer{}
+			merged.traffic[key] = target
+		}
+		// 按时间顺序重放新批次的快照序列；ingest 会自动保留旧尾段/重置边界。
+		for _, snapshot := range currentKB.snapshots {
+			target.ingest(snapshot.counter, snapshot.instanceID, snapshot.sampledAt, maxSnapshots)
+		}
 	}
 	return merged
 }
 
-// Stop 停止后台 worker 并同步刷完剩余脏数据（store 关闭前调用，确保零流量丢失）。
-// 关闭后 Ingest 返回 ErrTelemetryAggregatorStopped。
+// Stop 停止后台 worker 并把剩余脏数据全部同步刷完（store 关闭前调用，确保零流量丢失）。
+// 收敛顺序（N4）：先停 ticker/worker（此窗口内新到遥测继续入缓冲而不丢弃），再循环
+// Flush 直到缓冲为空，并在持有状态锁时原子地关闭接收；关闭后 Ingest 返回
+// ErrTelemetryAggregatorStopped。
 func (a *TelemetryAggregator) Stop(ctx context.Context) error {
 	if a == nil {
 		return nil
@@ -499,13 +593,15 @@ func (a *TelemetryAggregator) Stop(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	a.mu.Lock()
-	alreadyStopped := a.stopped
-	a.stopped = true
+	if a.stopped {
+		a.mu.Unlock()
+		return nil
+	}
 	started := a.started
 	a.mu.Unlock()
-	if !alreadyStopped {
-		a.stopOnce.Do(func() { close(a.stopCh) })
-	}
+
+	// 1. 先停止后台 ticker/worker；接收端保持开放，避免关停窗口内新解包遥测被丢弃。
+	a.stopOnce.Do(func() { close(a.stopCh) })
 	if started {
 		select {
 		case <-a.done:
@@ -513,5 +609,18 @@ func (a *TelemetryAggregator) Stop(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	return a.Flush(ctx)
+	// 2. 循环最终 Flush：若刷盘期间仍有新遥测入缓冲，下一轮继续刷，直至缓冲为空后
+	// 在同一把锁内标记 stopped 关闭接收，确保不会遗漏关停窗口内已解包的数据。
+	for {
+		if err := a.Flush(ctx); err != nil {
+			return err
+		}
+		a.mu.Lock()
+		if len(a.dirty) == 0 {
+			a.stopped = true
+			a.mu.Unlock()
+			return nil
+		}
+		a.mu.Unlock()
+	}
 }

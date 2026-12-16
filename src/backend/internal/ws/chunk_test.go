@@ -530,18 +530,60 @@ func TestPanelRejectsInvalidChunkFramesAndClosesConnection(t *testing.T) {
 		waitForCondition(t, func() bool { return !h.IsOnline(7) })
 	})
 
-	t.Run("legacy peer sending chunk is rejected", func(t *testing.T) {
-		h := NewHub()
-		h.Auth = stubAuthenticator{}
-		client, _ := dialChunkTestAgent(t, h, "")
-		chunks, err := shared.EncodeFrameChunks([]byte(strings.Repeat("l", 1024)))
+}
+
+// N5：反向代理单向剥离 Agent 握手能力头时，Panel 仍安全接收并重组合法分片，
+// 避免已认证连接被断连重连反复打回；发送端仍严格要求对端能力头才分片。
+func TestPanelAcceptsChunkFromPeerWithoutCapabilityHeader(t *testing.T) {
+	h := NewHub()
+	h.Auth = stubAuthenticator{}
+	delivered := make(chan shared.Envelope, 1)
+	h.OnMessage = func(_ int64, env shared.Envelope) { delivered <- env }
+	client, _ := dialChunkTestAgent(t, h, "")
+	if h.SupportsFrameChunk(7) {
+		t.Fatal("peer without capability header must remain legacy for outbound chunking")
+	}
+	id := shared.NewMessageID()
+	env := shared.Envelope{
+		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
+		RequestID: id, TraceID: id,
+		Data: json.RawMessage(`"` + strings.Repeat("u", 2<<20+321) + `"`),
+	}
+	orig, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := shared.EncodeFrameChunks(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chunk := range chunks {
+		raw, err := json.Marshal(chunk)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := json.Marshal(chunks[0])
 		if err := writeRawTextFrame(t, client, raw); err != nil {
-			t.Fatal(err)
+			t.Fatalf("write chunk: %v", err)
 		}
-		waitForCondition(t, func() bool { return !h.IsOnline(7) })
-	})
+	}
+	select {
+	case got := <-delivered:
+		if got.RequestID != id || len(got.Data) != len(env.Data) {
+			t.Fatalf("reassembled envelope mismatch: request=%s data=%d", got.RequestID, len(got.Data))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("panel did not accept chunked frame from peer without capability header")
+	}
+	if !h.IsOnline(7) {
+		t.Fatal("panel closed connection after accepting valid chunked frame")
+	}
+	// 发送端仍按旧版对端语义拒绝 >1MiB 单帧（不因接收端宽松而破坏旧对端兼容）。
+	big := shared.Envelope{
+		Kind: shared.KindRequest, Type: shared.TypeRebuildXray,
+		RequestID: shared.NewMessageID(), TraceID: shared.NewMessageID(),
+		Data: json.RawMessage(`"` + strings.Repeat("v", maxMessageBytes+1) + `"`),
+	}
+	if err := h.Send(context.Background(), 7, big); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("legacy outbound Send error = %v, want ErrFrameTooLarge", err)
+	}
 }

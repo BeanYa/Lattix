@@ -76,7 +76,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.beginHandshake(auth.ServerID, connectionState, sessionID, sessionKind)
 	// 能力协商通过握手 HTTP 头完成：旧版对端忽略未知头（能力集为空），
 	// 新 Agent 只在收到本面板响应头后才启用分片发送；旧 Agent 未声明能力时
-	// 面板维持 1MiB 单帧语义与读上限，实现双向 100% 兼容。
+	// 面板维持 1MiB 单帧发送与读上限，实现双向 100% 兼容。
+	// 接收端始终具备 ChunkAssembler：即使反向代理单向剥离了对端能力头，已认证
+	// 连接发来的合法 frame.chunk 仍会被安全重组（受 16MiB/并发/超时缓冲护栏保护），
+	// 避免单向剥离造成断连重连死循环。
 	agentCapabilities := shared.ParseCapabilities(r.Header.Get(shared.CapabilitiesHeader))
 	responseHeaders := http.Header{}
 	responseHeaders.Set(protocolHeader, protocolVersion)
@@ -87,34 +90,29 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.restoreAfterHandshakeFailure(auth.ServerID, auth.Reconnect)
 		return
 	}
-	var assembler *shared.ChunkAssembler
 	if agentCapabilities.SupportsFrameChunk() {
 		conn.SetReadLimit(shared.MaxChunkedMessageBytes)
-		assembler = shared.NewChunkAssembler(chunkAssemblerOptions)
 	} else {
 		conn.SetReadLimit(maxMessageBytes)
 	}
+	assembler := shared.NewChunkAssembler(chunkAssemblerOptions)
 	gcStop := make(chan struct{})
 	defer func() {
 		close(gcStop)
-		if assembler != nil {
-			assembler.Reset()
+		assembler.Reset()
+	}()
+	go func() {
+		ticker := time.NewTicker(chunkGCInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				assembler.GCExpired()
+			case <-gcStop:
+				return
+			}
 		}
 	}()
-	if assembler != nil {
-		go func() {
-			ticker := time.NewTicker(chunkGCInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					assembler.GCExpired()
-				case <-gcStop:
-					return
-				}
-			}
-		}()
-	}
 	if h.OnUpgrade != nil {
 		h.OnUpgrade(r)
 	}
@@ -131,7 +129,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The first application frame opens the authenticated session.
 	conn.SetReadDeadline(time.Now().Add(sessionOpenTimeout))
 	var open shared.Envelope
-	if err := readEnvelopeChunked(conn, assembler, agentCapabilities.SupportsFrameChunk(), &open); err != nil ||
+	if err := readEnvelopeChunked(conn, assembler, true, &open); err != nil ||
 		open.Kind != shared.KindRequest || open.Type != shared.TypeSessionOpen {
 		log.Printf("ws: first frame is not session.open: %v", err)
 		h.protocolError(auth.ServerID, open, "first frame must be agent.session.open")
@@ -204,7 +202,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only credential.commit and session.ready are accepted before registration.
 	for !registered {
 		var env shared.Envelope
-		if err := readEnvelopeChunked(conn, assembler, agentCapabilities.SupportsFrameChunk(), &env); err != nil {
+		if err := readEnvelopeChunked(conn, assembler, true, &env); err != nil {
 			c.close()
 			return
 		}
@@ -275,7 +273,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	for {
 		var env shared.Envelope
-		if err := readEnvelopeChunked(conn, assembler, agentCapabilities.SupportsFrameChunk(), &env); err != nil {
+		if err := readEnvelopeChunked(conn, assembler, true, &env); err != nil {
 			if isCleanWebSocketClose(err) {
 				log.Printf("ws: server %d closed connection cleanly: %v", auth.ServerID, err)
 				return
@@ -390,9 +388,11 @@ func readEnvelope(conn *websocket.Conn, target *shared.Envelope) error {
 }
 
 // readEnvelopeChunked 读取并重组下一条完整业务信封：普通文本帧走原有严格解码；
-// 分片帧（仅当对端已协商 frame_chunk_v1 时允许）交给 ChunkAssembler 重组，
+// 分片帧交给连接自带的 ChunkAssembler 重组（接收端不依赖对端能力头，兼容反向
+// 代理单向剥离头；allowChunk 仅保留签名兼容，assembler 非空即安全接收），
 // 收齐且校验通过后把原始 JSON 字节送入同一信封校验流程，上层业务完全无感。
 func readEnvelopeChunked(conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, target *shared.Envelope) error {
+	_ = allowChunk
 	for {
 		messageType, data, err := conn.ReadMessage()
 		if err != nil {
@@ -402,14 +402,14 @@ func readEnvelopeChunked(conn *websocket.Conn, assembler *shared.ChunkAssembler,
 			return errors.New("message must be a JSON text frame")
 		}
 		if shared.IsFrameChunk(data) {
-			if !allowChunk || assembler == nil {
-				return errors.New("frame.chunk received without negotiated frame_chunk_v1 capability")
+			if assembler == nil {
+				return errors.New("frame.chunk received without chunk assembler")
 			}
-			chunk, err := shared.DecodeFrameChunk(data)
+			chunk, chunkData, err := shared.DecodeFrameChunkWithData(data)
 			if err != nil {
 				return err
 			}
-			assembled, complete, err := assembler.Accept(chunk)
+			assembled, complete, err := assembler.AcceptDecoded(chunk, chunkData)
 			if err != nil {
 				return err
 			}

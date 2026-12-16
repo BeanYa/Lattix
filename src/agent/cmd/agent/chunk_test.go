@@ -232,32 +232,67 @@ func TestAgentReadChunkedEnvelopeReassemblesAndRejectsUnnegotiated(t *testing.T)
 		t.Fatalf("assembler pending after complete = %d/%d", messages, buffered)
 	}
 
-	// 未协商分片的旧面板场景：收到 frame.chunk 直接拒绝。
+	// N5：反向代理剥离 Panel 响应能力头时，Agent 发送端仍按旧版对端不自作主张分片，
+	// 但接收端具备 ChunkAssembler，仍应安全接收并重组 Panel 发来的合法分片。
 	scLegacy, clientLegacy := upgradeTestConnection(t)
 	legacyAssembler := shared.NewChunkAssembler(shared.DefaultChunkAssemblerOptions())
 	legacyChunks, err := shared.EncodeFrameChunks(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(legacyChunks[0])
-	writeErr := make(chan error, 1)
+	legacyResult := make(chan struct {
+		env shared.Envelope
+		err error
+	}, 1)
 	go func() {
 		var got shared.Envelope
-		writeErr <- readChunkedEnvelope(scLegacy.conn, legacyAssembler, false, &got)
+		err := readChunkedEnvelope(scLegacy.conn, legacyAssembler, false, &got)
+		legacyResult <- struct {
+			env shared.Envelope
+			err error
+		}{env: got, err: err}
 	}()
-	if err := writeAgentRawFrame(t, clientLegacy, raw); err != nil {
-		t.Fatal(err)
+	for _, chunk := range legacyChunks {
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAgentRawFrame(t, clientLegacy, raw); err != nil {
+			t.Fatalf("write legacy chunk frame: %v", err)
+		}
 	}
 	select {
-	case err := <-writeErr:
-		if err == nil || !strings.Contains(err.Error(), "without negotiated") {
-			t.Fatalf("unnegotiated chunk error = %v", err)
+	case got := <-legacyResult:
+		if got.err != nil {
+			t.Fatalf("receiver rejected valid chunk without negotiated header: %v", got.err)
+		}
+		if got.env.RequestID != id || string(got.env.Data) != string(env.Data) {
+			t.Fatalf("legacy receiver reassembled mismatch: request=%s data=%d", got.env.RequestID, len(got.env.Data))
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for unnegotiated chunk rejection")
+		t.Fatal("timed out waiting for chunk reassembly without negotiated header")
 	}
 	if messages, buffered := legacyAssembler.Pending(); messages != 0 || buffered != 0 {
 		t.Fatalf("legacy assembler buffered data = %d/%d", messages, buffered)
+	}
+	// assembler 为 nil 时仍拒绝分片（防御性兜底）。
+	scNil, clientNil := upgradeTestConnection(t)
+	nilErr := make(chan error, 1)
+	go func() {
+		var got shared.Envelope
+		nilErr <- readChunkedEnvelope(scNil.conn, nil, false, &got)
+	}()
+	rawNil, _ := json.Marshal(legacyChunks[0])
+	if err := writeAgentRawFrame(t, clientNil, rawNil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-nilErr:
+		if err == nil || !strings.Contains(err.Error(), "without chunk assembler") {
+			t.Fatalf("nil assembler error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for nil assembler rejection")
 	}
 }
 
