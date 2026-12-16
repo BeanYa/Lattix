@@ -320,6 +320,47 @@ func TestInFlightStaleSlotReclaimedAndFlushAdvances(t *testing.T) {
 	}
 }
 
+func TestBackpressureRetryNotMaskedByWindowRecheckTimer(t *testing.T) {
+	origWindow, origStale, origBackpressure := commandSendWindow, commandInFlightStaleAfter, backpressureRetryDelay
+	commandSendWindow = 1
+	commandInFlightStaleAfter = time.Hour
+	backpressureRetryDelay = 20 * time.Millisecond
+	defer func() {
+		commandSendWindow, commandInFlightStaleAfter, backpressureRetryDelay = origWindow, origStale, origBackpressure
+	}()
+	ctx := context.Background()
+	st, serverID := newTestWindowStore(t)
+	enqueueQueuedCommands(t, st, serverID, 2)
+	cmds, err := st.QueuedCommands(ctx, serverID)
+	if err != nil || len(cmds) != 2 {
+		t.Fatalf("queued = %+v err=%v", cmds, err)
+	}
+	firstCommandID := cmds[0].ID
+	req := &backpressureRequester{fakeRequester: &fakeRequester{online: map[int64]bool{serverID: true}}}
+	d := New(st, req, Options{}, Events{})
+
+	d.Flush(ctx, serverID) // sends first; window full schedules long window-recheck timer
+	sentCount := func() int {
+		req.fakeRequester.mu.Lock()
+		defer req.fakeRequester.mu.Unlock()
+		return len(req.fakeRequester.sent)
+	}
+	if got := sentCount(); got != 1 {
+		t.Fatalf("first flush sent %d, want 1", got)
+	}
+	d.releaseInFlight(serverID, firstCommandID)
+	req.setBackpressure(true)
+	d.Flush(ctx, serverID) // short backpressure retry must schedule despite window timer
+	req.setBackpressure(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for sentCount() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("short backpressure retry was masked by the long window recheck timer")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 type frameTooLargeRequester struct {
 	*fakeRequester
 }

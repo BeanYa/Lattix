@@ -261,6 +261,71 @@ func TestBuildTelemetryEnvelopesOmitsOnlyAnomalouslyOversizedOnlineUsers(t *test
 	}
 }
 
+func TestTrafficCounterJSONSizeMatchesEncodingJSON(t *testing.T) {
+	counters := []shared.TrafficCounter{
+		{NodeID: 1, EndpointID: 2, HopID: 3, User: "plain", Up: 0, Down: 0},
+		{NodeID: -42, User: "quote\"slash\\newline\n\t", Up: -9223372036854775808, Down: 9223372036854775807},
+		{EndpointID: 99, User: "用户-中文-😀", Up: 123456789012, Down: 7},
+		{Up: 1, Down: 2},
+	}
+	for _, counter := range counters {
+		raw, err := json.Marshal(counter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := trafficCounterJSONSize(counter); got != len(raw) {
+			t.Fatalf("trafficCounterJSONSize(%+v) = %d, want %d (%s)", counter, got, len(raw), raw)
+		}
+	}
+}
+
+func TestBuildTelemetryEnvelopesBatchesThousandsInLinearTime(t *testing.T) {
+	origLimit := telemetryPayloadLimit
+	telemetryPayloadLimit = maxWSMessageBytes - telemetryFrameReserve
+	defer func() { telemetryPayloadLimit = origLimit }()
+
+	const counterCount = 6000
+	traffic := make([]shared.TrafficCounter, counterCount)
+	for i := range traffic {
+		traffic[i] = shared.TrafficCounter{
+			NodeID: int64(i%17 + 1),
+			User:   fmt.Sprintf("user-%08d", i),
+			Up:     int64(i) * 1024,
+			Down:   int64(i) * 2048,
+		}
+	}
+	payload := shared.TelemetryPayload{
+		XrayVersion: "26.10.1", XrayRunning: true, XrayInstanceID: "inst",
+		Host:    &shared.HostMetrics{Load1: 1.25, MemTotal: 4096, MemUsed: 2048},
+		Traffic: traffic, OnlineUsers: []shared.OnlineUserStat{{User: "online-1", IPs: []string{"1.2.3.4"}}},
+	}
+	start := time.Now()
+	envelopes := buildTelemetryEnvelopes(payload)
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("batching %d counters took %s, want linear millisecond-scale (<500ms)", counterCount, elapsed)
+	}
+	frames := telemetryFramesPayload(t, envelopes)
+	seen := make(map[string]int, counterCount)
+	for _, frame := range frames {
+		for _, counter := range frame.Traffic {
+			key := fmt.Sprintf("%d|%d|%d|%s|%d|%d",
+				counter.NodeID, counter.EndpointID, counter.HopID, counter.User, counter.Up, counter.Down)
+			seen[key]++
+		}
+	}
+	if len(seen) != counterCount {
+		t.Fatalf("unique counters across %d frames = %d, want %d", len(frames), len(seen), counterCount)
+	}
+	for _, counter := range traffic {
+		key := fmt.Sprintf("%d|%d|%d|%s|%d|%d",
+			counter.NodeID, counter.EndpointID, counter.HopID, counter.User, counter.Up, counter.Down)
+		if seen[key] != 1 {
+			t.Fatalf("counter %s appears %d times across frames, want exactly 1", key, seen[key])
+		}
+	}
+}
+
 func TestQueuedCommandReceiptRoutesToCurrentActiveSession(t *testing.T) {
 	oldSC, oldClient := upgradeTestConnection(t)
 	newSC, newClient := upgradeTestConnection(t)

@@ -90,9 +90,10 @@ type Dispatcher struct {
 	connectLocksMu sync.Mutex
 	connectLocks   map[int64]*sync.Mutex
 
-	// 背压重试定时器去重：队列暂满时延迟重新触发 Flush，而不是踢断连接。
-	backpressureMu     sync.Mutex
-	backpressureTimers map[int64]*time.Timer
+	// 延迟 Flush 定时器：背压短重试与窗口陈旧重查使用独立定时器映射，互不掩盖。
+	backpressureMu      sync.Mutex
+	backpressureTimers  map[int64]*time.Timer
+	windowRecheckTimers map[int64]*time.Timer
 
 	// cleanupReconcileMu 清理任务自愈并发守卫：60s ticker 与 Agent 重连可能同时触发，
 	// 重叠运行无意义（单次运行已覆盖全部链），用 TryLock 抑制重入。
@@ -174,15 +175,16 @@ func New(st *store.Store, req ws.AgentRequester, opts Options, events Events) *D
 	}
 	d := &Dispatcher{
 		st: st, req: req, opts: opts, events: events, flushPending: make(map[int64]bool),
-		testProgress:       make(map[int64]shared.ServerTestProgressPayload),
-		latencyRounds:      make(map[int64]latencyRound),
-		versionRetry:       make(map[int64]versionRetryState),
-		cleanupWaiters:     newSyncWaiters[shared.CleanupXrayResult](),
-		rebuildWaiters:     newSyncWaiters[shared.RebuildXrayResult](),
-		endpointRetriedAt:  make(map[int64]time.Time),
-		sendInFlight:       make(map[int64]map[int64]inFlightCommand),
-		connectLocks:       make(map[int64]*sync.Mutex),
-		backpressureTimers: make(map[int64]*time.Timer),
+		testProgress:        make(map[int64]shared.ServerTestProgressPayload),
+		latencyRounds:       make(map[int64]latencyRound),
+		versionRetry:        make(map[int64]versionRetryState),
+		cleanupWaiters:      newSyncWaiters[shared.CleanupXrayResult](),
+		rebuildWaiters:      newSyncWaiters[shared.RebuildXrayResult](),
+		endpointRetriedAt:   make(map[int64]time.Time),
+		sendInFlight:        make(map[int64]map[int64]inFlightCommand),
+		connectLocks:        make(map[int64]*sync.Mutex),
+		backpressureTimers:  make(map[int64]*time.Timer),
+		windowRecheckTimers: make(map[int64]*time.Timer),
 	}
 	d.fsm = &chainFSM{d: d}
 	d.efsm = &endpointFSM{d: d}
@@ -728,13 +730,13 @@ func (d *Dispatcher) connectLock(serverID int64) *sync.Mutex {
 }
 
 // scheduleBackpressureRetry 在背压导致本轮 Flush 提前结束时延迟重新触发一次，
-// 已有待执行重试时去重。
+// 使用独立的背压定时器，不会被窗口陈旧重查的长定时器去重掩盖。
 func (d *Dispatcher) scheduleBackpressureRetry(serverID int64) {
-	d.scheduleFlushRetry(serverID, backpressureRetryDelay)
+	d.scheduleFlushTimer(d.backpressureTimers, serverID, backpressureRetryDelay)
 }
 
 // scheduleWindowRecheck 在窗口已满时安排一次延迟重试，确保陈旧槽位被回收后
-// 能自动继续投递（即使没有新回执到达）。
+// 能自动继续投递（即使没有新回执到达）；与短背压重试定时器相互独立。
 func (d *Dispatcher) scheduleWindowRecheck(serverID int64) {
 	delay := commandInFlightStaleAfter
 	if next := d.nextInFlightExpiry(serverID); !next.IsZero() {
@@ -747,21 +749,21 @@ func (d *Dispatcher) scheduleWindowRecheck(serverID int64) {
 	if delay > time.Minute {
 		delay = time.Minute
 	}
-	d.scheduleFlushRetry(serverID, delay)
+	d.scheduleFlushTimer(d.windowRecheckTimers, serverID, delay)
 }
 
-func (d *Dispatcher) scheduleFlushRetry(serverID int64, delay time.Duration) {
+func (d *Dispatcher) scheduleFlushTimer(timers map[int64]*time.Timer, serverID int64, delay time.Duration) {
 	if delay <= 0 {
 		delay = 10 * time.Millisecond
 	}
 	d.backpressureMu.Lock()
-	if _, pending := d.backpressureTimers[serverID]; pending {
+	if _, pending := timers[serverID]; pending {
 		d.backpressureMu.Unlock()
 		return
 	}
-	d.backpressureTimers[serverID] = time.AfterFunc(delay, func() {
+	timers[serverID] = time.AfterFunc(delay, func() {
 		d.backpressureMu.Lock()
-		delete(d.backpressureTimers, serverID)
+		delete(timers, serverID)
 		d.backpressureMu.Unlock()
 		if d.req != nil && d.req.IsOnline(serverID) {
 			d.Flush(d.baseCtx(), serverID)
