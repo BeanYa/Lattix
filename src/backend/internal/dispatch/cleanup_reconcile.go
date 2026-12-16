@@ -23,6 +23,11 @@ import (
 // （OnAgentConnect）与 60s 周期 ticker（main.go，与 ReconcileStaleEndpoints 并列）调用。
 // 并发运行被抑制：ticker 与重连可能同时触发，单次运行已覆盖全部链，重叠运行无意义。
 func (d *Dispatcher) ReconcileChainCleanups(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("ReconcileChainCleanups", recovered)
+		}
+	}()
 	if !d.cleanupReconcileMu.TryLock() {
 		log.Printf("dispatch: cleanup reconcile already running, skip overlapping run")
 		return

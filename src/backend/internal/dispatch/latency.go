@@ -32,6 +32,11 @@ type latencyRound struct {
 // 服务器下发 latency.probe。由面板 5 分钟调度任务、链路发布、测速省市变更与
 // 目录刷新成功共同触发。
 func (d *Dispatcher) RunLatencyProbeRound(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("RunLatencyProbeRound", recovered)
+		}
+	}()
 	chainTargets, err := d.st.LatencyProbeTargets(ctx)
 	if err != nil {
 		// 两类目标来源彼此独立：链路快照损坏时目录测速照常。

@@ -379,6 +379,11 @@ func (f *chainFSM) MarkExchangeFailed(ctx context.Context, chainID, serverID int
 // applying/waiting_for_agent/active_unconfirmed 状态的链重新推进编排。
 // 与 ResumeChains（启动时全量恢复）互补，覆盖运行时 Agent 重连场景。
 func (f *chainFSM) ResumeChainsByServer(ctx context.Context, serverID int64) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(fmt.Sprintf("ResumeChainsByServer server=%d", serverID), recovered)
+		}
+	}()
 	hops, err := f.d.st.ChainHopsByServerID(ctx, serverID)
 	if err != nil {
 		log.Printf("chain_fsm: resume chains by server %d: %v", serverID, err)

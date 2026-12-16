@@ -119,7 +119,12 @@ func (s *Store) SetNodeApplying(ctx context.Context, id int64) error {
 // SetNodeActive 节点生效，记录 Agent 上报的实际生效值（§7）。
 // 仅 pending/applying 可转入；终态回执（重复 ack/死信后迟到回执）不得翻写。
 func (s *Store) SetNodeActive(ctx context.Context, id int64, realized json.RawMessage) error {
-	result, err := s.conn.ExecContext(ctx,
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx,
 		`UPDATE nodes SET status = ?, realized_config = ?, error = NULL
 		 WHERE id = ? AND status IN (?, ?)`,
 		NodeStatusActive, string(realized), id, NodeStatusPending, NodeStatusApplying)
@@ -131,7 +136,11 @@ func (s *Store) SetNodeActive(ctx context.Context, id int64, realized json.RawMe
 	} else if n == 0 {
 		return fmt.Errorf("%w: node %d cannot transition to active", ErrStateTransition, id)
 	}
-	return nil
+	if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("node:%d:active", id),
+		OutboxKindNodePublished, id, map[string]any{"node_id": id}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetNodeFailed 节点失败，携带错误详情（面板提供重试按钮，§6）。

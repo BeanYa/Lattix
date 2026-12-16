@@ -351,6 +351,12 @@ func (s *Store) SetSharedEndpointActive(ctx context.Context, id int64, realized 
 	if err := setSharedEndpointActiveTx(ctx, tx, ep, realized); err != nil {
 		return err
 	}
+	if ep.Status != EndpointStatusActive {
+		if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("endpoint:%d:publish", id),
+			OutboxKindEndpointPublished, id, map[string]any{"endpoint_id": id, "status": EndpointStatusActive}); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -381,6 +387,18 @@ func (s *Store) ApplySharedEndpointResult(ctx context.Context, id, commandID int
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE shared_endpoints SET last_apply_result_id=? WHERE id=?`, commandID, id); err != nil {
 			return nil, false, err
+		}
+		targetStatus := EndpointStatusFailed
+		if success {
+			targetStatus = EndpointStatusActive
+		}
+		if ep.Status != targetStatus {
+			if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("endpoint:%d:apply:%d", id, commandID),
+				OutboxKindEndpointPublished, id, map[string]any{
+					"endpoint_id": id, "status": targetStatus, "command_id": commandID, "success": success,
+				}); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	// A tracked entry confirmation and its endpoint outcome are one receipt.
@@ -457,7 +475,12 @@ func mergeEndpointRealized(next, prev json.RawMessage) json.RawMessage {
 // SetSharedEndpointFailed 端点部署失败，携带错误详情。
 // pending/applying/active 均可转入（active 失败保留：新一次部署失败定位到端点）。
 func (s *Store) SetSharedEndpointFailed(ctx context.Context, id int64, message string) error {
-	result, err := s.conn.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error=?,
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN (?, ?, ?)`,
 		EndpointStatusFailed, message, id, EndpointStatusPending, EndpointStatusApplying, EndpointStatusActive)
 	if err != nil {
@@ -468,7 +491,11 @@ func (s *Store) SetSharedEndpointFailed(ctx context.Context, id int64, message s
 	} else if n == 0 {
 		return fmt.Errorf("%w: endpoint %d cannot transition to failed", ErrStateTransition, id)
 	}
-	return nil
+	if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("endpoint:%d:failed", id),
+		OutboxKindEndpointPublished, id, map[string]any{"endpoint_id": id, "status": EndpointStatusFailed}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetSharedEndpointPending 将端点重置为 pending 并清除 realized 配置

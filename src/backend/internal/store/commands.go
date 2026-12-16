@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"lattix/shared"
 )
 
 // 命令状态（§4）：queued → sent → acked | failed。
@@ -309,3 +311,47 @@ func (s *Store) CountTerminalCommands(ctx context.Context, cutoff time.Time) (in
 
 // sqliteTimestampLayout 与 CURRENT_TIMESTAMP 的落库格式一致（UTC，秒级）。
 const sqliteTimestampLayout = "2006-01-02 15:04:05"
+
+// StaleSentCommands 返回超过 olderThan 仍停留在 sent 的未回执命令（有界批量，按
+// updated_at/id 升序）。供调度侧陈旧 sent 超时恢复：重发或达投递上限后死信收敛
+// 节点/链/端点状态机，防止命令/任务永久卡在 applying。
+func (s *Store) StaleSentCommands(ctx context.Context, olderThan time.Time, limit int) ([]Command, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.conn.QueryContext(ctx,
+		`SELECT id, request_id, trace_id, server_id, type, data, status, error, attempts, updated_at
+		 FROM commands WHERE status = ? AND updated_at < ? ORDER BY updated_at, id LIMIT ?`,
+		CommandStatusSent, olderThan.UTC().Format(sqliteTimestampLayout), limit)
+	if err != nil {
+		return nil, fmt.Errorf("query stale sent commands: %w", err)
+	}
+	defer rows.Close()
+	var cmds []Command
+	for rows.Next() {
+		var c Command
+		var data string
+		if err := rows.Scan(&c.ID, &c.RequestID, &c.TraceID, &c.ServerID, &c.Type, &data,
+			&c.Status, &c.Error, &c.Attempts, &c.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan stale sent command: %w", err)
+		}
+		c.Data = json.RawMessage(data)
+		cmds = append(cmds, c)
+	}
+	return cmds, rows.Err()
+}
+
+// HasPendingApplySharedEndpoint 报告指定服务器上是否已有该端点的待执行/在途
+// apply_shared_endpoint 命令（queued/sent）。自愈路径据此单飞去重，避免每轮 ticker
+// 对同一异常端点重复入队部署命令风暴。
+func (s *Store) HasPendingApplySharedEndpoint(ctx context.Context, serverID, endpointID int64) (bool, error) {
+	var exists bool
+	if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM commands
+		WHERE server_id = ? AND type = ? AND status IN (?, ?)
+		  AND CAST(json_extract(data, '$.endpoint_id') AS INTEGER) = ?)`,
+		serverID, shared.TypeApplySharedEndpoint, CommandStatusQueued, CommandStatusSent, endpointID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check pending shared endpoint command: %w", err)
+	}
+	return exists, nil
+}

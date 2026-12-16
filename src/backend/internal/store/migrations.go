@@ -37,7 +37,9 @@ import (
 // commands(server_id,status,id)、traffic_stats_daily(dim_type,usage_date)、
 // chain_traffic_daily(usage_date,chain_id,hop_id)、server_metric_history(sampled_at)
 // 与 (latency_probe_active,server_id,sampled_at)、user_nodes(node_id,user_id)。
-const schemaVersion = 39
+// v40: 发布副作用持久化 outbox——新增 publish_outbox（migrations.go 幂等建表，
+// 不放进迁移前执行的 Schema，避免旧库升级时依赖新表的语句先于建表执行）。
+const schemaVersion = 40
 
 type columnMigration struct {
 	name       string
@@ -277,6 +279,12 @@ func migrateSchema(tx sqlTx) error {
 		return err
 	}
 	if err := migrateCommands(tx); err != nil {
+		return err
+	}
+	if err := migratePublishOutbox(tx); err != nil {
+		return err
+	}
+	if err := migrateChainRollbackTable(tx); err != nil {
 		return err
 	}
 	return migratePerformanceIndexes(tx)
