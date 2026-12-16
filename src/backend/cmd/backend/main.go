@@ -332,6 +332,9 @@ func run() error {
 		return fmt.Errorf("panel: %w", err)
 	}
 	dispatcher := ps.Dispatcher()
+	// 遥测 CQRS 写缓冲 group-commit worker：随 runCtx 取消退出，关停阶段由
+	// dispatcher.StopTelemetryAggregator 同步刷完剩余脏数据（store 关闭前）。
+	dispatcher.StartTelemetryAggregator(runCtx)
 	hub.Auth = dispatcher
 	hub.OnConnect = func(serverID int64) {
 		debouncer.cancel(serverID)
@@ -655,6 +658,12 @@ func run() error {
 		log.Printf("main: wait background tasks: %v", err)
 	}
 	cancelWaitBg()
+	// 关停阶段在 store 关闭前同步刷完全部内存脏遥测，确保零流量丢失。
+	telemetryCtx, cancelTelemetry := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := dispatcher.StopTelemetryAggregator(telemetryCtx); err != nil {
+		log.Printf("main: flush telemetry aggregator: %v", err)
+	}
+	cancelTelemetry()
 	if err := notifier.Close(logCtx); err != nil {
 		log.Printf("main: close alert notifier: %v", err)
 	}

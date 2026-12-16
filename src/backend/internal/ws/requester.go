@@ -23,8 +23,22 @@ var ErrBackpressure = errors.New("ws: send queue busy")
 // 触发 ErrReadLimit 后断开并反复重放（RC2）。
 var ErrFrameTooLarge = errors.New("ws: frame exceeds maximum message size")
 
+// MaxMessageBytes 是未协商分片能力时单条消息的硬上限（1MiB）。
+const MaxMessageBytes = 1 << 20
+
 func frameTooLargeError(size, limit int) error {
 	return fmt.Errorf("%w: %d bytes > %d bytes", ErrFrameTooLarge, size, limit)
+}
+
+// FrameTooLargeError 导出构造帧超限诊断错误（供 dispatch 发送端统一判定复用）。
+func FrameTooLargeError(size, limit int) error {
+	return frameTooLargeError(size, limit)
+}
+
+// FrameChunkCapabilityProvider 由支持能力协商的 Requester 实现，供 dispatch
+// 按目标连接协商上限判定大命令（1MiB vs 16MiB）。
+type FrameChunkCapabilityProvider interface {
+	SupportsFrameChunk(serverID int64) bool
 }
 
 // AgentRequester 描述 Backend 通过 WebSocket 向 Agent 发起 RPC 的能力。
