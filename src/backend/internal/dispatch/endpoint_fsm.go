@@ -140,33 +140,14 @@ func (f *endpointFSM) finishTransition(ctx context.Context, ep *store.SharedEndp
 }
 
 // onEnter 状态进入副作用分派。仅在 Transition 成功持久化后调用。
+// 副作用成功执行后标记 publish_outbox 对应条目完成；失败时保留 pending 由后台
+// worker 幂等重试（崩溃窗口由 outbox 兜底）。
 func (f *endpointFSM) onEnter(ctx context.Context, ep *store.SharedEndpoint, to string) {
 	switch to {
 	case store.EndpointStatusActive, store.EndpointStatusFailed:
-		// 端点生效/失败 → 重算使用该端点的链（degraded ↔ active，同步链路页状态）
-		// 并触发受影响用户的订阅重建（同步订阅警告内容）。
-		if chainIDs, err := f.d.st.ChainIDsByEndpoint(ctx, ep.ID); err != nil {
-			log.Printf("endpoint_fsm: endpoint %d chain ids: %v", ep.ID, err)
-		} else {
-			for _, cid := range chainIDs {
-				f.d.fsm.Evaluate(ctx, cid)
-			}
+		if err := f.d.endpointPublishedSideEffects(ctx, ep.ID, to); err != nil {
+			return
 		}
-		if to == store.EndpointStatusActive {
-			// hy2 出口共享监听（P4）：端点 active 回执 → 推进引用它的链编排
-			//（阶段 1 镜像 realized 后继续后续阶段）。
-			chains, err := f.d.st.ChainsByServiceEndpoint(ctx, ep.ID)
-			if err != nil {
-				log.Printf("endpoint_fsm: endpoint %d service chains: %v", ep.ID, err)
-			}
-			for _, chain := range chains {
-				f.d.advanceChain(ctx, chain.ID)
-			}
-		}
-		if f.d.events.OnEndpointPublished != nil {
-			if err := f.d.events.OnEndpointPublished(ctx, ep.ID); err != nil {
-				log.Printf("endpoint_fsm: enqueue subscriptions for endpoint %d: %v", ep.ID, err)
-			}
-		}
+		f.d.completePublishOutbox(ctx, store.OutboxKindEndpointPublished, ep.ID)
 	}
 }

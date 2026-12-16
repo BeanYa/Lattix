@@ -135,7 +135,7 @@ func TestOpenMigratesLegacySchemaAndPreservesData(t *testing.T) {
 	assertColumns(t, st.db, "server_metric_history", "latency_probe_active")
 	assertColumns(t, st.db, "chains", "service_node_id", "published_revision_id", "desired_revision_id", "traffic_multiplier_milli", "deleted_at", "updated_at")
 	assertColumns(t, st.db, "chain_traffic_daily", "revision_id", "timezone", "effective_up", "effective_down")
-	assertColumns(t, st.db, "chain_revision_tasks", "phase", "action", "kind", "command_id")
+	assertColumns(t, st.db, "chain_revision_tasks", "phase", "action", "kind", "command_id", "attempts")
 	assertColumns(t, st.db, "subscription_templates", "content_sha256", "last_attempt_at", "last_error")
 	assertColumns(t, st.db, "subscription_template_rules", "template_sha256", "source_url", "content_sha256")
 	assertColumns(t, st.db, "subscription_snapshots", "revision", "source_sha256", "generated_at", "warnings")
@@ -714,4 +714,87 @@ func columnNames(t *testing.T, db *sql.DB, table string) map[string]bool {
 		columns[name] = true
 	}
 	return columns
+}
+
+// TestOpenMigratesV39PublishOutboxAndRollbackTable 覆盖 v39 → v40 存量库升级：
+// publish_outbox / chain_revision_rollbacks 由 migrations.go 幂等建表（不在迁移前
+// Schema 中，避免依赖新表的语句先于建表执行），旧数据保留，重复打开幂等。
+func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v39.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(Schema, "publish_outbox") || strings.Contains(Schema, "chain_revision_rollbacks") {
+		t.Fatal("v40 新表不得放入迁移前执行的 Schema")
+	}
+	if err := st.SetSetting(ctx, "upgrade_marker", "keep-me"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`DROP TABLE publish_outbox; DROP TABLE chain_revision_rollbacks;
+		ALTER TABLE chain_revision_tasks DROP COLUMN attempts; PRAGMA user_version = 39;`); err != nil {
+		t.Fatalf("prepare v39 schema: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = Open(path)
+	if err != nil {
+		t.Fatalf("upgrade v39 -> v40: %v", err)
+	}
+	var version int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion || schemaVersion != 40 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 40", version, schemaVersion)
+	}
+	assertColumns(t, st.db, "publish_outbox",
+		"event_key", "kind", "target_id", "payload", "status", "attempts",
+		"available_at", "last_error", "created_at", "updated_at", "done_at")
+	assertColumns(t, st.db, "chain_revision_rollbacks",
+		"revision_id", "target_revision_id", "status", "reason",
+		"dirty_pieces", "restored_pieces", "reset_pieces", "endpoint_id",
+		"service_endpoint_id", "cleanup_endpoint_ids", "error", "updated_at")
+	assertColumns(t, st.db, "chain_revision_tasks", "attempts")
+	for _, index := range []string{
+		"idx_publish_outbox_status_available",
+		"idx_publish_outbox_kind_target",
+		"idx_chain_revision_rollbacks_status",
+	} {
+		var count int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, index).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("index %s missing after v40 migration", index)
+		}
+	}
+	if got, err := st.GetSetting(ctx, "upgrade_marker"); err != nil || got != "keep-me" {
+		t.Fatalf("existing setting lost: %q, %v", got, err)
+	}
+	// 新表可正常写入与读取（验证迁移后的表结构可直接使用）。
+	if err := st.EnqueuePublishOutbox(ctx, "test:event", OutboxKindChainPublished, 9, map[string]any{"ok": true}); err != nil {
+		t.Fatalf("enqueue after migration: %v", err)
+	}
+	entries, err := st.PublishOutboxPending(ctx, 10)
+	if err != nil || len(entries) != 1 || entries[0].TargetID != 9 {
+		t.Fatalf("pending outbox after migration = %+v, %v", entries, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 二次打开（已是 v40）幂等，不丢 outbox 数据。
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	entries, err = st.PublishOutboxPending(ctx, 10)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("second open lost outbox: %+v, %v", entries, err)
+	}
 }

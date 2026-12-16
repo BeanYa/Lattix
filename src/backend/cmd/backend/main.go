@@ -618,6 +618,12 @@ func run() error {
 	// 先取消后台任务再排空 Agent 连接：后台落库/编排不再继续，WS Close 1012
 	// 并行下发；关停等待统一使用较短超时，避免拖到编排器强杀。
 	cancelRun()
+	// 等待发布副作用 outbox worker 退出，避免关停中途关闭 store 导致在途 outbox 写库失败。
+	outboxWaitCtx, cancelOutboxWait := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := dispatcher.WaitPublishOutbox(outboxWaitCtx); err != nil {
+		log.Printf("main: wait publish outbox worker: %v", err)
+	}
+	cancelOutboxWait()
 	hub.BeginDrain()
 	shutdownDeadline := time.Now().Add(10 * time.Second)
 	serverCtx, cancelServer := context.WithDeadline(context.Background(), time.Now().Add(5*time.Second))

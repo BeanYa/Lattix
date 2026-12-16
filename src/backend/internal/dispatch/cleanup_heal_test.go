@@ -57,9 +57,9 @@ func TestCleanupAckBeforeMarkSentCompletesTask(t *testing.T) {
 // 达到投递上限后走既有死信路径，任务 failed 终态、链不再被 cleanup_pending 阻塞。
 func TestCleanupSentTimeoutRequeuesTask(t *testing.T) {
 	ctx := context.Background()
-	previous := cleanupCommandSentTimeout
-	cleanupCommandSentTimeout = -time.Second // 立即超时（时间戳为 now）
-	defer func() { cleanupCommandSentTimeout = previous }()
+	previous := commandSentTimeout
+	commandSentTimeout = -time.Second // 立即超时（时间戳为 now）
+	defer func() { commandSentTimeout = previous }()
 
 	f := newCleanupFixture(t, true, true)
 	f.d.enqueueCleanupTasks(ctx, f.revision)
@@ -105,9 +105,9 @@ func TestCleanupSentTimeoutRequeuesTask(t *testing.T) {
 // 验证 sent 命令按实际写入时间超时。
 func TestCleanupSentTimeoutUsesRealTimestamp(t *testing.T) {
 	ctx := context.Background()
-	previous := cleanupCommandSentTimeout
-	cleanupCommandSentTimeout = time.Millisecond
-	defer func() { cleanupCommandSentTimeout = previous }()
+	previous := commandSentTimeout
+	commandSentTimeout = time.Millisecond
+	defer func() { commandSentTimeout = previous }()
 
 	f := newCleanupFixture(t, true, true)
 	f.d.enqueueCleanupTasks(ctx, f.revision)
@@ -271,9 +271,14 @@ func TestReconcileAgentVersionsDeliversExistingUpgrade(t *testing.T) {
 				if err := f.st.MarkCommandSent(ctx, id); err != nil {
 					t.Fatal(err)
 				}
-				previous := versionUpgradeRetryInterval
+				previousInterval := versionUpgradeRetryInterval
+				previousLong := longCommandSentTimeout
 				versionUpgradeRetryInterval = -time.Second
-				t.Cleanup(func() { versionUpgradeRetryInterval = previous })
+				longCommandSentTimeout = -time.Second
+				t.Cleanup(func() {
+					versionUpgradeRetryInterval = previousInterval
+					longCommandSentTimeout = previousLong
+				})
 				wantAttempts++
 			}
 			f.d.ReconcileAgentVersions(ctx)
@@ -482,9 +487,9 @@ func TestCleanupPendingIgnoresApplyingEndpoint(t *testing.T) {
 // 执行死信副作用会自重入死锁；此处断言清理自愈能在超时内返回。
 func TestCleanupDeadLetterNoSelfDeadlock(t *testing.T) {
 	ctx := context.Background()
-	previous := cleanupCommandSentTimeout
-	cleanupCommandSentTimeout = -time.Second
-	defer func() { cleanupCommandSentTimeout = previous }()
+	previous := commandSentTimeout
+	commandSentTimeout = -time.Second
+	defer func() { commandSentTimeout = previous }()
 
 	f := newSharedCleanupFixture(t, true) // 清理命令与端点同一服务器（entry）
 	const taskKey = "cleanup/forward/10"

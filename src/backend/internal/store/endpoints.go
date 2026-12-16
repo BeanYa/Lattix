@@ -351,6 +351,12 @@ func (s *Store) SetSharedEndpointActive(ctx context.Context, id int64, realized 
 	if err := setSharedEndpointActiveTx(ctx, tx, ep, realized); err != nil {
 		return err
 	}
+	if ep.Status != EndpointStatusActive {
+		if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("endpoint:%d:publish", id),
+			OutboxKindEndpointPublished, id, map[string]any{"endpoint_id": id, "status": EndpointStatusActive}); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -381,6 +387,18 @@ func (s *Store) ApplySharedEndpointResult(ctx context.Context, id, commandID int
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE shared_endpoints SET last_apply_result_id=? WHERE id=?`, commandID, id); err != nil {
 			return nil, false, err
+		}
+		targetStatus := EndpointStatusFailed
+		if success {
+			targetStatus = EndpointStatusActive
+		}
+		if ep.Status != targetStatus {
+			if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("endpoint:%d:apply:%d", id, commandID),
+				OutboxKindEndpointPublished, id, map[string]any{
+					"endpoint_id": id, "status": targetStatus, "command_id": commandID, "success": success,
+				}); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	// A tracked entry confirmation and its endpoint outcome are one receipt.
@@ -457,7 +475,12 @@ func mergeEndpointRealized(next, prev json.RawMessage) json.RawMessage {
 // SetSharedEndpointFailed 端点部署失败，携带错误详情。
 // pending/applying/active 均可转入（active 失败保留：新一次部署失败定位到端点）。
 func (s *Store) SetSharedEndpointFailed(ctx context.Context, id int64, message string) error {
-	result, err := s.conn.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error=?,
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE shared_endpoints SET status=?, error=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN (?, ?, ?)`,
 		EndpointStatusFailed, message, id, EndpointStatusPending, EndpointStatusApplying, EndpointStatusActive)
 	if err != nil {
@@ -468,7 +491,11 @@ func (s *Store) SetSharedEndpointFailed(ctx context.Context, id int64, message s
 	} else if n == 0 {
 		return fmt.Errorf("%w: endpoint %d cannot transition to failed", ErrStateTransition, id)
 	}
-	return nil
+	if err := enqueuePublishOutboxTx(ctx, tx, fmt.Sprintf("endpoint:%d:failed", id),
+		OutboxKindEndpointPublished, id, map[string]any{"endpoint_id": id, "status": EndpointStatusFailed}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetSharedEndpointPending 将端点重置为 pending 并清除 realized 配置
@@ -714,8 +741,62 @@ func (s *Store) SharedEndpointsByServer(ctx context.Context, serverID int64) ([]
 	return endpoints, rows.Err()
 }
 
-// NonActiveEndpointsByServer 返回指定服务器上状态非 active 的共享端点（自愈补发用）。
+// ReferencedEndpointIDs 返回指定服务器上仍被至少一条有效链引用的共享端点 ID 集合：
+// 有效链 = 未删除且非 invalid/exchange_failed；引用来源 = 链的 published revision 快照、
+// 未取消且无 rollback 记录的 desired revision 快照，或链表当前 endpoint/service_endpoint。
+// 未被任何有效链引用的孤儿 Pending/Failed 端点（如回滚清理后被新编辑/删链/失效删除
+// rollback 行的失败 revision 新端点）不得被 60s/重连自愈重新部署成空监听。
+func (s *Store) ReferencedEndpointIDs(ctx context.Context, serverID int64) (map[int64]bool, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT CAST(je.value AS INTEGER)
+		FROM chains c
+		JOIN chain_revisions r ON json_valid(r.snapshot) AND (
+			r.id = c.published_revision_id
+			OR (
+				r.id = c.desired_revision_id AND r.status <> ?
+				AND NOT EXISTS (SELECT 1 FROM chain_revision_rollbacks rb WHERE rb.revision_id = r.id)
+			)
+		), json_each(json_array(
+			COALESCE(CAST(json_extract(r.snapshot, '$.endpoint_id') AS INTEGER), 0),
+			COALESCE(CAST(json_extract(r.snapshot, '$.service_endpoint_id') AS INTEGER), 0)
+		)) je
+		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?)
+		  AND CAST(je.value AS INTEGER) IN (SELECT id FROM shared_endpoints WHERE server_id = ?)
+		UNION
+		SELECT c.endpoint_id FROM chains c
+		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?)
+		  AND c.endpoint_id IN (SELECT id FROM shared_endpoints WHERE server_id = ?)
+		UNION
+		SELECT c.service_endpoint_id FROM chains c
+		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?)
+		  AND c.service_endpoint_id IN (SELECT id FROM shared_endpoints WHERE server_id = ?)`,
+		RevisionStatusCancelled,
+		ChainStatusDeleted, ChainStatusInvalid, ChainStatusExchangeFailed, serverID,
+		ChainStatusDeleted, ChainStatusInvalid, ChainStatusExchangeFailed, serverID,
+		ChainStatusDeleted, ChainStatusInvalid, ChainStatusExchangeFailed, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("query referenced endpoints: %w", err)
+	}
+	defer rows.Close()
+	referenced := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id > 0 {
+			referenced[id] = true
+		}
+	}
+	return referenced, rows.Err()
+}
+
+// NonActiveEndpointsByServer 返回指定服务器上状态非 active 且仍被有效链引用的共享端点
+// （自愈补发用）：未被引用的孤儿 Pending/Failed 端点不会被 60s/重连自愈复活。
 func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) ([]SharedEndpoint, error) {
+	referenced, err := s.ReferencedEndpointIDs(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+endpointCols+` FROM shared_endpoints WHERE server_id=? AND status<>?`, serverID, EndpointStatusActive)
 	if err != nil {
@@ -727,6 +808,9 @@ func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) 
 		ep, err := scanEndpoint(rows)
 		if err != nil {
 			return nil, err
+		}
+		if !referenced[ep.ID] {
+			continue
 		}
 		endpoints = append(endpoints, *ep)
 	}
@@ -759,7 +843,9 @@ func (s *Store) StagedEntryEndpointRevisions(ctx context.Context, endpointID int
 	rows, err := s.conn.QueryContext(ctx, `SELECT r.id,r.chain_id,r.revision_no,r.status,r.forced,r.snapshot,r.error,r.created_at,r.published_at
 		FROM chains c JOIN chain_revisions r ON r.id=c.desired_revision_id
 		WHERE c.status IN (?, ?, ?, ?) AND json_extract(r.snapshot,'$.entry_endpoint_staged')=1
-		AND json_extract(r.snapshot,'$.endpoint_id')=?`, ChainStatusApplying, ChainStatusActiveUnconfirmed, ChainStatusActive, ChainStatusDegraded, endpointID)
+		AND json_extract(r.snapshot,'$.endpoint_id')=?
+		AND NOT EXISTS (SELECT 1 FROM chain_revision_rollbacks rb WHERE rb.revision_id=r.id)`,
+		ChainStatusApplying, ChainStatusActiveUnconfirmed, ChainStatusActive, ChainStatusDegraded, endpointID)
 	if err != nil {
 		return nil, err
 	}
@@ -782,6 +868,74 @@ func (s *Store) EndpointChainCount(ctx context.Context, endpointID int64) (int, 
 	err := s.conn.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM chains WHERE endpoint_id=? AND deleted_at IS NULL`, endpointID).Scan(&count)
 	return count, err
+}
+
+// SharedEndpointReferencedByOthers 报告端点是否仍被失败 revision 之外的链/修订引用
+// （回滚清理失败 revision 新增端点时区分「无其他引用 → 下线监听」与「共享 → reconcile 移除路由」）。
+func (s *Store) SharedEndpointReferencedByOthers(ctx context.Context, endpointID, excludeRevisionID int64) (bool, error) {
+	var refs int
+	err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains c
+		WHERE c.deleted_at IS NULL AND (
+			c.endpoint_id = ? OR c.service_endpoint_id = ?
+			OR EXISTS (
+				SELECT 1 FROM chain_revisions r WHERE r.id = c.published_revision_id
+				AND (json_extract(r.snapshot, '$.endpoint_id') = ? OR json_extract(r.snapshot, '$.service_endpoint_id') = ?)
+			)
+			OR EXISTS (
+				SELECT 1 FROM chain_revisions r WHERE r.id = c.desired_revision_id AND r.id <> ?
+				AND NOT EXISTS (SELECT 1 FROM chain_revision_rollbacks rb WHERE rb.revision_id = r.id)
+				AND (json_extract(r.snapshot, '$.endpoint_id') = ? OR json_extract(r.snapshot, '$.service_endpoint_id') = ?)
+			)
+		)`, endpointID, endpointID, endpointID, endpointID, excludeRevisionID, endpointID, endpointID).Scan(&refs)
+	if err != nil {
+		return false, err
+	}
+	return refs > 0, nil
+}
+
+// RollbackExclusiveEndpointIDs 返回该服务器上属于失败 revision 回滚清理集合、且无其他
+// 已发布/活跃链引用的端点 ID 集合：60s 端点自愈与重连自愈必须排除它们，防止把已回滚
+// 清理（remove_shared_endpoint）的端点重新 ReconcileSharedEndpoint 复活监听；新编辑/Retry
+// 删除回滚状态后端点自动恢复参与部署。
+func (s *Store) RollbackExclusiveEndpointIDs(ctx context.Context, serverID int64) (map[int64]bool, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT CAST(je.value AS INTEGER), rb.revision_id
+		FROM chain_revision_rollbacks rb, json_each(rb.cleanup_endpoint_ids) je
+		JOIN shared_endpoints ep ON ep.id = CAST(je.value AS INTEGER)
+		WHERE ep.server_id = ? AND CAST(je.value AS INTEGER) > 0`, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("query rollback cleanup endpoints: %w", err)
+	}
+	type pair struct{ endpointID, revisionID int64 }
+	var pairs []pair
+	for rows.Next() {
+		var item pair
+		if err := rows.Scan(&item.endpointID, &item.revisionID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pairs = append(pairs, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	excluded := map[int64]bool{}
+	checked := map[pair]bool{}
+	for _, item := range pairs {
+		if excluded[item.endpointID] || checked[item] {
+			continue
+		}
+		checked[item] = true
+		referenced, err := s.SharedEndpointReferencedByOthers(ctx, item.endpointID, item.revisionID)
+		if err != nil {
+			return nil, err
+		}
+		if !referenced {
+			excluded[item.endpointID] = true
+		}
+	}
+	return excluded, nil
 }
 
 func (s *Store) SharedEndpointIDsForAssignments(assignments ...[]UserChainAssignment) []int64 {

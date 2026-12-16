@@ -23,6 +23,11 @@ import (
 // （OnAgentConnect）与 60s 周期 ticker（main.go，与 ReconcileStaleEndpoints 并列）调用。
 // 并发运行被抑制：ticker 与重连可能同时触发，单次运行已覆盖全部链，重叠运行无意义。
 func (d *Dispatcher) ReconcileChainCleanups(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("ReconcileChainCleanups", recovered)
+		}
+	}()
 	if !d.cleanupReconcileMu.TryLock() {
 		log.Printf("dispatch: cleanup reconcile already running, skip overlapping run")
 		return
@@ -102,12 +107,6 @@ func (d *Dispatcher) reconcileRevisionCleanup(ctx context.Context, revision *sto
 	d.refreshCleanupStatus(ctx, revision.ID)
 }
 
-// cleanupCommandSentTimeout 是清理命令「已投递但迟迟无回执」的判定阈值：超时后复位同一
-// 命令并重发（清理 remove_* 命令幂等，重发安全；attempts 递增直至死信）。仅用于 cleanup
-// 任务，阈值可放宽（覆盖连接保持健康但回执丢失：Flush 只取 queued，sent 仅靠重连复位）。
-// var 而非 const：测试可临时改小/置零。
-var cleanupCommandSentTimeout = 2 * time.Minute
-
 func (d *Dispatcher) reconcileCleanupCommand(ctx context.Context, command *store.Command) {
 	switch command.Status {
 	case store.CommandStatusAcked, store.CommandStatusFailed, store.CommandStatusAbandoned:
@@ -120,7 +119,7 @@ func (d *Dispatcher) reconcileCleanupCommand(ctx context.Context, command *store
 		}
 	case store.CommandStatusSent:
 		if !d.req.IsOnline(command.ServerID) || d.commandGateBlocked(ctx, command.ServerID) ||
-			!commandDeliveryTimedOut(command, cleanupCommandSentTimeout) {
+			!commandDeliveryTimedOut(command, d.effectiveSentTimeout(ctx, command)) {
 			return
 		}
 		requeued, err := d.st.RequeueSentCommand(ctx, command.ID, command.Attempts)

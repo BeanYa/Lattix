@@ -120,6 +120,15 @@ type Dispatcher struct {
 	// xray.cleanup / xray.rebuild 的同步回执（requestID → chan），每类命令一份注册表（各自独立锁）。
 	cleanupWaiters *syncWaiters[shared.CleanupXrayResult]
 	rebuildWaiters *syncWaiters[shared.RebuildXrayResult]
+
+	// Phase 3A：发布副作用 outbox 后台 worker 状态与启动去重。
+	outboxOnce sync.Once
+	outboxWake chan struct{}
+	outboxWG   sync.WaitGroup
+
+	// LKG 回滚串行化：失败回滚与周期恢复不得并发重复入队补偿命令。
+	rollbackMu          sync.Mutex
+	rollbackReconcileMu sync.Mutex
 }
 
 // syncWaiterOut 是一次同步命令等待的投递结果。
@@ -185,6 +194,7 @@ func New(st *store.Store, req ws.AgentRequester, opts Options, events Events) *D
 		connectLocks:        make(map[int64]*sync.Mutex),
 		backpressureTimers:  make(map[int64]*time.Timer),
 		windowRecheckTimers: make(map[int64]*time.Timer),
+		outboxWake:          make(chan struct{}, 1),
 	}
 	d.fsm = &chainFSM{d: d}
 	d.efsm = &endpointFSM{d: d}
@@ -510,6 +520,68 @@ var backpressureRetryDelay = 250 * time.Millisecond
 // 未重连）超过该时长仍未回收的槽位会被释放，避免窗口永久耗尽阻塞后续命令。
 var commandInFlightStaleAfter = 5 * time.Minute
 
+// commandSentTimeout 是普通 sent 命令长期无回执的恢复阈值（Phase 3A）：超过该时长
+// 仍停留在 sent 的命令由陈旧槽位回收 / 周期自愈触发可控重发，达到
+// maxCommandAttempts 后死信驱动节点/链/端点状态机收敛，绝不永久卡在 applying。
+// var 便于测试压缩。
+var commandSentTimeout = 2 * time.Minute
+
+// longCommandSentTimeout 是已知长耗时/可能排在升级队列后的命令类型的独立超时阈值：
+// xray.upgrade（下载 2×120s + API/重启 ~4.5min）、agent.upgrade（~6min）、
+// server-test.run（可能排在升级后）与 xray.rebuild 均不得按普通 2 分钟阈值误判重发。
+var longCommandSentTimeout = 20 * time.Minute
+
+var longCommandTypeList = []string{
+	shared.TypeUpgradeXray,
+	shared.TypeUpgradeAgent,
+	shared.TypeServerTestRun,
+	shared.TypeRebuildXray,
+}
+
+var longCommandTypes = func() map[string]bool {
+	types := make(map[string]bool, len(longCommandTypeList))
+	for _, typ := range longCommandTypeList {
+		types[typ] = true
+	}
+	return types
+}()
+
+func commandSentTimeoutFor(commandType string) time.Duration {
+	if longCommandTypes[commandType] {
+		return longCommandSentTimeout
+	}
+	return commandSentTimeout
+}
+
+// effectiveSentTimeout 返回命令在当前服务器队列状态下的有效 stale 超时：若同服务器
+// 存在 sent 的长耗时命令（串行队列执行中），其他普通命令有效超时至少提升为
+// longCommandSentTimeout，避免排队等待被 2 分钟阈值误判重发/死信。
+func (d *Dispatcher) effectiveSentTimeout(ctx context.Context, cmd *store.Command) time.Duration {
+	timeout := commandSentTimeoutFor(cmd.Type)
+	if longCommandTypes[cmd.Type] {
+		return timeout
+	}
+	hasLong, err := d.st.HasSentCommandOfTypes(ctx, cmd.ServerID, longCommandTypeList)
+	if err != nil {
+		log.Printf("dispatch: check sent long commands server %d: %v", cmd.ServerID, err)
+		return timeout
+	}
+	if hasLong && longCommandSentTimeout > timeout {
+		return longCommandSentTimeout
+	}
+	return timeout
+}
+
+// 响应落库（MarkCommandAcked / MarkCommandFailedWithError）SQLite BUSY 有界重试参数。
+// var 便于测试压缩退避间隔。重试耗尽后仍会记录错误，命令保留 sent 交由陈旧超时恢复
+// 重发/死信收敛，绝不静默丢弃回执。
+var (
+	commandWriteRetryAttempts  = 6
+	commandWriteRetryBaseDelay = 25 * time.Millisecond
+	commandWriteRetryMaxDelay  = time.Second
+	staleSentCommandBatchLimit = 100
+)
+
 // inFlightCommand 是一条已投递未回执命令的窗口槽位。
 type inFlightCommand struct {
 	commandID int64
@@ -532,6 +604,16 @@ func (d *Dispatcher) Flush(ctx context.Context, serverID int64) {
 	}
 	d.flushPending[serverID] = false
 	d.flushMu.Unlock()
+	// 异常 panic 向上传播前清理 flushPending，避免该服务器后续 Flush 永久被判定为
+	// "已有投递运行中"而不再补发（caller 的外层 recover/日志仍会记录 panic）。
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			d.flushMu.Lock()
+			delete(d.flushPending, serverID)
+			d.flushMu.Unlock()
+			panic(recovered)
+		}
+	}()
 
 	for {
 		d.flushCommands(ctx, serverID)
@@ -549,6 +631,7 @@ func (d *Dispatcher) Flush(ctx context.Context, serverID int64) {
 }
 
 func (d *Dispatcher) flushCommands(ctx context.Context, serverID int64) {
+	d.recoverStaleInFlight(ctx, serverID)
 	cmds, err := d.st.QueuedCommands(ctx, serverID)
 	if err != nil {
 		log.Printf("dispatch: flush server %d: %v", serverID, err)
@@ -631,6 +714,164 @@ func (d *Dispatcher) reclaimStaleInFlightLocked(serverID int64, now time.Time) i
 	return removed
 }
 
+// reclaimStaleInFlightSlotsLocked 回收陈旧槽位并返回被回收的槽位列表（调用方持锁）。
+func (d *Dispatcher) reclaimStaleInFlightSlotsLocked(serverID int64, now time.Time) []inFlightCommand {
+	inflight := d.sendInFlight[serverID]
+	if len(inflight) == 0 {
+		return nil
+	}
+	var stale []inFlightCommand
+	for commandID, slot := range inflight {
+		if now.Sub(slot.sentAt) < commandInFlightStaleAfter {
+			continue
+		}
+		delete(inflight, commandID)
+		stale = append(stale, slot)
+		log.Printf("dispatch: server %d: reclaim stale in-flight slot command=%d request_id=%s age=%s",
+			serverID, slot.commandID, slot.requestID, now.Sub(slot.sentAt).Round(time.Millisecond))
+	}
+	if len(inflight) == 0 {
+		delete(d.sendInFlight, serverID)
+	}
+	return stale
+}
+
+// recoverStaleInFlight 回收陈旧在途槽位，并在命令已超过 sent 安全超时阈值时触发
+// 可控重发或死信（与周期性 ReconcileStaleSentCommands 同一收敛语义）。
+func (d *Dispatcher) recoverStaleInFlight(ctx context.Context, serverID int64) {
+	d.sendWindowMu.Lock()
+	stale := d.reclaimStaleInFlightSlotsLocked(serverID, time.Now())
+	d.sendWindowMu.Unlock()
+	for _, slot := range stale {
+		d.recoverStaleSentCommand(ctx, serverID, slot.commandID)
+	}
+}
+
+// recoverStaleSentCommand 对单条超时 sent 命令执行重发/死信收敛。
+func (d *Dispatcher) recoverStaleSentCommand(ctx context.Context, serverID, commandID int64) {
+	cmd, err := d.st.CommandByID(ctx, commandID)
+	if err != nil || cmd.Status != store.CommandStatusSent {
+		return
+	}
+	if !commandDeliveryTimedOut(cmd, d.effectiveSentTimeout(ctx, cmd)) {
+		return
+	}
+	if cmd.Attempts >= maxCommandAttempts {
+		d.deadLetterCommand(ctx, serverID, *cmd)
+		return
+	}
+	requeued, err := d.st.RequeueSentCommand(ctx, cmd.ID, cmd.Attempts)
+	if err != nil {
+		log.Printf("dispatch: requeue stale sent command %d: %v", cmd.ID, err)
+		return
+	}
+	if requeued {
+		d.releaseInFlight(serverID, cmd.ID)
+		log.Printf("dispatch: stale sent command %d (%s) requeued after receipt timeout (attempts=%d)",
+			cmd.ID, cmd.Type, cmd.Attempts)
+	}
+}
+
+// ReconcileStaleSentCommands 周期扫描长期无回执的 sent 命令（Phase 3A）：
+// 未达投递上限的重置为 queued 重发（复用 request_id 幂等）；达到 maxCommandAttempts
+// 的死信并驱动节点/链/端点状态机收敛，防止永久卡在 applying。由 60s ticker
+// （ReconcileStaleEndpoints）与启动恢复调用。
+func (d *Dispatcher) ReconcileStaleSentCommands(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("ReconcileStaleSentCommands", recovered)
+		}
+	}()
+	now := time.Now().UTC()
+	normalCutoff := now.Add(-commandSentTimeout)
+	longCutoff := now.Add(-longCommandSentTimeout)
+	cmds, err := d.st.StaleSentCommandsByPolicy(ctx, normalCutoff, longCutoff, longCommandTypeList, staleSentCommandBatchLimit)
+	if err != nil {
+		log.Printf("dispatch: reconcile stale sent commands: %v", err)
+		return
+	}
+	onlineServers := map[int64]bool{}
+	for i := range cmds {
+		cmd := cmds[i]
+		timeout := d.effectiveSentTimeout(ctx, &cmd)
+		if !commandDeliveryTimedOut(&cmd, timeout) {
+			continue // 已知长耗时命令或同服务器长命令阻塞期间不得误判重发
+		}
+		if cmd.Attempts >= maxCommandAttempts {
+			d.deadLetterCommand(ctx, cmd.ServerID, cmd)
+			continue
+		}
+		requeued, err := d.st.RequeueSentCommand(ctx, cmd.ID, cmd.Attempts)
+		if err != nil {
+			log.Printf("dispatch: requeue stale sent command %d: %v", cmd.ID, err)
+			continue
+		}
+		if !requeued {
+			continue // 并发回执/重发已改变状态：不触碰槽位
+		}
+		// 先 CAS 成功再释放槽位，避免释放并发重发建立的新合法槽位。
+		d.releaseInFlight(cmd.ServerID, cmd.ID)
+		log.Printf("dispatch: stale sent command %d (%s) requeued after %s without receipt (attempts=%d)",
+			cmd.ID, cmd.Type, timeout, cmd.Attempts)
+		if d.req != nil && d.req.IsOnline(cmd.ServerID) {
+			onlineServers[cmd.ServerID] = true
+		}
+	}
+	for serverID := range onlineServers {
+		d.Flush(ctx, serverID)
+	}
+}
+
+// isRetryableStoreError 判定响应落库错误是否属于 SQLite 忙/锁竞争（可退避重试）。
+func isRetryableStoreError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+// retryStoreWrite 对响应落库等关键写入做有界退避重试（SQLite BUSY）。
+func retryStoreWrite(ctx context.Context, op string, fn func() (bool, error)) (bool, error) {
+	attempts := commandWriteRetryAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	delay := commandWriteRetryBaseDelay
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		changed, err := fn()
+		if err == nil {
+			return changed, nil
+		}
+		lastErr = err
+		if !isRetryableStoreError(err) || attempt == attempts {
+			break
+		}
+		log.Printf("dispatch: %s attempt %d/%d failed (%v); retrying in %s", op, attempt, attempts, err, delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+		if delay < commandWriteRetryMaxDelay {
+			delay *= 2
+			if delay > commandWriteRetryMaxDelay {
+				delay = commandWriteRetryMaxDelay
+			}
+		}
+	}
+	return false, lastErr
+}
+
 // reserveInFlight 为服务器在途窗口预占一个命令槽；窗口满返回 false。
 func (d *Dispatcher) reserveInFlight(serverID, commandID int64, requestID string) bool {
 	d.sendWindowMu.Lock()
@@ -643,6 +884,8 @@ func (d *Dispatcher) reserveInFlight(serverID, commandID int64, requestID string
 		d.sendInFlight[serverID] = inflight
 	}
 	if _, exists := inflight[commandID]; exists {
+		// 复用同一 commandID 重发时刷新 sentAt，避免陈旧回收误删刚重发的合法槽位。
+		inflight[commandID] = inFlightCommand{commandID: commandID, requestID: requestID, sentAt: now}
 		return true
 	}
 	if len(inflight) >= commandSendWindow {
@@ -762,12 +1005,14 @@ func (d *Dispatcher) scheduleFlushTimer(timers map[int64]*time.Timer, serverID i
 		return
 	}
 	timers[serverID] = time.AfterFunc(delay, func() {
-		d.backpressureMu.Lock()
-		delete(timers, serverID)
-		d.backpressureMu.Unlock()
-		if d.req != nil && d.req.IsOnline(serverID) {
-			d.Flush(d.baseCtx(), serverID)
-		}
+		runSafely(fmt.Sprintf("flush_timer server=%d", serverID), func() {
+			d.backpressureMu.Lock()
+			delete(timers, serverID)
+			d.backpressureMu.Unlock()
+			if d.req != nil && d.req.IsOnline(serverID) {
+				d.Flush(d.baseCtx(), serverID)
+			}
+		})
 	})
 	d.backpressureMu.Unlock()
 }
@@ -840,7 +1085,6 @@ func oversizedFailurePayload(cmd store.Command) shared.ApplyResultPayload {
 }
 
 func (d *Dispatcher) deadLetterCommand(ctx context.Context, serverID int64, cmd store.Command) {
-	d.releaseInFlight(serverID, cmd.ID)
 	reason := fmt.Sprintf("command %d dead-lettered after %d attempts", cmd.ID, cmd.Attempts)
 	changed, err := d.st.DeadLetterCommand(ctx, cmd.ID, reason)
 	if err != nil {
@@ -850,6 +1094,8 @@ func (d *Dispatcher) deadLetterCommand(ctx context.Context, serverID int64, cmd 
 	if !changed {
 		return // 并发回执已落终态
 	}
+	// 先 CAS 成功再释放槽位，避免并发重发建立的新合法槽位被误删。
+	d.releaseInFlight(serverID, cmd.ID)
 	log.Printf("dispatch: %s", reason)
 	d.syncRevisionTaskResult(ctx, cmd.ID)
 	d.recordOperation(logging.OperationEvent{
@@ -857,6 +1103,12 @@ func (d *Dispatcher) deadLetterCommand(ctx context.Context, serverID int64, cmd 
 		Action: "command.dead_lettered", ServerID: &serverID,
 		Detail: d.commandDetail(ctx, cmd, 0, reason),
 	})
+	if task, err := d.st.RevisionTaskByCommandID(ctx, cmd.ID); err == nil && task.Phase == "rollback" {
+		if task.Action == "cleanup_endpoint" && cmd.Type == shared.TypeApplySharedEndpoint {
+			d.applyRollbackEndpointCommandOutcome(ctx, task, &cmd, shared.ApplyResultPayload{}, false, reason)
+		}
+		return // 回滚补偿命令死信只收敛回滚状态，不得触发当前拓扑失败状态机
+	}
 	if h, ok := commandHandlers[cmd.Type]; ok && h.deadLetter != nil {
 		h.deadLetter(d, ctx, serverID, cmd)
 	}
@@ -891,6 +1143,11 @@ type versionRetryState struct {
 // 的全部业务命令投递，清理/编排命令滞留 queued。60s ticker 对在线且版本不一致的服务器
 // 重试；按（服务器, 目标版本）退避，避免无法升级的服务器每次 tick 都新增升级命令。
 func (d *Dispatcher) ReconcileAgentVersions(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("ReconcileAgentVersions", recovered)
+		}
+	}()
 	servers, err := d.st.ListServers(ctx)
 	if err != nil {
 		log.Printf("dispatch: reconcile agent versions: list servers: %v", err)
@@ -1056,7 +1313,11 @@ func (d *Dispatcher) prepareAgentUpgrade(ctx context.Context, serverID int64, ta
 		case store.CommandStatusQueued:
 			return reconcile, nil // session.ready will flush for a new connection
 		case store.CommandStatusSent:
-			if reconcile && commandDeliveryTimedOut(&command, versionUpgradeRetryInterval) {
+			timeout := versionUpgradeRetryInterval
+			if effective := d.effectiveSentTimeout(ctx, &command); effective > timeout {
+				timeout = effective
+			}
+			if reconcile && commandDeliveryTimedOut(&command, timeout) {
 				return d.st.RequeueSentCommand(ctx, command.ID, command.Attempts)
 			}
 			return false, nil
@@ -1116,16 +1377,21 @@ func isPublicAgentIP(value string) bool {
 // 同时自愈该服务器上未 active 的共享端点（重新下发 apply_shared_endpoint）；
 // 恢复该服务器上处于编排中的链（覆盖 Agent 离线期间编排停滞场景）。
 func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(fmt.Sprintf("OnAgentConnect server=%d", serverID), recovered)
+		}
+	}()
 	// 串行化同一服务器的重连复位与首轮补发：避免并发 OnConnect 把刚投递的命令
 	// 再次 Reset 回 queued 造成重复全量喷发。窗口上限由 flushCommands 保证。
 	lock := d.connectLock(serverID)
 	lock.Lock()
+	defer lock.Unlock()
 	d.releaseServerInFlight(serverID)
 	if err := d.st.ResetSentCommands(ctx, serverID); err != nil {
 		log.Printf("dispatch: reset sent commands for server %d: %v", serverID, err)
 	}
 	d.Flush(ctx, serverID)
-	lock.Unlock()
 	// 自愈：服务器上有未生效的共享端点时重新 reconcile（覆盖命令丢失/死信场景）。
 	_, alreadySynced := d.catalogAccessSynced.LoadOrStore(serverID, true)
 	var endpoints []store.SharedEndpoint
@@ -1144,7 +1410,20 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 		log.Printf("dispatch: list shared endpoints for server %d: %v", serverID, err)
 		return
 	}
+	referenced, refErr := d.st.ReferencedEndpointIDs(ctx, serverID)
+	if refErr != nil {
+		log.Printf("dispatch: referenced endpoints for server %d: %v", serverID, refErr)
+		referenced = map[int64]bool{}
+	}
 	for _, ep := range endpoints {
+		if !referenced[ep.ID] {
+			log.Printf("dispatch: reconcile shared endpoint %d on connect skipped: not referenced by any valid chain", ep.ID)
+			continue
+		}
+		if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
+			log.Printf("dispatch: reconcile shared endpoint %d on connect skipped: pending apply command already queued/in-flight", ep.ID)
+			continue
+		}
 		if err := d.ReconcileSharedEndpoint(ctx, ep.ID); err != nil {
 			log.Printf("dispatch: reconcile shared endpoint %d on connect: %v", ep.ID, err)
 		}
@@ -1154,11 +1433,20 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 	// 清理任务自愈：重连后清理命令恢复可达，补入队/复位队列并按可达性重算链状态，
 	// 覆盖 cleanup_pending 卡死场景。
 	d.ReconcileChainCleanups(ctx)
+	// LKG 回滚补偿任务自愈 + 发布副作用 outbox 唤醒。
+	d.ReconcileChainRollbacks(ctx)
+	d.wakePublishOutbox()
 }
 
 // ReconcileStaleEndpoints 周期性自愈：遍历所有未 active 的共享端点，对服务器在线的重新下发部署命令。
 // 覆盖命令死信、命令丢失、服务器短暂离线后恢复等场景。由 main.go 定时调用。
 func (d *Dispatcher) ReconcileStaleEndpoints(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("ReconcileStaleEndpoints", recovered)
+		}
+	}()
+	d.ReconcileStaleSentCommands(ctx)
 	servers, err := d.st.ListServers(ctx)
 	if err != nil {
 		log.Printf("dispatch: reconcile stale endpoints: list servers: %v", err)
@@ -1173,8 +1461,21 @@ func (d *Dispatcher) ReconcileStaleEndpoints(ctx context.Context) {
 			log.Printf("dispatch: reconcile stale endpoints server %d: %v", srv.ID, err)
 			continue
 		}
+		referenced, refErr := d.st.ReferencedEndpointIDs(ctx, srv.ID)
+		if refErr != nil {
+			log.Printf("dispatch: referenced endpoints for server %d: %v", srv.ID, refErr)
+			referenced = map[int64]bool{}
+		}
 		for _, ep := range endpoints {
-			if err := d.ReconcileSharedEndpoint(ctx, ep.ID); err != nil {
+			if !referenced[ep.ID] {
+				log.Printf("dispatch: reconcile stale endpoint %d skipped: not referenced by any valid chain", ep.ID)
+				continue
+			}
+			if d.pendingEndpointApplyExists(ctx, srv.ID, ep.ID) {
+				// 单飞去重：该端点已有待执行/在途 apply_shared_endpoint 命令，
+				// 60s 自愈不得重复入队造成命令风暴。
+				log.Printf("dispatch: reconcile stale endpoint %d skipped: pending apply command already queued/in-flight", ep.ID)
+			} else if err := d.ReconcileSharedEndpoint(ctx, ep.ID); err != nil {
 				log.Printf("dispatch: reconcile stale endpoint %d: %v", ep.ID, err)
 			} else {
 				log.Printf("dispatch: reconcile stale endpoint %d (server %d, status %s)", ep.ID, srv.ID, ep.Status)
@@ -1188,6 +1489,18 @@ func (d *Dispatcher) ReconcileStaleEndpoints(ctx context.Context) {
 			}
 		}
 	}
+	d.ReconcileChainRollbacks(ctx)
+}
+
+// pendingEndpointApplyExists 报告端点是否已有 queued/sent 的 apply_shared_endpoint
+// 命令（异常端点自愈单飞去重；查询失败按不存在处理以保持自愈能力）。
+func (d *Dispatcher) pendingEndpointApplyExists(ctx context.Context, serverID, endpointID int64) bool {
+	exists, err := d.st.HasPendingApplySharedEndpoint(ctx, serverID, endpointID)
+	if err != nil {
+		log.Printf("dispatch: check pending apply for endpoint %d: %v", endpointID, err)
+		return false
+	}
+	return exists
 }
 
 // ChainFSM 返回链路状态机：所有链状态变更的唯一入口（panel 侧 FSM 语义操作直调，
@@ -1195,7 +1508,13 @@ func (d *Dispatcher) ReconcileStaleEndpoints(ctx context.Context) {
 func (d *Dispatcher) ChainFSM() *chainFSM { return d.fsm }
 
 // HandleMessage 处理 agent 上行业务信封（注入 ws.Hub.OnMessage）。
+// 单条坏载荷/边界 panic 只记录堆栈并丢弃该消息，绝不击穿面板进程。
 func (d *Dispatcher) HandleMessage(serverID int64, env shared.Envelope) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(fmt.Sprintf("HandleMessage server=%d type=%s", serverID, env.Type), recovered)
+		}
+	}()
 	switch env.Kind {
 	case shared.KindResponse:
 		d.handleCommandResponse(serverID, env)
@@ -1621,9 +1940,11 @@ func (d *Dispatcher) handleCommandResponse(serverID int64, env shared.Envelope) 
 	if env.Code == shared.CodeOK || env.Code == shared.CodeAccepted {
 		// queued/sent → acked：回执可能先于 MarkCommandSent 落库（Flush send→mark 窗口）；
 		// 死信后迟到的重复回执不得翻回终态，也不得触碰节点状态机。
-		acked, err := d.st.MarkCommandAcked(ctx, cmdID)
+		acked, err := retryStoreWrite(ctx, fmt.Sprintf("ack command %d", cmdID), func() (bool, error) {
+			return d.st.MarkCommandAcked(ctx, cmdID)
+		})
 		if err != nil {
-			log.Printf("dispatch: ack command %d: %v", cmdID, err)
+			log.Printf("dispatch: ack command %d failed after retries: %v", cmdID, err)
 			return
 		}
 		if !acked {
@@ -1636,9 +1957,11 @@ func (d *Dispatcher) handleCommandResponse(serverID int64, env shared.Envelope) 
 		if errorMessage == "" {
 			errorMessage = env.Code
 		}
-		failed, err := d.st.MarkCommandFailedWithError(ctx, cmdID, errorMessage)
+		failed, err := retryStoreWrite(ctx, fmt.Sprintf("fail command %d", cmdID), func() (bool, error) {
+			return d.st.MarkCommandFailedWithError(ctx, cmdID, errorMessage)
+		})
 		if err != nil {
-			log.Printf("dispatch: fail command %d: %v", cmdID, err)
+			log.Printf("dispatch: fail command %d failed after retries: %v", cmdID, err)
 			return
 		}
 		if !failed {
@@ -1669,9 +1992,41 @@ func (d *Dispatcher) finishCommandResponse(serverID int64, requestID string) {
 // 命令自行维护任务状态；其余先通用记账（revision task 结果 + 操作日志），再按命令类型
 // 注册的 handler 处理，未注册的走 payload 通用分支（hop → 链编排，endpoint → 端点状态机，
 // node → 节点状态机）。
+// applyRollbackEndpointCommandOutcome 将 rollback cleanup_endpoint 的 apply_shared_endpoint
+// 回执写入端点状态机（共享端点移除失败 revision 路由后恢复 active/failed）。
+func (d *Dispatcher) applyRollbackEndpointCommandOutcome(ctx context.Context, task *store.ChainRevisionTask, cmd *store.Command, p shared.ApplyResultPayload, success bool, errorMessage string) {
+	if task == nil || task.Action != "cleanup_endpoint" || cmd == nil || cmd.Type != shared.TypeApplySharedEndpoint {
+		return
+	}
+	endpointID := p.EndpointID
+	if endpointID == 0 {
+		var payload shared.ApplySharedEndpointPayload
+		if json.Unmarshal(cmd.Data, &payload) == nil {
+			endpointID = payload.EndpointID
+		}
+	}
+	if endpointID == 0 {
+		return
+	}
+	if _, _, err := d.efsm.ApplyResult(ctx, endpointID, cmd.ID, p.RealizedConfig, success, errorMessage); err != nil {
+		log.Printf("dispatch: rollback cleanup endpoint %d apply result: %v", endpointID, err)
+	}
+}
+
 func (d *Dispatcher) applyCommandOutcome(serverID int64, cmd *store.Command, p shared.ApplyResultPayload,
 	env shared.Envelope, success bool, errorMessage string) {
 	ctx := d.baseCtx()
+	// LKG 回滚补偿命令（phase=rollback）：只同步回滚任务结果与审计日志，绝不触碰
+	// 当前失败/重试拓扑的 chain_hops / node / endpoint 状态机；共享端点 cleanup_endpoint
+	// 的 apply_shared_endpoint 回执仍需更新端点状态（active/failed）。
+	if task, err := d.st.RevisionTaskByCommandID(ctx, cmd.ID); err == nil && task.Phase == "rollback" {
+		if task.Action == "cleanup_endpoint" && cmd.Type == shared.TypeApplySharedEndpoint {
+			d.applyRollbackEndpointCommandOutcome(ctx, task, cmd, p, success, errorMessage)
+		}
+		d.syncRevisionTaskResult(ctx, cmd.ID)
+		d.recordCommandOutcome(ctx, serverID, cmd, p, env, success, errorMessage)
+		return
+	}
 	if h, ok := commandHandlers[cmd.Type]; ok && h.takeover != nil {
 		h.takeover(d, serverID, cmd, env, success, errorMessage)
 		return
@@ -1714,7 +2069,11 @@ func (d *Dispatcher) applyCommandOutcome(serverID int64, cmd *store.Command, p s
 			} else if d.events.OnNodePublished != nil {
 				if err := d.events.OnNodePublished(ctx, p.NodeID); err != nil {
 					log.Printf("dispatch: enqueue subscriptions for node %d: %v", p.NodeID, err)
+				} else {
+					d.completePublishOutbox(ctx, store.OutboxKindNodePublished, p.NodeID)
 				}
+			} else {
+				d.completePublishOutbox(ctx, store.OutboxKindNodePublished, p.NodeID)
 			}
 			log.Printf("dispatch: server %d: node %d active (command %d)", serverID, p.NodeID, cmd.ID)
 			d.advanceChainByNode(ctx, p.NodeID) // 链出口业务就绪 → 推进链编排（§21 阶段 2 起）
@@ -1926,6 +2285,7 @@ func (d *Dispatcher) syncRevisionTaskResult(ctx context.Context, commandID int64
 	}
 	if revisionID != 0 {
 		d.refreshCleanupStatus(ctx, revisionID)
+		d.refreshRollbackStatus(ctx, revisionID)
 	}
 }
 

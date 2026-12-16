@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,7 +41,13 @@ func (d *Dispatcher) StartChain(ctx context.Context, chainID int64) error {
 // ResumeChains reconstructs orchestration progress from persisted revisions,
 // tasks, and commands. It closes the crash window between acknowledging one
 // piece and enqueueing the next, and resumes cleanup not queued before exit.
-func (d *Dispatcher) ResumeChains(ctx context.Context) error {
+func (d *Dispatcher) ResumeChains(ctx context.Context) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("ResumeChains", recovered)
+			err = fmt.Errorf("resume chains panic: %v", recovered)
+		}
+	}()
 	chains, err := d.st.ListChains(ctx)
 	if err != nil {
 		return err
@@ -70,39 +77,54 @@ func (d *Dispatcher) ResumeChains(ctx context.Context) error {
 	// 清理任务自愈（启动入口）：废弃已删服务器任务、补入/复位清理队列并按可达性
 	// 重算链状态（避免重启后旧 revision 清理任务继续卡住 cleanup_pending）。
 	d.ReconcileChainCleanups(ctx)
+	// LKG 回滚自愈：补做崩溃窗口内未落地的回滚计划，收敛 pending/悬空补偿任务。
+	d.ReconcileChainRollbacks(ctx)
+	// 陈旧 sent 命令超时恢复：重启后长时间无回执的命令重发/死信收敛。
+	d.ReconcileStaleSentCommands(ctx)
+	// 发布副作用 outbox 自愈：扫描未完成条目，拉起后台有界 worker 并重置退避。
+	d.ResumePublishOutbox(ctx)
 	return nil
 }
 
 // RetryChain 重试失败链（§21 只重放失败 piece）：失败跳复位 pending，链回到 applying 后继续编排。
 // 已完成的 piece（portal 回执列 / acked 命令）不会重发。
 func (d *Dispatcher) RetryChain(ctx context.Context, chainID int64) error {
-	chain, err := d.st.ChainByID(ctx, chainID)
-	if err != nil {
-		return err
-	}
-	if chain.Status != store.ChainStatusFailed && chain.Status != store.ChainStatusActiveFailed {
-		return fmt.Errorf("仅 failed 状态的链可重试（当前 %s）", chain.Status)
-	}
-	if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
-		if err := d.st.ResetFailedRevisionTasks(ctx, revision.ID); err != nil {
+	// 与 LKG 回滚/强制发布/新编辑共享 rollbackMu：重试同一事务内废弃旧回滚任务及
+	// queued/sent 补偿命令并删除回滚状态，杜绝补偿命令晚于新编排执行反转数据面。
+	// 锁内只做 DB 状态迁移；advanceChain（会 Flush，可能触发 deadLetter/oversized
+	// failChain）在释放锁后执行，避免不可重入 rollbackMu 自死锁。
+	err := func() error {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		chain, err := d.st.ChainByID(ctx, chainID)
+		if err != nil {
 			return err
 		}
-		if err := d.st.SetChainRevisionStatus(ctx, revision.ID, store.RevisionStatusApplying, ""); err != nil {
-			return err
+		if chain.Status != store.ChainStatusFailed && chain.Status != store.ChainStatusActiveFailed {
+			return fmt.Errorf("仅 failed 状态的链可重试（当前 %s）", chain.Status)
 		}
-	}
-	hops, err := d.st.ChainHops(ctx, chainID)
-	if err != nil {
-		return err
-	}
-	for _, h := range hops {
-		if h.Status == store.HopStatusFailed {
-			if err := d.st.SetChainHopStatus(ctx, h.ID, store.HopStatusPending, ""); err != nil {
+		if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
+			if err := d.st.PrepareRevisionForRetry(ctx, revision.ID, "重试编排"); err != nil {
 				return err
 			}
 		}
-	}
-	if err := d.fsm.Transition(ctx, chainID, store.ChainStatusApplying, "重试编排"); err != nil {
+		hops, err := d.st.ChainHops(ctx, chainID)
+		if err != nil {
+			return err
+		}
+		for _, h := range hops {
+			if h.Status == store.HopStatusFailed {
+				if err := d.st.SetChainHopStatus(ctx, h.ID, store.HopStatusPending, ""); err != nil {
+					return err
+				}
+			}
+		}
+		if err := d.fsm.Transition(ctx, chainID, store.ChainStatusApplying, "重试编排"); err != nil {
+			return err
+		}
+		return nil
+	}()
+	if err != nil {
 		return err
 	}
 	d.advanceChain(context.Background(), chainID)
@@ -186,122 +208,122 @@ func (d *Dispatcher) advanceChain(ctx context.Context, chainID int64) {
 		}
 		rc.Port = externalExit.Port
 	} else {
-	// 阶段 1：出口业务 inbound（apply_node；NAT 受限直连机自动端口时携带 port_candidates）。
-	node, err := d.st.NodeByID(ctx, exit.NodeID)
-	if err != nil {
-		log.Printf("dispatch: chain %d exit node %d: %v", chainID, exit.NodeID, err)
-		return
-	}
-	// hy2 出口共享监听（P4）：出口监听由共享端点承载，不走 apply_node。
-	// 端点未 active → 触发 reconcile 并等待回执（端点状态机 onEnter 触发受影响链的
-	// advance）；active → 镜像 realized 到出口节点（幂等）后继续本调用内的后续阶段
-	//（store 层 SetNodeActive 不触发编排推进，故镜像后重读节点直接下落）。
-	if serviceEndpointID != 0 && node.Status != store.NodeStatusActive {
-		svcEndpoint, err := d.st.SharedEndpointByID(ctx, serviceEndpointID)
+		// 阶段 1：出口业务 inbound（apply_node；NAT 受限直连机自动端口时携带 port_candidates）。
+		node, err := d.st.NodeByID(ctx, exit.NodeID)
 		if err != nil {
-			log.Printf("dispatch: chain %d service endpoint %d: %v", chainID, serviceEndpointID, err)
+			log.Printf("dispatch: chain %d exit node %d: %v", chainID, exit.NodeID, err)
 			return
 		}
-		if svcEndpoint.Status != store.EndpointStatusActive {
-			if svcEndpoint.Status != store.EndpointStatusApplying {
-				if err := d.ReconcileSharedEndpoint(ctx, serviceEndpointID); err != nil {
-					log.Printf("dispatch: chain %d reconcile service endpoint: %v", chainID, err)
+		// hy2 出口共享监听（P4）：出口监听由共享端点承载，不走 apply_node。
+		// 端点未 active → 触发 reconcile 并等待回执（端点状态机 onEnter 触发受影响链的
+		// advance）；active → 镜像 realized 到出口节点（幂等）后继续本调用内的后续阶段
+		//（store 层 SetNodeActive 不触发编排推进，故镜像后重读节点直接下落）。
+		if serviceEndpointID != 0 && node.Status != store.NodeStatusActive {
+			svcEndpoint, err := d.st.SharedEndpointByID(ctx, serviceEndpointID)
+			if err != nil {
+				log.Printf("dispatch: chain %d service endpoint %d: %v", chainID, serviceEndpointID, err)
+				return
+			}
+			if svcEndpoint.Status != store.EndpointStatusActive {
+				if svcEndpoint.Status != store.EndpointStatusApplying {
+					if err := d.ReconcileSharedEndpoint(ctx, serviceEndpointID); err != nil {
+						log.Printf("dispatch: chain %d reconcile service endpoint: %v", chainID, err)
+					}
+				}
+				return // 等端点 apply 回执
+			}
+			if err := d.st.SetNodeActive(ctx, node.ID, svcEndpoint.RealizedConfig); err != nil {
+				log.Printf("dispatch: chain %d mirror service endpoint realized: %v", chainID, err)
+				return
+			}
+			node, err = d.st.NodeByID(ctx, node.ID)
+			if err != nil {
+				log.Printf("dispatch: chain %d exit node %d reload: %v", chainID, exit.NodeID, err)
+				return
+			}
+		}
+		// 发布快照的 realized 取镜像后的最新节点（hy2 共享监听会在此重读节点，
+		// 提前绑定指针会把 pending/空 realized 的旧对象写进 revision，端点路由随之缺 outbound）。
+		exitNode = node
+		if endpointID != 0 && len(hops) == 1 {
+			if !d.confirmRevisionEntryEndpoint(ctx, revisionID, snapshot, hops, node) {
+				return
+			}
+			if hops[0].Status != store.HopStatusActive {
+				if err := d.st.SetChainHopStatus(ctx, hops[0].ID, store.HopStatusActive, ""); err != nil {
+					return
 				}
 			}
-			return // 等端点 apply 回执
-		}
-		if err := d.st.SetNodeActive(ctx, node.ID, svcEndpoint.RealizedConfig); err != nil {
-			log.Printf("dispatch: chain %d mirror service endpoint realized: %v", chainID, err)
-			return
-		}
-		node, err = d.st.NodeByID(ctx, node.ID)
-		if err != nil {
-			log.Printf("dispatch: chain %d exit node %d reload: %v", chainID, exit.NodeID, err)
-			return
-		}
-	}
-	// 发布快照的 realized 取镜像后的最新节点（hy2 共享监听会在此重读节点，
-	// 提前绑定指针会把 pending/空 realized 的旧对象写进 revision，端点路由随之缺 outbound）。
-	exitNode = node
-	if endpointID != 0 && len(hops) == 1 {
-		if !d.confirmRevisionEntryEndpoint(ctx, revisionID, snapshot, hops, node) {
-			return
-		}
-		if hops[0].Status != store.HopStatusActive {
-			if err := d.st.SetChainHopStatus(ctx, hops[0].ID, store.HopStatusActive, ""); err != nil {
+			if err := d.fsm.Transition(ctx, chainID, store.ChainStatusActive, "单跳共享端点编排完成"); err != nil {
 				return
 			}
-		}
-		if err := d.fsm.Transition(ctx, chainID, store.ChainStatusActive, "单跳共享端点编排完成"); err != nil {
+			d.publishDesiredRevision(ctx, chainID, hops, node)
 			return
 		}
-		d.publishDesiredRevision(ctx, chainID, hops, node)
-		return
-	}
-	switch node.Status {
-	case store.NodeStatusPending, store.NodeStatusFailed:
-		// pending = 首次下发；failed = 链重试只重放失败 piece（§21）。
-		var vc shared.VirtualConfig
-		if err := json.Unmarshal(node.ConfigTemplate, &vc); err != nil {
-			log.Printf("dispatch: chain %d node %d 虚拟配置损坏: %v", chainID, node.ID, err)
-			return
-		}
-		uuids, err := d.st.CatalogNodeUserUUIDs(ctx, node.ID, time.Now())
-		if err != nil {
-			log.Printf("dispatch: chain %d node %d users: %v", chainID, node.ID, err)
-			return
-		}
-		payload := shared.ApplyNodePayload{
-			RevisionID:     revisionID,
-			NodeID:         node.ID,
-			Config:         vc,
-			UserUUIDs:      uuids,
-			DestCandidates: d.opts.DestCandidates,
-		}
-		// NAT 受限直连机总是携带监听侧候选（自动挑选 + 手动端口段内校验，§21）。
-		payload.PortCandidates = listenCandidatesOf(servers[exit.ServerID])
-		if err := d.st.SetNodeApplying(ctx, node.ID); err != nil {
-			log.Printf("dispatch: chain %d node %d applying: %v", chainID, node.ID, err)
-			return
-		}
-		var commandID int64
-		if revisionID != 0 {
-			commandID, err = d.enqueueRevisionTask(ctx, exit.ServerID, shared.TypeApplyNode, payload,
-				revisionID, revisionPieceKey(RevisionPieceService, node.ID))
-		} else {
-			commandID, err = d.Enqueue(ctx, exit.ServerID, shared.TypeApplyNode, payload)
-		}
-		if err != nil {
-			log.Printf("dispatch: chain %d enqueue apply_node: %v", chainID, err)
-		}
-		_ = commandID
-		return
-	case store.NodeStatusApplying:
-		return // 等待回执
-	}
-	if err := json.Unmarshal(node.RealizedConfig, &rc); err != nil || rc.Port == 0 {
-		log.Printf("dispatch: chain %d: 出口节点 %d realized_config 不可用: %v", chainID, node.ID, err)
-		return
-	}
-	if len(hops) == 1 {
-		if hops[0].ForwardPort != rc.Port {
-			if err := d.st.SetChainHopForwardPort(ctx, hops[0].ID, rc.Port); err != nil {
-				log.Printf("dispatch: chain %d single-hop port: %v", chainID, err)
+		switch node.Status {
+		case store.NodeStatusPending, store.NodeStatusFailed:
+			// pending = 首次下发；failed = 链重试只重放失败 piece（§21）。
+			var vc shared.VirtualConfig
+			if err := json.Unmarshal(node.ConfigTemplate, &vc); err != nil {
+				log.Printf("dispatch: chain %d node %d 虚拟配置损坏: %v", chainID, node.ID, err)
 				return
 			}
-			hops[0].ForwardPort = rc.Port
-		}
-		if hops[0].Status != store.HopStatusActive {
-			if err := d.st.SetChainHopStatus(ctx, hops[0].ID, store.HopStatusActive, ""); err != nil {
+			uuids, err := d.st.CatalogNodeUserUUIDs(ctx, node.ID, time.Now())
+			if err != nil {
+				log.Printf("dispatch: chain %d node %d users: %v", chainID, node.ID, err)
 				return
 			}
+			payload := shared.ApplyNodePayload{
+				RevisionID:     revisionID,
+				NodeID:         node.ID,
+				Config:         vc,
+				UserUUIDs:      uuids,
+				DestCandidates: d.opts.DestCandidates,
+			}
+			// NAT 受限直连机总是携带监听侧候选（自动挑选 + 手动端口段内校验，§21）。
+			payload.PortCandidates = listenCandidatesOf(servers[exit.ServerID])
+			if err := d.st.SetNodeApplying(ctx, node.ID); err != nil {
+				log.Printf("dispatch: chain %d node %d applying: %v", chainID, node.ID, err)
+				return
+			}
+			var commandID int64
+			if revisionID != 0 {
+				commandID, err = d.enqueueRevisionTask(ctx, exit.ServerID, shared.TypeApplyNode, payload,
+					revisionID, revisionPieceKey(RevisionPieceService, node.ID))
+			} else {
+				commandID, err = d.Enqueue(ctx, exit.ServerID, shared.TypeApplyNode, payload)
+			}
+			if err != nil {
+				log.Printf("dispatch: chain %d enqueue apply_node: %v", chainID, err)
+			}
+			_ = commandID
+			return
+		case store.NodeStatusApplying:
+			return // 等待回执
 		}
-		if err := d.fsm.Transition(ctx, chainID, store.ChainStatusActive, "单跳编排完成"); err != nil {
-			log.Printf("dispatch: chain %d active: %v", chainID, err)
+		if err := json.Unmarshal(node.RealizedConfig, &rc); err != nil || rc.Port == 0 {
+			log.Printf("dispatch: chain %d: 出口节点 %d realized_config 不可用: %v", chainID, node.ID, err)
+			return
 		}
-		d.publishDesiredRevision(ctx, chainID, hops, exitNode)
-		return
-	}
+		if len(hops) == 1 {
+			if hops[0].ForwardPort != rc.Port {
+				if err := d.st.SetChainHopForwardPort(ctx, hops[0].ID, rc.Port); err != nil {
+					log.Printf("dispatch: chain %d single-hop port: %v", chainID, err)
+					return
+				}
+				hops[0].ForwardPort = rc.Port
+			}
+			if hops[0].Status != store.HopStatusActive {
+				if err := d.st.SetChainHopStatus(ctx, hops[0].ID, store.HopStatusActive, ""); err != nil {
+					return
+				}
+			}
+			if err := d.fsm.Transition(ctx, chainID, store.ChainStatusActive, "单跳编排完成"); err != nil {
+				log.Printf("dispatch: chain %d active: %v", chainID, err)
+			}
+			d.publishDesiredRevision(ctx, chainID, hops, exitNode)
+			return
+		}
 	}
 
 	// 阶段 2：反向链 portal（出口→入口方向逐个；portal 在反向链上游机）。
@@ -553,14 +575,21 @@ func (d *Dispatcher) publishDesiredRevision(ctx context.Context, chainID int64, 
 		log.Printf("dispatch: chain %d publish revision: %v", chainID, err)
 		return
 	}
-	// 链路拓扑变化（§链路统计）：立即触发一轮全量延迟测速（在途轮次完成后依次执行）。
-	go d.RunLatencyProbeRound(context.WithoutCancel(ctx))
+	// 链路拓扑变化（§链路统计）：立即触发一轮全量测速（在途轮次完成后依次执行）。
+	probeCtx := context.WithoutCancel(ctx)
+	safeGo("dispatch.latency_probe_round", func() { d.RunLatencyProbeRound(probeCtx) })
 	if d.events.OnChainPublished != nil {
 		if err := d.events.OnChainPublished(ctx, chainID); err != nil {
 			log.Printf("dispatch: enqueue subscriptions for chain %d: %v", chainID, err)
+		} else {
+			d.completePublishOutbox(ctx, store.OutboxKindChainPublished, chainID)
 		}
+	} else {
+		d.completePublishOutbox(ctx, store.OutboxKindChainPublished, chainID)
 	}
-	d.cleanupPublishedRevision(ctx, previous, revision)
+	if err := d.cleanupPublishedRevision(ctx, previous, revision); err != nil {
+		log.Printf("dispatch: chain %d cleanup published revision: %v", chainID, err)
+	}
 	if err := d.reconcilePublishedEndpoints(ctx, previous, revision, revision.Snapshot.AwaitEntryEndpoint); err != nil {
 		log.Printf("dispatch: chain %d reconcile shared endpoint: %v", chainID, err)
 	}
@@ -600,6 +629,8 @@ func (d *Dispatcher) reconcilePublishedEndpoints(ctx context.Context, previous, 
 		previous.Snapshot.EndpointID != revision.Snapshot.EndpointID {
 		if err := d.reconcileOrCleanupReplacedEndpoint(ctx, previous.Snapshot.EndpointID); err != nil {
 			firstErr = err
+		} else {
+			d.completePublishOutbox(ctx, store.OutboxKindEndpointReconcile, previous.Snapshot.EndpointID)
 		}
 	}
 	if revision.Snapshot.EndpointID != 0 {
@@ -607,21 +638,33 @@ func (d *Dispatcher) reconcilePublishedEndpoints(ctx context.Context, previous, 
 		if entryApplied {
 			realizedPayload = d.confirmedEntryPayload(ctx, revision.ID)
 		}
-		if err := d.reconcileSharedEndpoint(ctx, revision.Snapshot.EndpointID, 0, realizedPayload); err != nil && firstErr == nil {
-			firstErr = err
+		if err := d.reconcileSharedEndpoint(ctx, revision.Snapshot.EndpointID, 0, realizedPayload); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			d.completePublishOutbox(ctx, store.OutboxKindEndpointReconcile, revision.Snapshot.EndpointID)
 		}
 	}
 	// hy2 出口共享监听（P4）：与入口端点同模式 reconcile（0 跳过、新旧去重）。
 	if previous != nil && previous.Snapshot.ServiceEndpointID != 0 &&
 		previous.Snapshot.ServiceEndpointID != revision.Snapshot.ServiceEndpointID {
-		if err := d.reconcileOrCleanupReplacedEndpoint(ctx, previous.Snapshot.ServiceEndpointID); err != nil && firstErr == nil {
-			firstErr = err
+		if err := d.reconcileOrCleanupReplacedEndpoint(ctx, previous.Snapshot.ServiceEndpointID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			d.completePublishOutbox(ctx, store.OutboxKindEndpointReconcile, previous.Snapshot.ServiceEndpointID)
 		}
 	}
 	if revision.Snapshot.ServiceEndpointID != 0 &&
 		revision.Snapshot.ServiceEndpointID != revision.Snapshot.EndpointID {
-		if err := d.ReconcileSharedEndpoint(ctx, revision.Snapshot.ServiceEndpointID); err != nil && firstErr == nil {
-			firstErr = err
+		if err := d.ReconcileSharedEndpoint(ctx, revision.Snapshot.ServiceEndpointID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			d.completePublishOutbox(ctx, store.OutboxKindEndpointReconcile, revision.Snapshot.ServiceEndpointID)
 		}
 	}
 	return firstErr
@@ -706,102 +749,131 @@ func (d *Dispatcher) maybePublishReadyRevision(ctx context.Context, chainID int6
 }
 
 func (d *Dispatcher) ForcePublishRevision(ctx context.Context, chainID int64) error {
-	revision, err := d.st.DesiredChainRevision(ctx, chainID)
-	if err != nil {
-		return err
-	}
-	// 链状态机校验强制发布前置状态：编排中（applying/waiting_for_agent）、
-	// 已强制发布（active_unconfirmed）、失败编辑（failed/active_failed）。
-	// 已上线（active/degraded/cleanup_pending/invalid）与已删除链不允许强制发布。
-	chain, err := d.st.ChainByID(ctx, chainID)
-	if err != nil {
-		return err
-	}
-	switch chain.Status {
-	case store.ChainStatusApplying, store.ChainStatusWaitingForAgent,
-		store.ChainStatusActiveUnconfirmed, store.ChainStatusFailed, store.ChainStatusActiveFailed:
-	default:
-		return fmt.Errorf("强制发布失败：链路状态 %s 不允许强制发布（仅编排中或失败的链可强制发布）", chain.Status)
-	}
-	if !validChainTransition(chain.Status, store.ChainStatusActiveUnconfirmed) {
-		return fmt.Errorf("强制发布失败：链路状态 %s 不允许强制发布", chain.Status)
-	}
-	if target := strings.TrimSpace(d.opts.PanelVersion); target != "" && target != "dev" {
-		tasks, err := d.st.RevisionTasks(ctx, revision.ID)
+	// 与 LKG 回滚/RetryChain/新编辑共享 rollbackMu：强制发布在同一事务内废弃旧
+	// 回滚任务/命令并删除回滚状态，防止残留补偿命令覆盖强制发布结果。锁内只做校验、
+	// 状态更新与发布事务；订阅回调/清理/端点 reconcile/advanceChain 全部释放锁后执行。
+	var revision *store.ChainRevision
+	var chain *store.Chain
+	var previous *store.ChainRevision
+	err := func() error {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		var err error
+		revision, err = d.st.DesiredChainRevision(ctx, chainID)
 		if err != nil {
 			return err
 		}
-		for _, task := range tasks {
-			if task.Phase != "apply" || task.Status == store.RevisionTaskAcked {
-				continue
-			}
-			server, err := d.st.ServerByID(ctx, task.ServerID)
+		// 链状态机校验强制发布前置状态：编排中（applying/waiting_for_agent）、
+		// 已强制发布（active_unconfirmed）、失败编辑（failed/active_failed）。
+		// 已上线（active/degraded/cleanup_pending/invalid）与已删除链不允许强制发布。
+		var chainErr error
+		chain, chainErr = d.st.ChainByID(ctx, chainID)
+		if chainErr != nil {
+			return chainErr
+		}
+		switch chain.Status {
+		case store.ChainStatusApplying, store.ChainStatusWaitingForAgent,
+			store.ChainStatusActiveUnconfirmed, store.ChainStatusFailed, store.ChainStatusActiveFailed:
+		default:
+			return fmt.Errorf("强制发布失败：链路状态 %s 不允许强制发布（仅编排中或失败的链可强制发布）", chain.Status)
+		}
+		if !validChainTransition(chain.Status, store.ChainStatusActiveUnconfirmed) {
+			return fmt.Errorf("强制发布失败：链路状态 %s 不允许强制发布", chain.Status)
+		}
+		if target := strings.TrimSpace(d.opts.PanelVersion); target != "" && target != "dev" {
+			tasks, err := d.st.RevisionTasks(ctx, revision.ID)
 			if err != nil {
-				return fmt.Errorf("强制发布失败：任务服务器 %d 不存在", task.ServerID)
+				return err
 			}
-			if server.AgentVersion != target {
-				return fmt.Errorf("强制发布失败：服务器 %s 的 Agent 版本为 %q，须先同步到 Panel 版本 %s",
-					server.Alias, server.AgentVersion, target)
+			for _, task := range tasks {
+				if task.Phase != "apply" || task.Status == store.RevisionTaskAcked {
+					continue
+				}
+				server, err := d.st.ServerByID(ctx, task.ServerID)
+				if err != nil {
+					return fmt.Errorf("强制发布失败：任务服务器 %d 不存在", task.ServerID)
+				}
+				if server.AgentVersion != target {
+					return fmt.Errorf("强制发布失败：服务器 %s 的 Agent 版本为 %q，须先同步到 Panel 版本 %s",
+						server.Alias, server.AgentVersion, target)
+				}
 			}
 		}
-	}
-	previous, _ := d.st.PublishedChainRevision(ctx, chainID)
-	directShared := revision.Snapshot.EndpointID != 0 && len(revision.Snapshot.Hops) == 1
-	// 外部直链出口无出口业务节点：订阅入口恒为入口 Endpoint，不需要出口生效参数。
-	if revision.Snapshot.ServiceExternal == nil && len(revision.Snapshot.ServiceRealized) == 0 && !directShared {
-		var source json.RawMessage
-		if node, err := d.st.NodeByID(ctx, revision.Snapshot.ServiceNodeID); err == nil && len(node.RealizedConfig) > 0 {
-			source = node.RealizedConfig
-		} else if previous != nil {
-			source = previous.Snapshot.ServiceRealized
+		previous, _ = d.st.PublishedChainRevision(ctx, chainID)
+		directShared := revision.Snapshot.EndpointID != 0 && len(revision.Snapshot.Hops) == 1
+		// 外部直链出口无出口业务节点：订阅入口恒为入口 Endpoint，不需要出口生效参数。
+		if revision.Snapshot.ServiceExternal == nil && len(revision.Snapshot.ServiceRealized) == 0 && !directShared {
+			var source json.RawMessage
+			if node, err := d.st.NodeByID(ctx, revision.Snapshot.ServiceNodeID); err == nil && len(node.RealizedConfig) > 0 {
+				source = node.RealizedConfig
+			} else if previous != nil {
+				source = previous.Snapshot.ServiceRealized
+			}
+			if len(source) == 0 {
+				return fmt.Errorf("强制发布失败：出口 Agent 尚未产生可用于订阅的生效参数")
+			}
+			realized, err := forcedServiceRealized(revision.Snapshot.ServiceConfig, source)
+			if err != nil {
+				return err
+			}
+			revision.Snapshot.ServiceRealized = realized
 		}
-		if len(source) == 0 {
-			return fmt.Errorf("强制发布失败：出口 Agent 尚未产生可用于订阅的生效参数")
+		if hops, err := d.st.ChainHops(ctx, chainID); err == nil {
+			mergeSnapshotHopFields(&revision.Snapshot, hops, true)
 		}
-		realized, err := forcedServiceRealized(revision.Snapshot.ServiceConfig, source)
-		if err != nil {
+		if len(revision.Snapshot.Hops) == 1 && revision.Snapshot.Hops[0].ForwardPort == 0 {
+			var realized shared.RealizedConfig
+			if json.Unmarshal(revision.Snapshot.ServiceRealized, &realized) == nil {
+				revision.Snapshot.Hops[0].ForwardPort = realized.Port
+			}
+		}
+		if len(revision.Snapshot.Hops) == 0 || revision.Snapshot.Hops[0].ForwardPort == 0 && !directShared {
+			return fmt.Errorf("强制发布失败：入口 Agent 尚未确认可用于订阅的监听端口；请指定固定入口端口或等待 Agent 在线")
+		}
+		// 强制发布废弃旧回滚：清除失败 revision 的 staged 标志，发布后按已发布快照重建路由。
+		revision.Snapshot.EntryEndpointStaged = false
+		if err := d.st.UpdateChainRevisionForForcePublish(ctx, revision.ID, store.RevisionStatusActiveUnconfirmed, "", revision.Snapshot); err != nil {
 			return err
 		}
-		revision.Snapshot.ServiceRealized = realized
-	}
-	if hops, err := d.st.ChainHops(ctx, chainID); err == nil {
-		mergeSnapshotHopFields(&revision.Snapshot, hops, true)
-	}
-	if len(revision.Snapshot.Hops) == 1 && revision.Snapshot.Hops[0].ForwardPort == 0 {
-		var realized shared.RealizedConfig
-		if json.Unmarshal(revision.Snapshot.ServiceRealized, &realized) == nil {
-			revision.Snapshot.Hops[0].ForwardPort = realized.Port
+		// 发布事务（DB/outbox，无 Flush）仍在锁内提交，避免并发编辑/重试插入；
+		// 订阅回调/清理入队/端点 reconcile/advanceChain（均可能 Flush）在释放锁后执行。
+		if err := d.st.PublishChainRevision(ctx, revision.ID, true, chain.Status); err != nil {
+			if errors.Is(err, store.ErrChainStatusChanged) {
+				return fmt.Errorf("强制发布失败：链路状态已并发变化，请刷新后重试: %w", err)
+			}
+			return err
 		}
-	}
-	if len(revision.Snapshot.Hops) == 0 || revision.Snapshot.Hops[0].ForwardPort == 0 && !directShared {
-		return fmt.Errorf("强制发布失败：入口 Agent 尚未确认可用于订阅的监听端口；请指定固定入口端口或等待 Agent 在线")
-	}
-	if err := d.st.UpdateChainRevision(ctx, revision.ID, store.RevisionStatusActiveUnconfirmed, "", revision.Snapshot); err != nil {
+		return nil
+	}()
+	if err != nil {
 		return err
 	}
-	return d.finishForcedPublish(ctx, chainID, chain, revision, previous)
-}
-
-// finishForcedPublish 强制发布的收尾（托管出口与外部直链出口共用）：发布 revision、
-// 通知订阅重建、清理旧 revision 并 reconcile 端点，最后推进编排。
-func (d *Dispatcher) finishForcedPublish(ctx context.Context, chainID int64, chain *store.Chain,
-	revision *store.ChainRevision, previous *store.ChainRevision) error {
-	if err := d.st.PublishChainRevision(ctx, revision.ID, true, chain.Status); err != nil {
-		if errors.Is(err, store.ErrChainStatusChanged) {
-			return fmt.Errorf("强制发布失败：链路状态已并发变化，请刷新后重试: %w", err)
-		}
-		return err
-	}
-	if d.events.OnChainPublished != nil {
-		if err := d.events.OnChainPublished(ctx, chainID); err != nil {
-			log.Printf("dispatch: enqueue subscriptions for chain %d: %v", chainID, err)
-		}
-	}
-	d.cleanupPublishedRevision(ctx, previous, revision)
-	if err := d.reconcilePublishedEndpoints(ctx, previous, revision, false); err != nil {
+	if err := d.finishForcedPublishEffects(ctx, chainID, previous, revision); err != nil {
 		return err
 	}
 	d.advanceChain(context.Background(), chainID)
+	return nil
+}
+
+// finishForcedPublishEffects 强制发布提交后的副作用（释放 rollbackMu 后执行）：
+// 通知订阅重建、清理旧 revision 并 reconcile 端点。
+func (d *Dispatcher) finishForcedPublishEffects(ctx context.Context, chainID int64,
+	previous *store.ChainRevision, revision *store.ChainRevision) error {
+	if d.events.OnChainPublished != nil {
+		if err := d.events.OnChainPublished(ctx, chainID); err != nil {
+			log.Printf("dispatch: enqueue subscriptions for chain %d: %v", chainID, err)
+		} else {
+			d.completePublishOutbox(ctx, store.OutboxKindChainPublished, chainID)
+		}
+	} else {
+		d.completePublishOutbox(ctx, store.OutboxKindChainPublished, chainID)
+	}
+	if err := d.cleanupPublishedRevision(ctx, previous, revision); err != nil {
+		log.Printf("dispatch: chain %d cleanup published revision: %v", chainID, err)
+	}
+	if err := d.reconcilePublishedEndpoints(ctx, previous, revision, false); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -848,44 +920,53 @@ func forcedServiceRealized(serviceConfig, previousRealized json.RawMessage) (jso
 	return raw, nil
 }
 
-func (d *Dispatcher) cleanupPublishedRevision(ctx context.Context, previous, current *store.ChainRevision) {
+func (d *Dispatcher) cleanupPublishedRevision(ctx context.Context, previous, current *store.ChainRevision) error {
 	if previous == nil || current == nil || previous.ID == current.ID {
-		return
+		return nil
 	}
-	d.enqueueCleanupTasks(ctx, current)
+	if err := d.enqueueCleanupTasks(ctx, current); err != nil {
+		return err
+	}
+	// 正常路径清理任务全部入队后同步完成 outbox；失败保留 pending 由 worker 重试。
+	d.completePublishOutbox(ctx, store.OutboxKindCleanupPublished, current.ID)
+	return nil
 }
 
-func (d *Dispatcher) enqueueCleanupTasks(ctx context.Context, current *store.ChainRevision) {
+func (d *Dispatcher) enqueueCleanupTasks(ctx context.Context, current *store.ChainRevision) error {
 	tasks, err := d.st.RevisionTasks(ctx, current.ID)
 	if err != nil {
 		log.Printf("dispatch: revision %d cleanup tasks: %v", current.ID, err)
-		return
+		return err
 	}
+	var firstErr error
 	for _, task := range tasks {
 		if task.Phase != "cleanup" || task.Status != store.RevisionTaskPending {
 			continue
 		}
-		d.enqueueCleanupTask(ctx, current, task)
+		if err := d.enqueueCleanupTask(ctx, current, task); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	d.refreshCleanupStatus(ctx, current.ID)
+	return firstErr
 }
 
 // enqueueCleanupTask 入队单条 pending 清理任务（remove_node / remove_chain_hop）。
 // 目标服务器已删除时直接废弃任务：既无投递目标，也不应再参与链状态推导。
-func (d *Dispatcher) enqueueCleanupTask(ctx context.Context, revision *store.ChainRevision, task store.ChainRevisionTask) {
+func (d *Dispatcher) enqueueCleanupTask(ctx context.Context, revision *store.ChainRevision, task store.ChainRevisionTask) error {
 	srv, err := d.st.ServerByID(ctx, task.ServerID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			d.abandonCleanupTask(ctx, task, "服务器已删除")
-		} else {
-			log.Printf("dispatch: revision %d cleanup task %s server %d: %v",
-				revision.ID, task.TaskKey, task.ServerID, err)
+			return nil
 		}
-		return
+		log.Printf("dispatch: revision %d cleanup task %s server %d: %v",
+			revision.ID, task.TaskKey, task.ServerID, err)
+		return err
 	}
 	if srv.IsExternal() {
 		d.abandonCleanupTask(ctx, task, "服务器已转为外部直链节点")
-		return
+		return nil
 	}
 	if task.Kind == RevisionPieceService {
 		_, err = d.enqueueRevisionTask(ctx, task.ServerID, shared.TypeRemoveNode,
@@ -897,6 +978,7 @@ func (d *Dispatcher) enqueueCleanupTask(ctx context.Context, revision *store.Cha
 	if err != nil {
 		log.Printf("dispatch: revision %d enqueue cleanup %s: %v", revision.ID, task.TaskKey, err)
 	}
+	return err
 }
 
 // abandonCleanupTask 废弃清理任务（目标服务器已删除等无投递目标场景）。
@@ -1066,29 +1148,48 @@ func (d *Dispatcher) failHop(ctx context.Context, hop *store.ChainHop, errMsg st
 }
 
 // failChain 置链 failed 并把错误定位到跳（§21：跨机部分失败 → 链 failed 定位到跳）。
+// 状态迁移与 LKG 回滚命令入队都在 rollbackMu 内完成（与 Retry/ForcePublish/新编辑
+// 互斥），Flush/reconcile 等副作用释放锁后执行，杜绝持锁 Flush 触发 failChain 自死锁。
 func (d *Dispatcher) failChain(ctx context.Context, chainID int64, hop *store.ChainHop, errMsg string) {
 	locate := fmt.Sprintf("跳 %d（%s，server %d）: %s", hop.ID, hop.Role, hop.ServerID, errMsg)
-	status := store.ChainStatusFailed
-	if chain, err := d.st.ChainByID(ctx, chainID); err == nil && chain.PublishedRevisionID != 0 {
-		status = store.ChainStatusActiveFailed
-	}
-	if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
-		revisionStatus := store.RevisionStatusFailed
-		if revision.Forced {
-			revisionStatus = store.RevisionStatusActiveFailed
+	effects := newRollbackEffects()
+	func() {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		status := store.ChainStatusFailed
+		hasPublished := false
+		if chain, err := d.st.ChainByID(ctx, chainID); err == nil && chain.PublishedRevisionID != 0 {
+			status = store.ChainStatusActiveFailed
+			hasPublished = true
 		}
-		if err := d.st.SetChainRevisionStatus(ctx, revision.ID, revisionStatus, locate); err != nil {
-			log.Printf("dispatch: chain %d revision %d status %s: %v", chainID, revision.ID, revisionStatus, err)
+		if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
+			revisionStatus := store.RevisionStatusFailed
+			if revision.Forced {
+				revisionStatus = store.RevisionStatusActiveFailed
+			}
+			if err := d.st.SetChainRevisionStatus(ctx, revision.ID, revisionStatus, locate); err != nil {
+				log.Printf("dispatch: chain %d revision %d status %s: %v", chainID, revision.ID, revisionStatus, err)
+			}
 		}
-	}
-	if err := d.fsm.Transition(ctx, chainID, status, locate); err != nil {
-		log.Printf("dispatch: chain %d failed: %v", chainID, err)
-	}
+		if err := d.fsm.Transition(ctx, chainID, status, locate); err != nil {
+			log.Printf("dispatch: chain %d failed: %v", chainID, err)
+		}
+		// 已发布链的编辑/升级失败：自动回滚到健康的 Last-Known-Good revision，
+		// 清理/恢复本次新 revision 已下发的 piece，消灭数据面混合态（锁内仅入队）。
+		if hasPublished {
+			if chain, err := d.st.ChainByID(ctx, chainID); err != nil {
+				log.Printf("dispatch: chain %d LKG rollback load chain: %v", chainID, err)
+			} else if rbErr := d.performLKGRegressionLocked(ctx, chain, locate, effects); rbErr != nil {
+				log.Printf("dispatch: chain %d LKG rollback: %v", chainID, rbErr)
+			}
+		}
+	}()
 	log.Printf("dispatch: chain %d failed: %s", chainID, locate)
 	d.recordOperation(logging.OperationEvent{
 		Severity: logging.SeverityError, Category: logging.CategoryChain, Action: "chain.failed",
 		ServerID: &hop.ServerID, Detail: map[string]any{"chain_id": chainID, "hop_id": hop.ID, "error": locate},
 	})
+	d.applyRollbackEffects(ctx, effects)
 }
 
 // advanceChainByNode 出口业务节点 apply 成功后推进所属链编排（阶段 2 起）；非链出口节点直接返回。
@@ -1122,6 +1223,11 @@ func (d *Dispatcher) failChainByNode(ctx context.Context, nodeID int64, reason s
 // 链任一跳 server 离线 → degraded + chain_degraded 告警（§19 防抖沿用）；
 // 全部跳 server 在线且跳均 active → 恢复 active。
 func (d *Dispatcher) RecomputeChainsByServer(serverID int64) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(fmt.Sprintf("RecomputeChainsByServer server=%d", serverID), recovered)
+		}
+	}()
 	ctx := d.baseCtx()
 	hops, err := d.st.ChainHopsByServerID(ctx, serverID)
 	if err != nil {
@@ -1148,6 +1254,8 @@ func pieceInFlight(pieces map[string]string, hopID int64, kind string) bool {
 }
 
 // chainPieces 从 commands 表推导该链各 piece 最新命令状态（按 id 升序后者覆盖前者）。
+// LKG 回滚会把已下发 piece 的 apply 任务复位为 pending 且清空 command_id（旧命令仍
+// 是 acked 历史记录）：此类被复位任务覆盖为未完成状态，确保 RetryChain 重新下发。
 func (d *Dispatcher) chainPieces(ctx context.Context, chainID, revisionID int64) (map[string]string, error) {
 	cmds, err := d.st.CommandsByType(ctx, shared.TypeApplyChainHop)
 	if err != nil {
@@ -1160,6 +1268,25 @@ func (d *Dispatcher) chainPieces(ctx context.Context, chainID, revisionID int64)
 			continue
 		}
 		m[pieceKey(p.HopID, p.Kind)] = c.Status
+	}
+	if revisionID != 0 {
+		if tasks, taskErr := d.st.RevisionTasks(ctx, revisionID); taskErr == nil {
+			for _, task := range tasks {
+				if task.Phase != "apply" || task.Status != store.RevisionTaskPending || task.CommandID != 0 ||
+					task.Kind == store.RevisionPieceService || task.Kind == store.RevisionPieceEntry {
+					continue
+				}
+				hopID := task.HopID
+				if _, rawID, ok := strings.Cut(task.TaskKey, "/"); ok {
+					if parsed, err := strconv.ParseInt(rawID, 10, 64); err == nil {
+						hopID = parsed
+					}
+				}
+				if hopID != 0 {
+					m[pieceKey(hopID, task.Kind)] = "pending"
+				}
+			}
+		}
 	}
 	return m, nil
 }
@@ -1223,6 +1350,10 @@ func publicPortOf(srv *store.Server, listen int) int {
 // 合法编辑前置状态：active/degraded/cleanup_pending（已上线链）、failed/active_failed
 // （失败链以失败 revision 为基线）、invalid（替换缺失 hop 重新发布）、pending/applying。
 func (d *Dispatcher) EditChainTopology(ctx context.Context, revision *store.ChainRevision, protocol string, port *int, serviceChanged bool) error {
+	// 新编辑放弃路径与回滚互斥：等当前回滚补偿命令入队完成后再替换工作拓扑，随后
+	// panel 的 AbandonChainRevision 会在事务内废弃旧 revision 的 rollback 任务/命令。
+	d.rollbackMu.Lock()
+	defer d.rollbackMu.Unlock()
 	chain, err := d.st.ChainByID(ctx, revision.ChainID)
 	if err != nil {
 		return fmt.Errorf("chain_fsm: chain %d: %w", revision.ChainID, err)
@@ -1255,6 +1386,8 @@ func (d *Dispatcher) StartChainOrWait(ctx context.Context, chainID int64, waitFo
 // 软删除（store.DeleteChain 带 fromStatus 守卫），并记录操作日志。
 // 已删除的链幂等返回 nil。
 func (d *Dispatcher) DeleteChain(ctx context.Context, chainID int64) error {
+	d.rollbackMu.Lock()
+	defer d.rollbackMu.Unlock()
 	chain, err := d.st.ChainByID(ctx, chainID)
 	if err != nil {
 		return err
