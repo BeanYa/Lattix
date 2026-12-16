@@ -9,21 +9,19 @@ const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://localhost:80
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: [
-      { find: '@', replacement: path.resolve(__dirname, './src') },
-      {
-        find: /^three$/,
-        replacement: path.resolve(__dirname, './node_modules/three/src/Three.js'),
+    alias: [{ find: '@', replacement: path.resolve(__dirname, './src') }],
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        // 隔离重依赖与按需加载的库，避免 ECharts/qrcode 被并入首屏或路由公共块。
+        manualChunks(id) {
+          if (/[\\/]node_modules[\\/](echarts|zrender)[\\/]/.test(id)) return 'echarts'
+          if (/[\\/]node_modules[\\/](qrcode|dijkstrajs|pngjs|yargs)[\\/]/.test(id)) return 'qrcode'
+          return undefined
+        },
       },
-      {
-        find: 'three/webgpu',
-        replacement: path.resolve(__dirname, './node_modules/three/src/Three.WebGPU.js'),
-      },
-      {
-        find: 'three/tsl',
-        replacement: path.resolve(__dirname, './node_modules/three/src/nodes/TSL.js'),
-      },
-    ],
+    },
   },
   server: {
     proxy: {

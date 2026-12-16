@@ -1,4 +1,7 @@
 import {
+  lazy,
+  memo,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -58,7 +61,6 @@ import {
   probeRoundTone,
   probeStripRounds,
 } from '@/components/server-probe-strip'
-import { TrafficStatsDialog } from '@/components/traffic-stats/TrafficStatsDialog'
 import { useTrafficStatsDialog } from '@/components/traffic-stats/use-traffic-stats-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -80,6 +82,7 @@ import { formatByteRate, formatDateTime, humanizeBytes } from '@/lib/format'
 import { formatPortRange } from '@/lib/ports'
 import { providerWebsiteUrl } from '@/lib/provider-website'
 import { isServerOnline, serverConnectionLabel, supportsAgentActions } from '@/lib/server-state'
+import { useContentState } from '@/lib/use-content-state'
 import { cn } from '@/lib/utils'
 import { useSortableGrid } from './use-sortable-grid'
 import { EXTERNAL_PROTOCOL_LABELS } from '@/pages/servers/external-exit-form'
@@ -94,6 +97,17 @@ import type {
   ServerMetricSeries,
   TrafficStatPoint,
 } from '@/lib/types'
+
+// 流量统计弹窗内部引入 ECharts：按需懒加载，确保 /servers 首屏不下载/解析图表库。
+const TrafficStatsDialog = lazy(() =>
+  import('@/components/traffic-stats/TrafficStatsDialog').then((module) => ({
+    default: module.TrafficStatsDialog,
+  })),
+)
+
+const EMPTY_PROBE_ROWS: CatalogProbeRow[] = []
+const EMPTY_SAMPLES: ServerMetrics[] = []
+const noop = () => {}
 
 interface ServerMonitorProps {
   servers: Server[]
@@ -721,7 +735,22 @@ function FactItem({
   )
 }
 
-function ServerCard({
+type ServerCardProps = Omit<
+  ServerMonitorProps,
+  'servers' | 'samples' | 'probes' | 'loading' | 'timezone' | 'onReorder' | 'reordering'
+> &
+  CardDragProps & {
+    server: Server
+    probeRows: CatalogProbeRow[]
+    probeTitle: string | null
+    samples: ServerMetrics[]
+    selected: boolean
+    timezone?: string
+    onSelect: (serverId: number) => void
+    onOpenDetail: (serverId: number) => void
+  }
+
+const ServerCard = memo(function ServerCard({
   server,
   probeRows,
   probeTitle,
@@ -741,20 +770,7 @@ function ServerCard({
   onDragHandleKeyDown,
   onDragHandleClick,
   ...actions
-}: Omit<
-  ServerMonitorProps,
-  'servers' | 'samples' | 'probes' | 'loading' | 'timezone' | 'onReorder' | 'reordering'
-> &
-  CardDragProps & {
-    server: Server
-    probeRows: CatalogProbeRow[]
-    probeTitle: string | null
-    samples: ServerMetrics[]
-    selected: boolean
-    timezone?: string
-    onSelect: () => void
-    onOpenDetail: () => void
-  }) {
+}: ServerCardProps) {
   const metrics = server.metrics
   const online = isServerOnline(server)
   const updating = server.connection_state === 'updating'
@@ -802,7 +818,7 @@ function ServerCard({
       data-state={selected ? 'selected' : undefined}
       aria-selected={isDragOverlay ? undefined : selected}
       aria-hidden={isDragOverlay ? true : undefined}
-      onClick={isDragOverlay ? undefined : onSelect}
+      onClick={isDragOverlay ? undefined : () => onSelect(server.id)}
     >
       <header className="sv-card-head">
         {showDragHandle ? (
@@ -836,7 +852,7 @@ function ServerCard({
           aria-label={`选择 ${server.alias}，${serverConnectionLabel(server.connection_state)}`}
           onClick={(event) => {
             event.stopPropagation()
-            onSelect()
+            onSelect(server.id)
           }}
         >
           {server.alias}
@@ -846,7 +862,7 @@ function ServerCard({
             variant="ghost"
             size="icon-sm"
             aria-label={`查看 ${server.alias} 详情与历史`}
-            onClick={() => onOpenDetail()}
+            onClick={() => onOpenDetail(server.id)}
           >
             <Maximize2Icon />
           </Button>
@@ -905,7 +921,7 @@ function ServerCard({
       ) : null}
     </article>
   )
-}
+})
 
 interface ChartSeries {
   label: string
@@ -1153,9 +1169,9 @@ function DetailDialog({
   timezone?: string
   onOpenTrafficStats: (server: Server) => void
 }) {
-  const [history, setHistory] = useState<ServerMetrics[]>([])
+  const [history, setHistory] = useContentState<ServerMetrics[]>([])
   const [loading, setLoading] = useState(false)
-  const [trafficHistory, setTrafficHistory] = useState<TrafficStatPoint[]>([])
+  const [trafficHistory, setTrafficHistory] = useContentState<TrafficStatPoint[]>([])
   const { notify } = useAppDialog()
 
   const openProviderPage = () => {
@@ -1178,7 +1194,7 @@ function DetailDialog({
       .then(setHistory)
       .catch(() => setHistory([]))
       .finally(() => setLoading(false))
-  }, [server])
+  }, [server, setHistory])
 
   // 流量统计历史与探针指标各自轮询（两类采样点不同步，流量图表使用自己的时间轴）。
   const loadTraffic = useCallback(() => {
@@ -1187,7 +1203,7 @@ function DetailDialog({
       .statsServerTrafficHistory(server.id)
       .then(setTrafficHistory)
       .catch(() => setTrafficHistory([]))
-  }, [server])
+  }, [server, setTrafficHistory])
 
   useEffect(() => {
     if (!open || !server) return
@@ -1538,7 +1554,7 @@ function DetailDialog({
 
 // ExternalServerCard 是未托管外部直链节点的简易卡片：没有 Agent，不做三网测速与
 // 性能监控，只展示协议/目标与「面板 → 节点」的 TCP 延迟（服务器页外部直链板使用）。
-export function ExternalServerCard({
+export const ExternalServerCard = memo(function ExternalServerCard({
   server,
   onEdit,
   onDelete,
@@ -1658,7 +1674,7 @@ export function ExternalServerCard({
       ) : null}
     </article>
   )
-}
+})
 
 export function ServerMonitorGrid(props: ServerMonitorProps) {
   const searchString = useSearch()
@@ -1680,6 +1696,38 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
   const [trafficStatsError, setTrafficStatsError] = useState('')
   const onTrafficStatsError = useCallback((message: string) => setTrafficStatsError(message), [])
   const trafficStatsDialog = useTrafficStatsDialog({ onError: onTrafficStatsError })
+
+  // 稳定卡片回调：父级重渲染/回调引用变化不穿透 React.memo，只有数据变化的卡片才重渲染。
+  const latestProps = useRef(props)
+  latestProps.current = props
+  const onEdit = useCallback((server: Server) => latestProps.current.onEdit(server), [])
+  const onRepair = useCallback((server: Server) => latestProps.current.onRepair(server), [])
+  const onCleanupXray = useCallback(
+    (server: Server) => latestProps.current.onCleanupXray(server),
+    [],
+  )
+  const onRebuildXray = useCallback(
+    (server: Server) => latestProps.current.onRebuildXray(server),
+    [],
+  )
+  const onRotateToken = useCallback(
+    (server: Server) => latestProps.current.onRotateToken(server),
+    [],
+  )
+  const onUpgrade = useCallback(
+    (server: Server, kind: 'xray' | 'agent') => latestProps.current.onUpgrade(server, kind),
+    [],
+  )
+  const onRenew = useCallback((server: Server) => latestProps.current.onRenew(server), [])
+  const onDelete = useCallback((server: Server) => latestProps.current.onDelete(server), [])
+  const handleSelectServer = useCallback((serverId: number) => setSelectedID(serverId), [])
+  const handleOpenDetail = useCallback((serverId: number) => setDetailServerID(serverId), [])
+  const openTrafficStatsRef = useRef(trafficStatsDialog.open)
+  openTrafficStatsRef.current = trafficStatsDialog.open
+  const openTrafficStats = useCallback((server: Server) => {
+    setTrafficStatsError('')
+    openTrafficStatsRef.current({ kind: 'server', serverId: server.id, serverName: server.alias })
+  }, [])
 
   const samplesByServer = useMemo(
     () => new Map(props.samples.map((series) => [series.server_id, series.samples])),
@@ -1767,11 +1815,6 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
     getLabel: (server) => server.alias,
   })
 
-  const openTrafficStats = (server: Server) => {
-    setTrafficStatsError('')
-    trafficStatsDialog.open({ kind: 'server', serverId: server.id, serverName: server.alias })
-  }
-
   if (props.loading) {
     return (
       <section className="sv-board">
@@ -1830,8 +1873,8 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
                 <ExternalServerCard
                   key={server.id}
                   server={server}
-                  onEdit={props.onEdit}
-                  onDelete={props.onDelete}
+                  onEdit={onEdit}
+                  onDelete={onDelete}
                   onOpenTrafficStats={openTrafficStats}
                   showDragHandle={canReorderExternal}
                   isDragPlaceholder={externalSort.activeDrag?.id === server.id}
@@ -1918,21 +1961,21 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
                 <ServerCard
                   key={server.id}
                   server={server}
-                  probeRows={probesByServer.get(server.id) ?? []}
+                  probeRows={probesByServer.get(server.id) ?? EMPTY_PROBE_ROWS}
                   probeTitle={probeTitle}
-                  samples={samplesByServer.get(server.id) ?? []}
+                  samples={samplesByServer.get(server.id) ?? EMPTY_SAMPLES}
                   selected={selected?.id === server.id}
                   timezone={props.timezone}
-                  onSelect={() => setSelectedID(server.id)}
-                  onOpenDetail={() => setDetailServerID(server.id)}
-                  onEdit={props.onEdit}
-                  onRepair={props.onRepair}
-                  onCleanupXray={props.onCleanupXray}
-                  onRebuildXray={props.onRebuildXray}
-                  onRotateToken={props.onRotateToken}
-                  onUpgrade={props.onUpgrade}
-                  onRenew={props.onRenew}
-                  onDelete={props.onDelete}
+                  onSelect={handleSelectServer}
+                  onOpenDetail={handleOpenDetail}
+                  onEdit={onEdit}
+                  onRepair={onRepair}
+                  onCleanupXray={onCleanupXray}
+                  onRebuildXray={onRebuildXray}
+                  onRotateToken={onRotateToken}
+                  onUpgrade={onUpgrade}
+                  onRenew={onRenew}
+                  onDelete={onDelete}
                   showDragHandle={canReorderManaged}
                   dragDisabled={isFiltered}
                   dragDisabledReason="搜索或筛选状态下暂不支持拖动排序，清除筛选后可调整顺序"
@@ -1962,21 +2005,21 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
             >
               <ServerCard
                 server={managedSort.activeDrag.item}
-                probeRows={probesByServer.get(managedSort.activeDrag.item.id) ?? []}
+                probeRows={probesByServer.get(managedSort.activeDrag.item.id) ?? EMPTY_PROBE_ROWS}
                 probeTitle={probeTitle}
-                samples={samplesByServer.get(managedSort.activeDrag.item.id) ?? []}
+                samples={samplesByServer.get(managedSort.activeDrag.item.id) ?? EMPTY_SAMPLES}
                 selected={selected?.id === managedSort.activeDrag.item.id}
                 timezone={props.timezone}
-                onSelect={() => {}}
-                onOpenDetail={() => {}}
-                onEdit={props.onEdit}
-                onRepair={props.onRepair}
-                onCleanupXray={props.onCleanupXray}
-                onRebuildXray={props.onRebuildXray}
-                onRotateToken={props.onRotateToken}
-                onUpgrade={props.onUpgrade}
-                onRenew={props.onRenew}
-                onDelete={props.onDelete}
+                onSelect={noop}
+                onOpenDetail={noop}
+                onEdit={onEdit}
+                onRepair={onRepair}
+                onCleanupXray={onCleanupXray}
+                onRebuildXray={onRebuildXray}
+                onRotateToken={onRotateToken}
+                onUpgrade={onUpgrade}
+                onRenew={onRenew}
+                onDelete={onDelete}
                 showDragHandle={canReorderManaged}
                 isDragOverlay
               />
@@ -1996,8 +2039,8 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
             >
               <ExternalServerCard
                 server={externalSort.activeDrag.item}
-                onEdit={props.onEdit}
-                onDelete={props.onDelete}
+                onEdit={onEdit}
+                onDelete={onDelete}
                 onOpenTrafficStats={openTrafficStats}
                 showDragHandle={canReorderExternal}
                 isDragOverlay
@@ -2006,10 +2049,18 @@ export function ServerMonitorGrid(props: ServerMonitorProps) {
             document.body,
           )
         : null}
-      <TrafficStatsDialog controller={trafficStatsDialog} />
+      {trafficStatsDialog.scope !== null ? (
+        <Suspense fallback={null}>
+          <TrafficStatsDialog controller={trafficStatsDialog} />
+        </Suspense>
+      ) : null}
       <DetailDialog
         server={detailServer}
-        probeRows={detailServer ? (probesByServer.get(detailServer.id) ?? []) : []}
+        probeRows={
+          detailServer
+            ? (probesByServer.get(detailServer.id) ?? EMPTY_PROBE_ROWS)
+            : EMPTY_PROBE_ROWS
+        }
         probeTitle={probeTitle}
         open={detailServer !== null}
         onOpenChange={(open) => {

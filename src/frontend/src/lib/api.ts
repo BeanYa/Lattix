@@ -546,9 +546,10 @@ export const api = {
     return result
   },
   restartPanel: () => requester.post<{ status: string }>('/api/panel/restart', {}),
-  panelState: () =>
+  panelState: (options?: RequestOptions) =>
     requester.get<PanelLifecycleSnapshot>('/api/panel/state', undefined, {
       display: 'silent',
+      ...options,
     }),
   panelRuntime: (options?: RequestOptions) =>
     requester.get<PanelRuntimeSnapshot>('/api/panel/runtime', undefined, options),

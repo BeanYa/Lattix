@@ -27,10 +27,12 @@ import {
 } from '@/components/ui/select'
 import { api, errorMessage } from '@/lib/api'
 import { useAppDialog } from '@/lib/app-dialog'
+import { reconcileArray } from '@/lib/equality'
 import { formatDateTime } from '@/lib/format'
 import { useOperationProgress } from '@/lib/operation-progress-context'
 import { isServerOnline } from '@/lib/server-state'
 import { useTimezone } from '@/lib/timezone'
+import { useContentList, useContentState } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
 
 import './servers.css'
@@ -56,9 +58,12 @@ export default function Servers() {
   const { timezone } = useTimezone()
   const { confirm, notify } = useAppDialog()
   const { showOperation } = useOperationProgress()
-  const [servers, setServers] = useState<Server[]>([])
-  const [metricSamples, setMetricSamples] = useState<ServerMetricSeries[]>([])
-  const [probes, setProbes] = useState<CatalogProbeStats | null>(null)
+  const [servers, setServers] = useContentList<Server>([], (server) => server.id)
+  const [metricSamples, setMetricSamples] = useContentList<ServerMetricSeries>(
+    [],
+    (series) => series.server_id,
+  )
+  const [probes, setProbes] = useContentState<CatalogProbeStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [reordering, setReordering] = useState(false)
@@ -157,28 +162,35 @@ export default function Servers() {
     }
   }, [])
 
-  const load = useCallback(async (silent = false, signal?: AbortSignal) => {
-    const request = ++serverListRequest.current
-    const options = signal
-      ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
-      : silent
-        ? { display: 'silent' as const }
-        : undefined
-    try {
-      const nextServers = await api.servers(options)
-      if (signal?.aborted || request !== serverListRequest.current) return
-      const resolved = pendingOrderRef.current
-        ? applyServerSubsetOrder(nextServers, pendingOrderRef.current)
-        : nextServers
-      serversRef.current = resolved
-      setServers(resolved)
-    } catch (err) {
-      if (signal?.aborted || request !== serverListRequest.current) return
-      setError(errorMessage(err))
-    } finally {
-      if (!signal?.aborted && request === serverListRequest.current) setLoading(false)
-    }
-  }, [])
+  const load = useCallback(
+    async (silent = false, signal?: AbortSignal) => {
+      const request = ++serverListRequest.current
+      const options = signal
+        ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
+        : silent
+          ? { display: 'silent' as const }
+          : undefined
+      try {
+        const nextServers = await api.servers(options)
+        if (signal?.aborted || request !== serverListRequest.current) return true
+        const resolved = pendingOrderRef.current
+          ? applyServerSubsetOrder(nextServers, pendingOrderRef.current)
+          : nextServers
+        const merged = reconcileArray(serversRef.current, resolved, (server) => server.id)
+        serversRef.current = merged
+        setServers(merged)
+        setError('')
+        return true
+      } catch (err) {
+        if (signal?.aborted || request !== serverListRequest.current) return true
+        setError(errorMessage(err))
+        return false
+      } finally {
+        if (!signal?.aborted && request === serverListRequest.current) setLoading(false)
+      }
+    },
+    [setServers],
+  )
 
   const onReorderServers = useCallback(
     async (orderedSubsetIds: number[]) => {
@@ -224,7 +236,7 @@ export default function Servers() {
         }
       }
     },
-    [load],
+    [load, setServers],
   )
 
   const loadProviders = useCallback(
@@ -269,7 +281,7 @@ export default function Servers() {
       active = false
       clearInterval(timer)
     }
-  }, [])
+  }, [setMetricSamples, setProbes])
 
   const createForm = useServerCreateForm({
     onCreated: (res) => {

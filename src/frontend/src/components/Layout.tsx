@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import {
   ActivityIcon,
@@ -21,10 +21,11 @@ import LattixMark from '@/components/LattixMark'
 import ThemeToggle from '@/components/ThemeToggle'
 import UpdateOverlay from '@/components/UpdateOverlay'
 import { OperationProgressProvider } from '@/components/OperationProgressProvider'
-import { api, errorMessage } from '@/lib/api'
+import { errorMessage } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
+import { usePanelLifecycleSnapshot, type PanelLifecycleView } from '@/lib/panel-lifecycle'
 import { useRequestState } from '@/lib/request-state'
-import type { PanelLifecycleSnapshot, PanelLifecycleState } from '@/lib/types'
+import type { PanelLifecycleState } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 const navItems = [
@@ -72,14 +73,32 @@ const panelStateTone: Record<PanelLifecycleState, { label: string; className: st
   faulted: { label: 'FAULTED', className: 'is-red' },
 }
 
-function PanelStateBadge({ snapshot }: { snapshot: PanelLifecycleSnapshot | null }) {
-  const tone = snapshot
-    ? panelStateTone[snapshot.state]
-    : { label: 'OFFLINE', className: 'is-muted' }
-  const title = snapshot?.fault ? `Panel ${tone.label}: ${snapshot.fault}` : `Panel ${tone.label}`
+function PanelStateBadge({ view }: { view: PanelLifecycleView }) {
+  const snapshot = view.snapshot
+  const tone =
+    view.connection === 'live' && snapshot
+      ? panelStateTone[snapshot.state]
+      : view.connection === 'offline'
+        ? { label: 'OFFLINE', className: 'is-muted' }
+        : { label: 'RECONNECTING', className: 'is-warn' }
+  const title =
+    view.connection === 'live' && snapshot
+      ? snapshot.fault
+        ? `Panel ${tone.label}: ${snapshot.fault}`
+        : `Panel ${tone.label}`
+      : view.connection === 'reconnecting'
+        ? 'Panel RECONNECTING: 连接恢复中（重连中），保留上次快照'
+        : view.connection === 'connecting'
+          ? 'Panel RECONNECTING: 正在连接面板状态'
+          : 'Panel OFFLINE: 暂时无法读取 /api/panel/state'
 
   return (
-    <span role="status" title={title} className={cn('cg-status', tone.className)}>
+    <span
+      role="status"
+      data-panel-connection={view.connection}
+      title={title}
+      className={cn('cg-status', tone.className)}
+    >
       {tone.label}
     </span>
   )
@@ -125,27 +144,9 @@ export default function Layout({ children }: { children: ReactNode }) {
   const { foregroundPendingCount } = useRequestState()
   const [, navigate] = useLocation()
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const [panelState, setPanelState] = useState<PanelLifecycleSnapshot | null>(null)
+  const panelView = usePanelLifecycleSnapshot()
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
-
-  useEffect(() => {
-    let active = true
-    const refresh = async () => {
-      try {
-        const snapshot = await api.panelState()
-        if (active) setPanelState(snapshot)
-      } catch {
-        if (active) setPanelState(null)
-      }
-    }
-    void refresh()
-    const timer = window.setInterval(refresh, 5000)
-    return () => {
-      active = false
-      window.clearInterval(timer)
-    }
-  }, [])
 
   const onLogout = async () => {
     setLoggingOut(true)
@@ -200,7 +201,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           </Link>
 
           <div className="cg-commandbar-meta">
-            <PanelStateBadge snapshot={panelState} />
+            <PanelStateBadge view={panelView} />
             <span className="cg-commandbar-date">
               {new Intl.DateTimeFormat('zh-CN', {
                 month: '2-digit',
@@ -278,7 +279,7 @@ export default function Layout({ children }: { children: ReactNode }) {
             <div className="cg-sidebar-footer">
               <div className="cg-sidebar-state">
                 <span className="cg-micro">PANEL</span>
-                <PanelStateBadge snapshot={panelState} />
+                <PanelStateBadge view={panelView} />
               </div>
               <p className="cg-sidebar-note">NETWORK CONTROL / SELF-HOSTED</p>
             </div>

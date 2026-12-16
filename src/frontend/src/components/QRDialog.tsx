@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import QRCode from 'qrcode'
 
 import {
   Dialog,
@@ -27,13 +26,17 @@ export function QRDialog({
       setGenerated(null)
       return
     }
-    QRCode.toDataURL(text, { margin: 2, width: 320 })
-      .then((dataURL) => {
+    const generate = async () => {
+      try {
+        // 打开对话框时才动态加载 qrcode，避免把二维码编码器打进 /users 与 /subscription 首包。
+        const QRCode = (await import('qrcode')).default
+        const dataURL = await QRCode.toDataURL(text, { margin: 2, width: 320 })
         if (!cancelled) setGenerated({ text, dataURL })
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) setGenerated(null)
-      })
+      }
+    }
+    void generate()
     return () => {
       cancelled = true
     }
