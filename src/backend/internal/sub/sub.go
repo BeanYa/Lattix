@@ -475,7 +475,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", file.ContentType)
 	w.Header().Set("X-Lattix-Subscription-Revision", strconv.FormatInt(file.Revision, 10))
 	w.Header().Set("Last-Modified", file.GeneratedAt.UTC().Format(http.TimeFormat))
-	w.Header().Set("ETag", etag)
+	etagHeader := etag
+	if r.Method != http.MethodHead && requestAcceptsGzip(r) && !isUpgradeRequest(r) &&
+		len(file.Content) > gzipMinSize && compressibleContentType(file.ContentType) &&
+		w.Header().Get("Content-Encoding") == "" {
+		// gzip 压缩响应对应弱 ETag；304 也返回同一弱标识，保持一致。
+		etagHeader = weakenETag(etag)
+	}
+	w.Header().Set("ETag", etagHeader)
 	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -483,11 +490,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(file.Content)
 }
 
-// etagMatches 解析 If-None-Match（支持 "*"、逗号分隔与弱比较 W/"..."）。
+// etagMatches 解析 If-None-Match（支持 "*"、逗号分隔与强弱 ETag 兼容比较）。
 func etagMatches(header, etag string) bool {
 	if header == "" || etag == "" {
 		return false
 	}
+	current := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
 	for _, candidate := range strings.Split(header, ",") {
 		candidate = strings.TrimSpace(candidate)
 		if candidate == "" {
@@ -497,7 +505,7 @@ func etagMatches(header, etag string) bool {
 			return true
 		}
 		candidate = strings.TrimPrefix(candidate, "W/")
-		if candidate == etag {
+		if candidate == current {
 			return true
 		}
 	}

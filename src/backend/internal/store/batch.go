@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -411,12 +412,26 @@ func (s *Store) ChainRevisionsByIDs(ctx context.Context, ids []int64) (map[int64
 			return nil, err
 		}
 		for rows.Next() {
-			revision, err := scanRevision(rows)
-			if err != nil {
+			var revision ChainRevision
+			var forced int
+			var snapshot string
+			var published sql.NullTime
+			if err := rows.Scan(&revision.ID, &revision.ChainID, &revision.RevisionNo, &revision.Status,
+				&forced, &snapshot, &revision.Error, &revision.CreatedAt, &published); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			out[revision.ID] = *revision
+			revision.Forced = forced != 0
+			if err := json.Unmarshal([]byte(snapshot), &revision.Snapshot); err != nil {
+				// 单条坏 JSON 不得清空整批：跳过该修订，其余链仍返回完整 revision 信息。
+				log.Printf("store: skip malformed chain revision %d snapshot: %v", revision.ID, err)
+				continue
+			}
+			if published.Valid {
+				t := published.Time
+				revision.PublishedAt = &t
+			}
+			out[revision.ID] = revision
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
@@ -689,7 +704,9 @@ func (s *Store) AllChainHopGraphs(ctx context.Context) (map[int64]map[int]ChainH
 		g.SyncPending = pending
 		if b.TemplateID != 0 {
 			if err := json.Unmarshal([]byte(raw), &b.Overrides); err != nil {
-				return nil, err
+				// 单条坏绑定 JSON 只跳过该绑定，不影响其他链/图。
+				log.Printf("store: skip malformed orchestration binding chain=%d seq=%d: %v", chainID, seq, err)
+				continue
 			}
 			g.Binding = &b
 		}

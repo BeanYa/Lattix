@@ -17,7 +17,7 @@ const (
 // 写入器与收尾函数（必须在 handler 返回前排空/关闭 gzip 流）。不满足条件
 // （不支持 gzip、WebSocket Upgrade、已压缩/二进制大流）时零开销透传。
 func WithGzipResponse(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, func()) {
-	if r == nil || !requestAcceptsGzip(r) || isUpgradeRequest(r) {
+	if r == nil || r.Method == http.MethodHead || !requestAcceptsGzip(r) || isUpgradeRequest(r) {
 		return w, func() {}
 	}
 	gw := &GzipResponseWriter{underlying: w, request: r}
@@ -167,6 +167,10 @@ func (g *GzipResponseWriter) decide() {
 		header.Set("Content-Encoding", "gzip")
 		addVaryAcceptEncoding(header)
 		header.Del("Content-Length")
+		// 压缩后的字节表示与未压缩表示不同，强 ETag 必须降级为弱 ETag。
+		if etag := header.Get("ETag"); etag != "" {
+			header.Set("ETag", weakenETag(etag))
+		}
 	}
 	g.underlying.WriteHeader(status)
 	if g.buf.Len() > 0 {
@@ -249,4 +253,12 @@ func (g *GzipResponseWriter) ObserveID() string {
 		return target.ObserveID()
 	}
 	return ""
+}
+
+// weakenETag 把强 ETag 转为弱 ETag（幂等）。
+func weakenETag(etag string) string {
+	if etag == "" || strings.HasPrefix(etag, "W/") {
+		return etag
+	}
+	return "W/" + etag
 }

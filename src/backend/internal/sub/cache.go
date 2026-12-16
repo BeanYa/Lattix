@@ -11,7 +11,12 @@ import (
 	"lattix/backend/internal/store"
 )
 
-const publishedFileCacheCapacity = 256
+const (
+	publishedFileCacheCapacity = 256
+	publishedFileCacheMaxBytes = int64(64 << 20)
+	ruleArtifactsCacheCapacity = 256
+	ruleArtifactsCacheMaxBytes = int64(48 << 20)
+)
 
 type publishedFileKey struct {
 	userID int64
@@ -22,15 +27,20 @@ type publishedFileCacheEntry struct {
 	key  publishedFileKey
 	file store.SubscriptionFile
 	etag string
+	size int64
 }
 
 // publishedFileCache 是有界的进程内 LRU：热订阅请求直接命中内存，避免反复读取
-// SQLite subscription_files.content BLOB 与重复计算 sha256。
+// SQLite subscription_files.content BLOB 与重复计算 sha256。per-user generation
+// 防止读穿请求在发布失效之后把旧快照/旧 ETag 写回缓存。
 type publishedFileCache struct {
-	mu       sync.Mutex
-	entries  map[publishedFileKey]*list.Element
-	order    *list.List
-	capacity int
+	mu          sync.Mutex
+	entries     map[publishedFileKey]*list.Element
+	order       *list.List
+	capacity    int
+	maxBytes    int64
+	totalBytes  int64
+	generations map[int64]uint64
 }
 
 func (c *publishedFileCache) ensureLocked() {
@@ -43,6 +53,19 @@ func (c *publishedFileCache) ensureLocked() {
 	if c.capacity <= 0 {
 		c.capacity = publishedFileCacheCapacity
 	}
+	if c.maxBytes <= 0 {
+		c.maxBytes = publishedFileCacheMaxBytes
+	}
+	if c.generations == nil {
+		c.generations = make(map[int64]uint64)
+	}
+}
+
+func (c *publishedFileCache) generationFor(userID int64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked()
+	return c.generations[userID]
 }
 
 func (c *publishedFileCache) get(key publishedFileKey) (store.SubscriptionFile, string, bool) {
@@ -60,43 +83,68 @@ func (c *publishedFileCache) get(key publishedFileKey) (store.SubscriptionFile, 
 	return entry.file, entry.etag, true
 }
 
-func (c *publishedFileCache) put(key publishedFileKey, file store.SubscriptionFile, etag string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.ensureLocked()
-	if element, ok := c.entries[key]; ok {
-		entry := element.Value.(*publishedFileCacheEntry)
-		entry.file = file
-		entry.etag = etag
-		c.order.MoveToFront(element)
-		return
+func (c *publishedFileCache) removeEntryLocked(element *list.Element) {
+	entry := element.Value.(*publishedFileCacheEntry)
+	c.order.Remove(element)
+	delete(c.entries, entry.key)
+	c.totalBytes -= entry.size
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
 	}
-	entry := &publishedFileCacheEntry{key: key, file: file, etag: etag}
+}
+
+// upsertLocked 写入/替换单条 LRU 项，超出条目数或字节上限时淘汰最久未用项。
+// 单条内容超过字节上限时拒绝缓存（调用方仍直接返回内存中的内容）。
+func (c *publishedFileCache) upsertLocked(key publishedFileKey, file store.SubscriptionFile, etag string) bool {
+	size := int64(len(file.Content))
+	if element, ok := c.entries[key]; ok {
+		c.removeEntryLocked(element)
+	}
+	if size > c.maxBytes {
+		return false
+	}
+	entry := &publishedFileCacheEntry{key: key, file: file, etag: etag, size: size}
 	element := c.order.PushFront(entry)
 	c.entries[key] = element
-	for c.order.Len() > c.capacity {
+	c.totalBytes += size
+	for c.order.Len() > c.capacity || c.totalBytes > c.maxBytes {
 		oldest := c.order.Back()
 		if oldest == nil {
 			break
 		}
-		c.order.Remove(oldest)
-		old := oldest.Value.(*publishedFileCacheEntry)
-		delete(c.entries, old.key)
+		c.removeEntryLocked(oldest)
 	}
+	return true
+}
+
+func (c *publishedFileCache) put(key publishedFileKey, file store.SubscriptionFile, etag string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked()
+	c.upsertLocked(key, file, etag)
+}
+
+// putIfGeneration 仅在读穿开始后该用户未发生失效（generation 未变）时写回缓存。
+// 返回 current=false 表示期间已失效，调用方应重读数据库而不能写回旧快照。
+func (c *publishedFileCache) putIfGeneration(key publishedFileKey, file store.SubscriptionFile, etag string, gen uint64) (current bool, cached bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked()
+	if c.generations[key.userID] != gen {
+		return false, false
+	}
+	return true, c.upsertLocked(key, file, etag)
 }
 
 func (c *publishedFileCache) invalidateUser(userID int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries == nil {
-		return
-	}
+	c.ensureLocked()
+	c.generations[userID]++
 	for key, element := range c.entries {
-		if key.userID != userID {
-			continue
+		if key.userID == userID {
+			c.removeEntryLocked(element)
 		}
-		c.order.Remove(element)
-		delete(c.entries, key)
 	}
 }
 
@@ -106,33 +154,47 @@ func (s *Server) invalidatePublishedFiles(userID int64) {
 
 func (s *Server) loadPublishedSubscriptionFile(ctx context.Context, userID int64, format string) (store.SubscriptionFile, string, error) {
 	key := publishedFileKey{userID: userID, format: format}
-	if file, etag, ok := s.publishedFiles.get(key); ok {
-		return file, etag, nil
+	for attempt := 0; attempt < 4; attempt++ {
+		if file, etag, ok := s.publishedFiles.get(key); ok {
+			return file, etag, nil
+		}
+		gen := s.publishedFiles.generationFor(userID)
+		file, err := s.st.PublishedSubscriptionFile(ctx, userID, format)
+		if err != nil {
+			return store.SubscriptionFile{}, "", err
+		}
+		sum := sha256.Sum256(file.Content)
+		etag := `"` + hex.EncodeToString(sum[:]) + `"`
+		current, _ := s.publishedFiles.putIfGeneration(key, file, etag, gen)
+		if current {
+			return file, etag, nil
+		}
+		// 读取期间有新发布失效：重新检查缓存/重读数据库，绝不写回旧快照。
 	}
+	// 极端连续发布场景：直接返回数据库最新读取（不写入缓存，避免再次竞争）。
 	file, err := s.st.PublishedSubscriptionFile(ctx, userID, format)
 	if err != nil {
 		return store.SubscriptionFile{}, "", err
 	}
 	sum := sha256.Sum256(file.Content)
-	etag := `"` + hex.EncodeToString(sum[:]) + `"`
-	s.publishedFiles.put(key, file, etag)
-	return file, etag, nil
+	return file, `"` + hex.EncodeToString(sum[:]) + `"`, nil
 }
-
-const ruleArtifactsCacheCapacity = 256
 
 type ruleArtifactsCacheEntry struct {
 	key     string
 	mihomo  []byte
 	singbox []byte
 	quanx   []byte
+	size    int64
 }
 
 type ruleArtifactsCache struct {
-	mu       sync.Mutex
-	entries  map[string]*list.Element
-	order    *list.List
-	capacity int
+	mu         sync.Mutex
+	entries    map[string]*list.Element
+	order      *list.List
+	capacity   int
+	maxBytes   int64
+	totalBytes int64
 }
 
 func (c *ruleArtifactsCache) ensureLocked() {
@@ -144,6 +206,9 @@ func (c *ruleArtifactsCache) ensureLocked() {
 	}
 	if c.capacity <= 0 {
 		c.capacity = ruleArtifactsCacheCapacity
+	}
+	if c.maxBytes <= 0 {
+		c.maxBytes = ruleArtifactsCacheMaxBytes
 	}
 }
 
@@ -161,25 +226,36 @@ func (c *ruleArtifactsCache) get(key string) *ruleArtifactsCacheEntry {
 	return element.Value.(*ruleArtifactsCacheEntry)
 }
 
+func (c *ruleArtifactsCache) removeEntryLocked(element *list.Element) {
+	entry := element.Value.(*ruleArtifactsCacheEntry)
+	c.order.Remove(element)
+	delete(c.entries, entry.key)
+	c.totalBytes -= entry.size
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+}
+
 func (c *ruleArtifactsCache) put(entry *ruleArtifactsCacheEntry) {
+	entry.size = int64(len(entry.mihomo) + len(entry.singbox) + len(entry.quanx))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureLocked()
 	if element, ok := c.entries[entry.key]; ok {
-		element.Value = entry
-		c.order.MoveToFront(element)
+		c.removeEntryLocked(element)
+	}
+	if entry.size > c.maxBytes {
 		return
 	}
 	element := c.order.PushFront(entry)
 	c.entries[entry.key] = element
-	for c.order.Len() > c.capacity {
+	c.totalBytes += entry.size
+	for c.order.Len() > c.capacity || c.totalBytes > c.maxBytes {
 		oldest := c.order.Back()
 		if oldest == nil {
 			break
 		}
-		c.order.Remove(oldest)
-		old := oldest.Value.(*ruleArtifactsCacheEntry)
-		delete(c.entries, old.key)
+		c.removeEntryLocked(oldest)
 	}
 }
 

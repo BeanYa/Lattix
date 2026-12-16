@@ -44,6 +44,7 @@ func (s *Store) ReplaceExchangeRates(ctx context.Context, rates []ExchangeRate) 
 		return err
 	}
 	s.caches.exchangeMu.Lock()
+	s.caches.exchangeGen++
 	s.caches.exchangeValid = false
 	s.caches.exchange = nil
 	s.caches.exchangeMu.Unlock()
@@ -57,6 +58,7 @@ func (s *Store) ExchangeRates(ctx context.Context) ([]ExchangeRate, error) {
 		s.caches.exchangeMu.RUnlock()
 		return out, nil
 	}
+	gen := s.caches.exchangeGen
 	s.caches.exchangeMu.RUnlock()
 	rows, err := s.conn.QueryContext(ctx, `SELECT base_currency, quote_currency, rate, rate_date, source, fetched_at FROM exchange_rates ORDER BY base_currency, quote_currency`)
 	if err != nil {
@@ -75,8 +77,11 @@ func (s *Store) ExchangeRates(ctx context.Context) ([]ExchangeRate, error) {
 		return nil, err
 	}
 	s.caches.exchangeMu.Lock()
-	s.caches.exchange = append([]ExchangeRate(nil), out...)
-	s.caches.exchangeValid = true
+	if s.caches.exchangeGen == gen {
+		s.caches.exchangeGen++
+		s.caches.exchange = append([]ExchangeRate(nil), out...)
+		s.caches.exchangeValid = true
+	}
 	s.caches.exchangeMu.Unlock()
 	return out, nil
 }
@@ -97,6 +102,7 @@ func (s *Store) ListCustomExchangeRates(ctx context.Context) ([]CustomExchangeRa
 		s.caches.customExchangeMu.RUnlock()
 		return out, nil
 	}
+	gen := s.caches.customExchangeGen
 	s.caches.customExchangeMu.RUnlock()
 	rows, err := s.conn.QueryContext(ctx, `SELECT id, source_currency, source_amount, target_currency, target_amount, enabled, updated_at FROM custom_exchange_rates ORDER BY id`)
 	if err != nil {
@@ -115,8 +121,11 @@ func (s *Store) ListCustomExchangeRates(ctx context.Context) ([]CustomExchangeRa
 		return nil, err
 	}
 	s.caches.customExchangeMu.Lock()
-	s.caches.customExchange = append([]CustomExchangeRate(nil), out...)
-	s.caches.customExchangeValid = true
+	if s.caches.customExchangeGen == gen {
+		s.caches.customExchangeGen++
+		s.caches.customExchange = append([]CustomExchangeRate(nil), out...)
+		s.caches.customExchangeValid = true
+	}
 	s.caches.customExchangeMu.Unlock()
 	return out, nil
 }
@@ -160,6 +169,7 @@ func (s *Store) UpsertCustomExchangeRate(ctx context.Context, r CustomExchangeRa
 		return 0, err
 	}
 	s.caches.customExchangeMu.Lock()
+	s.caches.customExchangeGen++
 	s.caches.customExchangeValid = false
 	s.caches.customExchange = nil
 	s.caches.customExchangeMu.Unlock()
@@ -172,6 +182,7 @@ func (s *Store) DeleteCustomExchangeRate(ctx context.Context, id int64) error {
 		return err
 	}
 	s.caches.customExchangeMu.Lock()
+	s.caches.customExchangeGen++
 	s.caches.customExchangeValid = false
 	s.caches.customExchange = nil
 	s.caches.customExchangeMu.Unlock()

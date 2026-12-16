@@ -76,10 +76,10 @@ type chainAccessMeta struct {
 	multiplier int
 }
 
-// loadPublishedChainCatalog 在写事务开始前一次性加载所有未删除链的已发布修订，
-// 把快照解析一次并构建 node/hop/外部出口映射表。
-func (s *Store) loadPublishedChainCatalog(ctx context.Context) (*publishedChainCatalog, error) {
-	rows, err := s.conn.QueryContext(ctx, `SELECT c.id, c.service_node_id, c.published_revision_id,
+// loadPublishedChainCatalog 与后续流量写入处于同一 BEGIN IMMEDIATE 事务快照内，
+// 一次性加载所有未删除链的已发布修订，把快照解析一次并构建 node/hop/外部出口映射表。
+func (s *Store) loadPublishedChainCatalog(ctx context.Context, tx sqlTx) (*publishedChainCatalog, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT c.id, c.service_node_id, c.published_revision_id,
 		c.traffic_multiplier_milli, r.snapshot FROM chains c
 		JOIN chain_revisions r ON r.id=c.published_revision_id
 		WHERE c.deleted_at IS NULL ORDER BY c.id`)
@@ -127,13 +127,13 @@ func (s *Store) loadPublishedChainCatalog(ctx context.Context) (*publishedChainC
 	return catalog, rows.Err()
 }
 
-// loadFrameAccessOwners 在写事务前批量加载本服务器共享端点上的用户分配与链访问元数据，
-// 使一帧内多用户 access/group 计数不再在事务内逐条 JOIN 查询。
-func (s *Store) loadFrameAccessOwners(ctx context.Context, serverID int64, needAccess, needGroup bool) (map[int64]accessChainOwner, map[int64]chainAccessMeta, error) {
+// loadFrameAccessOwners 在同一写事务内批量加载本服务器共享端点上的用户分配与链访问
+// 元数据，使一帧内多用户 access/group 计数不必逐条 JOIN 查询且与游标写入同快照。
+func (s *Store) loadFrameAccessOwners(ctx context.Context, tx sqlTx, serverID int64, needAccess, needGroup bool) (map[int64]accessChainOwner, map[int64]chainAccessMeta, error) {
 	owners := make(map[int64]accessChainOwner)
 	groupChains := make(map[int64]chainAccessMeta)
 	if needAccess {
-		rows, err := s.conn.QueryContext(ctx, `SELECT a.id, u.uuid, c.id, c.published_revision_id, c.traffic_multiplier_milli
+		rows, err := tx.QueryContext(ctx, `SELECT a.id, u.uuid, c.id, c.published_revision_id, c.traffic_multiplier_milli
 			FROM user_chain_assignments a JOIN users u ON u.id=a.user_id
 			JOIN chains c ON c.id=a.chain_id JOIN shared_endpoints e ON e.id=c.endpoint_id
 			WHERE e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`, serverID)
@@ -156,7 +156,7 @@ func (s *Store) loadFrameAccessOwners(ctx context.Context, serverID int64, needA
 		rows.Close()
 	}
 	if needAccess || needGroup {
-		rows, err := s.conn.QueryContext(ctx, `SELECT c.id, c.published_revision_id, c.traffic_multiplier_milli
+		rows, err := tx.QueryContext(ctx, `SELECT c.id, c.published_revision_id, c.traffic_multiplier_milli
 			FROM chains c JOIN shared_endpoints e ON e.id=c.endpoint_id
 			WHERE e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`, serverID)
 		if err != nil {
@@ -200,11 +200,18 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 			needGroup = true
 		}
 	}
-	catalog, err := s.loadPublishedChainCatalog(ctx)
+	// 预加载查询与后续游标/流量写入必须处于同一 BEGIN IMMEDIATE 事务快照，
+	// 避免并发编辑/删链/改倍率导致无发布映射与游标数据跨快照不一致。
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
-	accessOwners, groupChains, err := s.loadFrameAccessOwners(ctx, serverID, needAccess, needGroup)
+	defer tx.Rollback()
+	catalog, err := s.loadPublishedChainCatalog(ctx, tx)
+	if err != nil {
+		return err
+	}
+	accessOwners, groupChains, err := s.loadFrameAccessOwners(ctx, tx, serverID, needAccess, needGroup)
 	if err != nil {
 		return err
 	}
@@ -239,12 +246,6 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 		up         int64
 		down       int64
 	}
-
-	tx, err := s.beginImmediate(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 
 	cursors := make(map[string]cursorState)
 	cursorRows, err := tx.QueryContext(ctx, `SELECT counter_key, instance_id, up, down FROM traffic_cursors WHERE server_id=?`, serverID)

@@ -87,6 +87,7 @@ func EffectivePanelShort(raw string) string {
 // 低频只读设置键命中进程内缓存，写路径（SetSetting/DeleteSetting/ApplySettings）精确失效。
 func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 	cacheable := cachedSettingKeys[key]
+	var gen uint64
 	if cacheable {
 		s.caches.settingsMu.RLock()
 		if s.caches.settings != nil {
@@ -95,6 +96,7 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 				return cached, nil
 			}
 		}
+		gen = s.caches.settingsGen
 		s.caches.settingsMu.RUnlock()
 	}
 	var v string
@@ -105,8 +107,10 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("get setting %s: %w", key, err)
 	}
-	if cacheable {
-		s.cacheSetting(key, v)
+	// agent/server 设置未建立时为空串，后续 ensureDefault* 会写入默认值；空串不入
+	// 缓存，避免默认写入期间并发其他设置失效导致空值脏缓存残留。
+	if cacheable && !(v == "" && (key == SettingAgentSettings || key == SettingServerSettings)) {
+		s.cacheSettingIfGeneration(key, v, gen)
 	}
 	return v, nil
 }
@@ -205,6 +209,47 @@ func (s *Store) PanelInstanceID(ctx context.Context) (string, error) {
 	return cached, nil
 }
 
+// ensureDefaultAgentSettings 在显式写事务内创建默认 Agent 设置并回读真实值：
+// 即使并发更新已写入非空值，条件 upsert 也不会覆盖，且回读保证返回数据库实际值。
+func (s *Store) ensureDefaultAgentSettings(ctx context.Context) (string, error) {
+	gen := s.settingsGeneration()
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, SettingAgentSettings).Scan(&raw)
+	if err == nil && raw != "" {
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		s.cacheSettingIfGeneration(SettingAgentSettings, raw, gen)
+		return raw, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("get agent settings: %w", err)
+	}
+	defaults := shared.DefaultAgentSettings()
+	encoded, err := json.Marshal(defaults)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value = ''`,
+		SettingAgentSettings, string(encoded)); err != nil {
+		return "", fmt.Errorf("save default agent settings: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, SettingAgentSettings).Scan(&raw); err != nil {
+		return "", fmt.Errorf("read default agent settings: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.cacheSettingIfGeneration(SettingAgentSettings, raw, gen)
+	return raw, nil
+}
+
 // AgentSettings returns the global desired Agent settings, creating defaults
 // on first use.
 func (s *Store) AgentSettings(ctx context.Context) (shared.AgentSettings, error) {
@@ -214,6 +259,7 @@ func (s *Store) AgentSettings(ctx context.Context) (shared.AgentSettings, error)
 		s.caches.agentMu.RUnlock()
 		return settings, nil
 	}
+	gen := s.caches.agentGen
 	s.caches.agentMu.RUnlock()
 
 	raw, err := s.GetSetting(ctx, SettingAgentSettings)
@@ -221,19 +267,10 @@ func (s *Store) AgentSettings(ctx context.Context) (shared.AgentSettings, error)
 		return shared.AgentSettings{}, err
 	}
 	if raw == "" {
-		defaults := shared.DefaultAgentSettings()
-		encoded, err := json.Marshal(defaults)
+		raw, err = s.ensureDefaultAgentSettings(ctx)
 		if err != nil {
 			return shared.AgentSettings{}, err
 		}
-		if _, err := s.conn.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
-			ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value = ''`,
-			SettingAgentSettings, string(encoded)); err != nil {
-			return shared.AgentSettings{}, err
-		}
-		raw = string(encoded)
-		s.invalidateSetting(SettingAgentSettings)
-		s.cacheSetting(SettingAgentSettings, raw)
 	}
 	var settings shared.AgentSettings
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
@@ -243,8 +280,11 @@ func (s *Store) AgentSettings(ctx context.Context) (shared.AgentSettings, error)
 		return shared.AgentSettings{}, fmt.Errorf("validate stored agent settings: %w", err)
 	}
 	s.caches.agentMu.Lock()
-	s.caches.agent = settings
-	s.caches.agentValid = true
+	if s.caches.agentGen == gen {
+		s.caches.agentGen++
+		s.caches.agent = settings
+		s.caches.agentValid = true
+	}
 	s.caches.agentMu.Unlock()
 	return settings, nil
 }
@@ -342,13 +382,53 @@ type serverSettingsValue struct {
 // （xray_version=latest，保持现状行为）。
 // 注意：存储值始终保证 XrayVersion 非 nil（否则下发生效文档会被
 // ServerSettingsDocument.Validate 拒绝，造成 sync 错误循环）。
+func (s *Store) ensureDefaultServerSettings(ctx context.Context) (string, error) {
+	gen := s.settingsGeneration()
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, SettingServerSettings).Scan(&raw)
+	if err == nil && raw != "" {
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		s.cacheSettingIfGeneration(SettingServerSettings, raw, gen)
+		return raw, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("get server settings: %w", err)
+	}
+	value := serverSettingsValue{Revision: 1, XrayVersion: shared.DefaultServerSettings().XrayVersion}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value = ''`,
+		SettingServerSettings, string(encoded)); err != nil {
+		return "", fmt.Errorf("save default server settings: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, SettingServerSettings).Scan(&raw); err != nil {
+		return "", fmt.Errorf("read default server settings: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.cacheSettingIfGeneration(SettingServerSettings, raw, gen)
+	return raw, nil
+}
+
 func (s *Store) DefaultServerSettings(ctx context.Context) (shared.ServerSettings, int64, error) {
 	s.caches.defaultServerMu.RLock()
 	if s.caches.defaultServerValid {
-		settings, revision := s.caches.defaultServer, s.caches.defaultServerRev
+		settings, revision := cloneServerSettings(s.caches.defaultServer), s.caches.defaultServerRev
 		s.caches.defaultServerMu.RUnlock()
 		return settings, revision, nil
 	}
+	gen := s.caches.defaultServerGen
 	s.caches.defaultServerMu.RUnlock()
 
 	raw, err := s.GetSetting(ctx, SettingServerSettings)
@@ -356,19 +436,10 @@ func (s *Store) DefaultServerSettings(ctx context.Context) (shared.ServerSetting
 		return shared.ServerSettings{}, 0, err
 	}
 	if raw == "" {
-		value := serverSettingsValue{Revision: 1, XrayVersion: shared.DefaultServerSettings().XrayVersion}
-		encoded, err := json.Marshal(value)
+		raw, err = s.ensureDefaultServerSettings(ctx)
 		if err != nil {
 			return shared.ServerSettings{}, 0, err
 		}
-		if _, err := s.conn.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
-			ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value = ''`,
-			SettingServerSettings, string(encoded)); err != nil {
-			return shared.ServerSettings{}, 0, err
-		}
-		raw = string(encoded)
-		s.invalidateSetting(SettingServerSettings)
-		s.cacheSetting(SettingServerSettings, raw)
 	}
 	var value serverSettingsValue
 	if err := json.Unmarshal([]byte(raw), &value); err != nil {
@@ -377,13 +448,24 @@ func (s *Store) DefaultServerSettings(ctx context.Context) (shared.ServerSetting
 	if err := shared.ValidateXrayVersion(xrayVersionOrEmpty(value.XrayVersion)); err != nil {
 		return shared.ServerSettings{}, 0, fmt.Errorf("validate stored server settings: %w", err)
 	}
-	settings := shared.ServerSettings{XrayVersion: value.XrayVersion}
+	settings := shared.ServerSettings{XrayVersion: cloneStringPtr(value.XrayVersion)}
 	s.caches.defaultServerMu.Lock()
-	s.caches.defaultServer = settings
-	s.caches.defaultServerRev = value.Revision
-	s.caches.defaultServerValid = true
+	if s.caches.defaultServerGen == gen {
+		s.caches.defaultServerGen++
+		s.caches.defaultServer = cloneServerSettings(settings)
+		s.caches.defaultServerRev = value.Revision
+		s.caches.defaultServerValid = true
+	}
 	s.caches.defaultServerMu.Unlock()
-	return settings, value.Revision, nil
+	return cloneServerSettings(settings), value.Revision, nil
+}
+
+func cloneStringPtr(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
 }
 
 // UpdateDefaultServerSettings 替换面板默认并在同一事务内递增 revision。

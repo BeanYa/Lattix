@@ -23,6 +23,7 @@ const (
 type pendingPublication struct {
 	version uint64
 	baseURL string
+	force   bool // 显式手动刷新：即使 sourceSHA 未变也强制生成新修订，禁止后台跳过
 }
 
 func (s *Server) StartRegenerator(ctx context.Context) {
@@ -54,17 +55,33 @@ func (s *Server) WaitRegenerator(ctx context.Context) error {
 }
 
 func (s *Server) EnqueueUsers(userIDs []int64, baseURL string) {
+	s.enqueueUsers(userIDs, baseURL, false)
+}
+
+// EnqueueUsersForce 入队手动/强制重发布：pending 记录显式 force 标记，后台
+// worker 即使 allowSkip=true 也不得按 sourceSHA 未变吞掉强制刷新请求。
+func (s *Server) EnqueueUsersForce(userIDs []int64, baseURL string) {
+	s.enqueueUsers(userIDs, baseURL, true)
+}
+
+func (s *Server) enqueueUsers(userIDs []int64, baseURL string, force bool) {
 	if len(userIDs) == 0 {
 		return
 	}
 	s.rememberBaseURL(baseURL)
+	baseURL = strings.TrimRight(baseURL, "/")
 	s.queueMu.Lock()
 	for _, userID := range userIDs {
-		if userID > 0 {
-			s.queueSeq++
-			s.pending[userID] = pendingPublication{version: s.queueSeq, baseURL: strings.TrimRight(baseURL, "/")}
-			s.queued[userID] = strings.TrimRight(baseURL, "/")
+		if userID <= 0 {
+			continue
 		}
+		s.queueSeq++
+		pendingForce := force
+		if existing := s.pending[userID]; existing.version != 0 && existing.force {
+			pendingForce = true
+		}
+		s.pending[userID] = pendingPublication{version: s.queueSeq, baseURL: baseURL, force: pendingForce}
+		s.queued[userID] = baseURL
 	}
 	s.queueMu.Unlock()
 	s.wakeRegenerator()
@@ -80,7 +97,7 @@ func (s *Server) wakeRegenerator() {
 // RegenerateUser 用于管理员显式刷新：返回时全部格式已经原子发布，失败直接返回。
 // 显式刷新总是强制重生成（即使 source_sha256 未变），确保升级自愈等场景落新修订。
 func (s *Server) RegenerateUser(ctx context.Context, userID int64, baseURL string) error {
-	s.EnqueueUsers([]int64{userID}, baseURL)
+	s.EnqueueUsersForce([]int64{userID}, baseURL)
 	return s.publishPendingUserMode(ctx, userID, false)
 }
 
@@ -333,7 +350,8 @@ func (s *Server) publishPendingUserMode(ctx context.Context, userID int64, allow
 		if baseURL == "" {
 			baseURL = s.currentBaseURL()
 		}
-		_, err := s.publishUserLockedMode(ctx, userID, baseURL, allowSkip)
+		skipAllowed := allowSkip && !job.force
+		_, err := s.publishUserLockedMode(ctx, userID, baseURL, skipAllowed)
 		if err != nil {
 			if s.observer != nil {
 				s.observer.NotifyUserPublished(userID, err)

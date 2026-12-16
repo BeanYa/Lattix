@@ -1565,7 +1565,7 @@ func (s *Server) handleRegenerateAllUserSubscriptions(w http.ResponseWriter, r *
 	o.Report("db", 100, fmt.Sprintf("已登记 %d 个用户", len(userIDs)))
 	if len(userIDs) > 0 {
 		o.WatchUsers(userIDs)
-		s.subscriptions.EnqueueUsers(userIDs, s.panelBase(r))
+		s.subscriptions.EnqueueUsersForce(userIDs, s.panelBase(r))
 		o.Report("regenerate", 0, "等待订阅重生成")
 	}
 	s.audit(r, "user.subscription.regenerated_all", nil, nil, map[string]any{

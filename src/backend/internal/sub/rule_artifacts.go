@@ -138,11 +138,27 @@ func rewriteRemoteRuleURLs(
 	return policy, nil
 }
 
-func snapshotSourceSHA(policy portablePolicy, rules []store.SubscriptionTemplateRule) string {
+// subscriptionRenderVersion 是订阅渲染语义版本号：渲染器输出语义变化时递增，
+// 保证后台 source_sha256 跳过逻辑不会复用按旧渲染逻辑生成的历史快照。
+const subscriptionRenderVersion = "v2"
+
+func snapshotSourceSHA(policy portablePolicy, rules []store.SubscriptionTemplateRule, nodes []compiledNode, extras ...string) string {
 	hash := sha256.New()
+	_, _ = hash.Write([]byte("lattix-subscription-render:" + subscriptionRenderVersion + "\n"))
 	_, _ = hash.Write([]byte(policySHA(policy)))
 	for _, rule := range rules {
 		_, _ = hash.Write([]byte("\n" + rule.Name + ":" + rule.ContentSHA256))
+	}
+	// 编译后的完整节点连接参数（服务器地址/端口/协议参数、客户端凭据、外部节点配置等）
+	// 全部纳入 source_sha256：任何会影响订阅内容的输入变化都不得被跳过逻辑误判为未变。
+	nodesRaw, err := json.Marshal(nodes)
+	if err != nil {
+		nodesRaw = []byte(fmt.Sprintf("%#v", nodes))
+	}
+	_, _ = hash.Write([]byte("\nnodes:"))
+	_, _ = hash.Write(nodesRaw)
+	for _, extra := range extras {
+		_, _ = hash.Write([]byte("\n" + extra))
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }

@@ -369,7 +369,10 @@ func (o *AutoOrchestrator) loadSnapshot(ctx context.Context) (*orchestratorSnaps
 	quotaLimit := make(map[int64]int64)
 	var daily map[int64]map[string]store.NetworkUsageTotals
 	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
-		if loaded, derr := o.s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02")); derr == nil {
+		loaded, derr := o.s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02"))
+		if derr != nil {
+			log.Printf("auto_orchestrator: load network usage: %v", derr)
+		} else {
 			daily = loaded
 		}
 	}

@@ -892,16 +892,6 @@ CREATE TABLE IF NOT EXISTS chain_orchestration_states (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- v39 热点索引（存量库由 migratePerformanceIndexes 补建）。
-CREATE INDEX IF NOT EXISTS idx_chain_hops_chain_seq ON chain_hops(chain_id, seq);
-CREATE INDEX IF NOT EXISTS idx_chain_hops_server_chain_seq ON chain_hops(server_id, chain_id, seq);
-CREATE INDEX IF NOT EXISTS idx_commands_server_status_id ON commands(server_id, status, id);
-CREATE INDEX IF NOT EXISTS idx_traffic_stats_daily_dim_type_date ON traffic_stats_daily(dim_type, usage_date);
-CREATE INDEX IF NOT EXISTS idx_chain_traffic_daily_date_chain_hop ON chain_traffic_daily(usage_date, chain_id, hop_id);
-CREATE INDEX IF NOT EXISTS idx_server_metric_history_sampled ON server_metric_history(sampled_at);
-CREATE INDEX IF NOT EXISTS idx_server_metric_history_active_server_sampled ON server_metric_history(latency_probe_active, server_id, sampled_at);
-CREATE INDEX IF NOT EXISTS idx_user_nodes_node_user ON user_nodes(node_id, user_id);
-
 `
 
 // Store 封装 SQLite 数据访问。

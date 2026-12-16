@@ -128,7 +128,8 @@ func (s *Server) publishUserLockedMode(ctx context.Context, userID int64, baseUR
 		}
 		overrides = append(overrides, nativeOverride{format: override.format, template: nativeTemplate})
 	}
-	sourceSHA := snapshotSourceSHA(policy, cachedRules)
+	sourceSHA := snapshotSourceSHA(policy, cachedRules, nodes,
+		user.UUID, user.SubToken, baseURL, panelShort, sourceLabel, strings.Join(warnings, "\x00"))
 	for _, override := range overrides {
 		sourceSHA = contentSHA(sourceSHA + "\n" + override.format + ":" + override.template.ContentSHA256)
 	}

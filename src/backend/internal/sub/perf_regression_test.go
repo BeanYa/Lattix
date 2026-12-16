@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,9 +250,33 @@ func TestSubAPIHandlerGzipAndETagInteraction(t *testing.T) {
 		t.Fatalf("subscription first status=%d etag=%q", first.Code, first.Header().Get("ETag"))
 	}
 	etag := first.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("gzip-compressed response ETag = %q, want weak ETag W/...", etag)
+	}
 	notModified := get(etag)
 	if notModified.Code != http.StatusNotModified || notModified.Body.Len() != 0 || notModified.Header().Get("Content-Encoding") != "" {
 		t.Fatalf("304 status=%d body=%d enc=%q", notModified.Code, notModified.Body.Len(), notModified.Header().Get("Content-Encoding"))
+	}
+	if notModified.Header().Get("ETag") != etag {
+		t.Fatalf("304 ETag = %q, want weak %q", notModified.Header().Get("ETag"), etag)
+	}
+	// 强/弱 ETag 兼容匹配：客户端回传被弱化的原始强 ETag 也应 304。
+	strongETag := strings.TrimPrefix(etag, "W/")
+	notModified = get(strongETag)
+	if notModified.Code != http.StatusNotModified {
+		t.Fatalf("strong ETag conditional request status=%d, want 304", notModified.Code)
+	}
+	// HEAD 请求显式跳过 gzip 压缩，且保持强 ETag。
+	headReq := httptest.NewRequest(http.MethodHead, "https://panel.example/sub/bean-token?format=clash", nil)
+	headReq.SetPathValue("token", "bean-token")
+	headReq.Header.Set("Accept-Encoding", "gzip")
+	headRec := httptest.NewRecorder()
+	srv2.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("HEAD status=%d encoding=%q, want 200 without gzip", headRec.Code, headRec.Header().Get("Content-Encoding"))
+	}
+	if headRec.Header().Get("ETag") != strongETag {
+		t.Fatalf("HEAD ETag = %q, want strong %q", headRec.Header().Get("ETag"), strongETag)
 	}
 }
 
@@ -439,5 +464,249 @@ func TestBackgroundRegeneratorProcessesUsersWithWorkerPoolAndSkipsUnchanged(t *t
 		if err != nil || file.Revision != revisions[userID] {
 			t.Fatalf("user %d revision after unchanged regeneration = %d, want %d (err %v)", userID, file.Revision, revisions[userID], err)
 		}
+	}
+}
+
+func TestBackgroundRepublishUpdatesWhenServerAddressOrPortChanges(t *testing.T) {
+	ctx := context.Background()
+	st, userID := setupChainFixture(t, true)
+	srv := New(st, nil, nil)
+	initial, err := srv.PublishUser(ctx, userID, "https://panel.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, err := st.ListServers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entryID int64
+	for _, server := range servers {
+		if server.Alias == "entry" {
+			entryID = server.ID
+		}
+	}
+	if entryID == 0 {
+		t.Fatal("entry server not found")
+	}
+	if err := st.UpdateServerAddress(ctx, entryID, "new-entry.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	srv.EnqueueUsers([]int64{userID}, "https://panel.example")
+	if err := srv.publishPendingUserMode(ctx, userID, true); err != nil {
+		t.Fatal(err)
+	}
+	afterAddress, err := st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterAddress.Revision <= initial.Revision {
+		t.Fatalf("server address change skipped republish: revision %d -> %d", initial.Revision, afterAddress.Revision)
+	}
+	if !strings.Contains(string(afterAddress.Content), "new-entry.example.com") {
+		t.Fatalf("republished snapshot missing new server address:\n%s", afterAddress.Content)
+	}
+
+	// 修改共享入口端点端口后，后台重发布同样必须更新快照内容。
+	endpoints, err := st.SharedEndpointsByServer(ctx, entryID)
+	if err != nil || len(endpoints) == 0 {
+		t.Fatalf("entry endpoints = %+v err=%v", endpoints, err)
+	}
+	endpoint := endpoints[0]
+	var realized map[string]any
+	if err := json.Unmarshal(endpoint.RealizedConfig, &realized); err != nil {
+		t.Fatal(err)
+	}
+	realized["port"] = 8443
+	updatedRealized, err := json.Marshal(realized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSharedEndpointActive(ctx, endpoint.ID, updatedRealized); err != nil {
+		t.Fatal(err)
+	}
+	srv.EnqueueUsers([]int64{userID}, "https://panel.example")
+	if err := srv.publishPendingUserMode(ctx, userID, true); err != nil {
+		t.Fatal(err)
+	}
+	afterPort, err := st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterPort.Revision <= afterAddress.Revision {
+		t.Fatalf("endpoint port change skipped republish: revision %d -> %d", afterAddress.Revision, afterPort.Revision)
+	}
+	if !strings.Contains(string(afterPort.Content), "port: 8443") {
+		t.Fatalf("republished snapshot missing new endpoint port 8443:\n%s", afterPort.Content)
+	}
+}
+
+func TestEnqueueUsersForceNotSkippedByBackgroundWorker(t *testing.T) {
+	ctx := context.Background()
+	st, userID := setupChainFixture(t, true)
+	srv := New(st, nil, nil)
+	initial, err := srv.PublishUser(ctx, userID, "https://panel.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟手动全量刷新入队后，后台 worker（allowSkip=true）先抢到任务：force 标记必须阻止跳过。
+	srv.EnqueueUsersForce([]int64{userID}, "https://panel.example")
+	// 同用户稍后到达的非强制入队不得清除已存在的 force 标记。
+	srv.EnqueueUsers([]int64{userID}, "https://panel.example")
+	queued := srv.takeQueued()
+	if len(queued) != 1 {
+		t.Fatalf("queued users = %v, want 1", queued)
+	}
+	srv.publishPendingUsersPool(ctx, queued)
+	forced, err := st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forced.Revision != initial.Revision+1 {
+		t.Fatalf("background worker skipped forced publication: revision %d, want %d", forced.Revision, initial.Revision+1)
+	}
+	if pending := srv.pendingPublication(userID); pending.version != 0 || pending.force {
+		t.Fatalf("pending publication not cleared after forced publish: %+v", pending)
+	}
+}
+
+func TestPublishedFileCacheGenerationRejectsStaleWriteback(t *testing.T) {
+	ctx := context.Background()
+	st, userID := setupChainFixture(t, true)
+	srv := New(st, nil, nil)
+	if _, err := srv.PublishUser(ctx, userID, "https://panel.example"); err != nil {
+		t.Fatal(err)
+	}
+	key := publishedFileKey{userID: userID, format: "clash"}
+	oldFile, err := st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldETag := `"old-etag"`
+	gen := srv.publishedFiles.generationFor(userID)
+	// 模拟旧请求读到旧快照后发布流程执行了 invalidate。
+	srv.invalidatePublishedFiles(userID)
+	if current, _ := srv.publishedFiles.putIfGeneration(key, oldFile, oldETag, gen); current {
+		t.Fatal("stale read-through write-back was accepted after user invalidation")
+	}
+	if _, etag, ok := srv.publishedFiles.get(key); ok && etag == oldETag {
+		t.Fatal("stale snapshot/ETag resurrected in published file cache")
+	}
+	// 新 generation 的正常读穿可以写入缓存并返回新内容。
+	fresh, freshETag, err := srv.loadPublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freshETag == oldETag {
+		t.Fatalf("load after invalidation returned stale ETag %q", freshETag)
+	}
+	if _, cachedETag, ok := srv.publishedFiles.get(key); !ok || cachedETag != freshETag {
+		t.Fatalf("fresh snapshot not cached: ok=%v etag=%q", ok, cachedETag)
+	}
+	if len(fresh.Content) == 0 {
+		t.Fatal("fresh snapshot content empty")
+	}
+}
+
+func TestSubCachesRespectByteBudgets(t *testing.T) {
+	// 订阅文件 LRU 字节上限。
+	cache := &publishedFileCache{capacity: 10, maxBytes: 10}
+	small := func(content string) store.SubscriptionFile {
+		return store.SubscriptionFile{Format: "clash", Content: []byte(content)}
+	}
+	cache.put(publishedFileKey{userID: 1, format: "clash"}, small("123456"), `"1"`) // 6 bytes
+	cache.put(publishedFileKey{userID: 2, format: "clash"}, small("abcdef"), `"2"`) // +6 -> 超 10，淘汰最旧
+	if cache.totalBytes > cache.maxBytes {
+		t.Fatalf("published cache totalBytes=%d > maxBytes=%d", cache.totalBytes, cache.maxBytes)
+	}
+	if _, _, ok := cache.get(publishedFileKey{userID: 1, format: "clash"}); ok {
+		t.Fatal("oldest published entry should be evicted by byte budget")
+	}
+	if _, _, ok := cache.get(publishedFileKey{userID: 2, format: "clash"}); !ok {
+		t.Fatal("newest published entry missing")
+	}
+	cache.put(publishedFileKey{userID: 3, format: "clash"}, small(strings.Repeat("z", 11)), `"3"`) // 单项超上限不缓存
+	if _, _, ok := cache.get(publishedFileKey{userID: 3, format: "clash"}); ok {
+		t.Fatal("oversized published entry should not be cached")
+	}
+	if cache.totalBytes > cache.maxBytes {
+		t.Fatalf("oversized entry broke published byte budget: %d > %d", cache.totalBytes, cache.maxBytes)
+	}
+
+	// 规则产物三格式缓存字节上限。
+	rules := &ruleArtifactsCache{capacity: 10, maxBytes: 20}
+	rules.put(&ruleArtifactsCacheEntry{key: "a", mihomo: []byte("1234"), singbox: []byte("5678"), quanx: []byte("90")}) // 10
+	rules.put(&ruleArtifactsCacheEntry{key: "b", mihomo: []byte("1234"), singbox: []byte("5678"), quanx: []byte("90")}) // +10 = 20
+	rules.put(&ruleArtifactsCacheEntry{key: "c", mihomo: []byte("1234"), singbox: []byte("5678"), quanx: []byte("90")}) // 淘汰 a
+	if rules.totalBytes > rules.maxBytes {
+		t.Fatalf("rule cache totalBytes=%d > maxBytes=%d", rules.totalBytes, rules.maxBytes)
+	}
+	if rules.get("a") != nil || rules.get("c") == nil {
+		t.Fatalf("rule cache eviction wrong: a=%v c=%v", rules.get("a"), rules.get("c"))
+	}
+	rules.put(&ruleArtifactsCacheEntry{key: "huge", mihomo: []byte(strings.Repeat("x", 21))})
+	if rules.get("huge") != nil || rules.totalBytes > rules.maxBytes {
+		t.Fatalf("oversized rule artifact should not be cached: total=%d", rules.totalBytes)
+	}
+}
+
+func TestPublishedFileCacheConcurrentInvalidateAndReadThrough(t *testing.T) {
+	cache := &publishedFileCache{capacity: 4, maxBytes: 32}
+	var wg sync.WaitGroup
+	for worker := 0; worker < 6; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				userID := int64(1 + worker%3)
+				key := publishedFileKey{userID: userID, format: "clash"}
+				gen := cache.generationFor(userID)
+				file := store.SubscriptionFile{Format: "clash", Content: []byte(strings.Repeat("x", 5))}
+				if _, _, ok := cache.get(key); !ok {
+					cache.putIfGeneration(key, file, `"`+strings.Repeat("e", 4)+`"`, gen)
+				}
+				if i%5 == 0 {
+					cache.invalidateUser(userID)
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.totalBytes > cache.maxBytes {
+		t.Fatalf("concurrent cache exceeded byte budget: %d > %d", cache.totalBytes, cache.maxBytes)
+	}
+	if cache.order != nil && cache.order.Len() > cache.capacity {
+		t.Fatalf("concurrent cache exceeded entry capacity: %d > %d", cache.order.Len(), cache.capacity)
+	}
+}
+
+func TestGzipMiddlewareSkipsHeadAndWeakensETag(t *testing.T) {
+	handler := GzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("ETag", `"strong-etag"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"payload":"` + strings.Repeat("x", 4096) + `"}`))
+	}))
+	get := func(method string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "https://panel.example/api/large", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	getRec := get(http.MethodGet)
+	if getRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("GET Content-Encoding = %q, want gzip", getRec.Header().Get("Content-Encoding"))
+	}
+	if got := getRec.Header().Get("ETag"); got != `W/"strong-etag"` {
+		t.Fatalf("compressed GET ETag = %q, want weak W/\"strong-etag\"", got)
+	}
+	headRec := get(http.MethodHead)
+	if headRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("HEAD Content-Encoding = %q, want empty (skip gzip)", headRec.Header().Get("Content-Encoding"))
+	}
+	if got := headRec.Header().Get("ETag"); got != `"strong-etag"` {
+		t.Fatalf("HEAD ETag = %q, want unchanged strong ETag", got)
 	}
 }

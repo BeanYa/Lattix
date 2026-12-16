@@ -1,9 +1,14 @@
 package logging
 
 import (
+	"compress/gzip"
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -110,5 +115,68 @@ func TestRequestLogEnforceLimitIsThrottled(t *testing.T) {
 	// 目录扫描必须按切段/累计阈值节流，远小于逐条写入次数。
 	if scans > entries/10 {
 		t.Fatalf("enforceLimit scanned directory %d times for %d writes (not throttled)", scans, entries)
+	}
+}
+
+func TestOperationStoreRecordQueueWaitRespectsContext(t *testing.T) {
+	s := &OperationStore{
+		maxEntries: 100,
+		queue:      make([]OperationEntry, operationQueueLimit),
+	}
+	s.cond = sync.NewCond(&s.mu)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := s.Record(ctx, OperationEvent{Category: CategoryServer, Action: "queue.full"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Record while queue full returned %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("Record blocked for %v despite canceled context", elapsed)
+	}
+}
+
+func TestOperationStoreFlushRespectsContext(t *testing.T) {
+	s := &OperationStore{maxEntries: 100, enqueued: 1, applied: 0}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := s.flush(ctx, false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("flush returned %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("flush blocked for %v despite canceled context", elapsed)
+	}
+}
+
+func TestRequestLogDecompressesGzipResponseCaptureForErrorSummary(t *testing.T) {
+	log, err := OpenRequestLog(filepath.Join(t.TempDir(), "requests-gzip"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close(context.Background())
+	handler := RequestMiddleware(log, nil, nil, nil, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusInternalServerError)
+		writer := gzip.NewWriter(w)
+		_, _ = writer.Write([]byte(`{"error":"gzip boom"}`))
+		_ = writer.Close()
+	}))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://panel.example/api/fail", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	items, _, err := log.Tail(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("request log entries = %d, want 1: %+v", len(items), items)
+	}
+	if items[0].ErrorSummary != "gzip boom" {
+		t.Fatalf("ErrorSummary = %q, want decompressed gzip error \"gzip boom\"", items[0].ErrorSummary)
 	}
 }

@@ -218,7 +218,21 @@ func (s *OperationStore) Record(ctx context.Context, event OperationEvent) error
 			s.mu.Unlock()
 			return err
 		}
-		s.cond.Wait()
+		// 有界队列满时短暂让出锁并等待队列空位/ctx 取消：不阻塞调用方 context
+		// （sync.Cond.Wait 无法响应 ctx.Done，改为可取消轮询）。
+		s.mu.Unlock()
+		timer := time.NewTimer(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		s.mu.Lock()
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	if s.closed {
 		s.mu.Unlock()

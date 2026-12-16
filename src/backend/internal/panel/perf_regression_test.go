@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"lattix/backend/internal/logging"
+	"lattix/backend/internal/progress"
 	"lattix/backend/internal/store"
+	"lattix/backend/internal/sub"
 	"lattix/shared"
 )
 
@@ -502,5 +504,45 @@ func TestOnTelemetryMetricsThrottlesAndChecksOnlyCurrentServer(t *testing.T) {
 	orch.OnTelemetryMetrics(ctx, serverID)
 	if got := st.QueryCount(); got == 0 || got > 6 {
 		t.Fatalf("OnTelemetryMetrics queries = %d, want <=6 (single server plan/usage only)", got)
+	}
+}
+
+func TestRegenerateAllSubscriptionsForcesUnchangedUsers(t *testing.T) {
+	ctx := context.Background()
+	st, chainID, _, _, user1, user2 := groupsFixture(t)
+	for _, userID := range []int64{user1, user2} {
+		if _, _, err := st.SetUserChains(ctx, userID, []int64{chainID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subs := sub.New(st, nil, nil)
+	initial1, err := subs.PublishUser(ctx, user1, "https://panel.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial2, err := subs.PublishUser(ctx, user2, "https://panel.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTestRegenerator(t, subs)
+	srv := &Server{st: st, subscriptions: subs, observes: progress.NewRegistry()}
+	rec := httptest.NewRecorder()
+	srv.handleRegenerateAllUserSubscriptions(rec, httptest.NewRequest(http.MethodPost,
+		"https://panel.example/api/user/regenerate-all-subscriptions", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("regenerate-all status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		file1, err1 := st.PublishedSubscriptionFile(ctx, user1, "clash")
+		file2, err2 := st.PublishedSubscriptionFile(ctx, user2, "clash")
+		if err1 == nil && err2 == nil && file1.Revision > initial1.Revision && file2.Revision > initial2.Revision {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual regenerate-all was skipped for unchanged users: rev1=%d (init %d) rev2=%d (init %d), errs %v/%v",
+				file1.Revision, initial1.Revision, file2.Revision, initial2.Revision, err1, err2)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
