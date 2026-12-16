@@ -102,46 +102,246 @@ func TestNextReconnectDelayClassifiesPanel503(t *testing.T) {
 	}
 }
 
-func TestFitTelemetryPayloadTrimsOversizedFrames(t *testing.T) {
-	traffic := make([]shared.TrafficCounter, 5000)
-	for i := range traffic {
-		traffic[i] = shared.TrafficCounter{NodeID: int64(i + 1), User: fmt.Sprintf("user-%04d", i), Up: 1, Down: 2}
+func telemetryFramesPayload(t *testing.T, envelopes []shared.Envelope) []shared.TelemetryPayload {
+	t.Helper()
+	out := make([]shared.TelemetryPayload, 0, len(envelopes))
+	for _, env := range envelopes {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) > maxWSMessageBytes {
+			t.Fatalf("telemetry frame = %d bytes, limit %d", len(raw), maxWSMessageBytes)
+		}
+		if err := env.Validate(); err != nil {
+			t.Fatalf("telemetry envelope invalid: %v", err)
+		}
+		var payload shared.TelemetryPayload
+		if err := json.Unmarshal(env.Data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, payload)
 	}
-	users := make([]shared.OnlineUserStat, 2000)
-	for i := range users {
-		users[i] = shared.OnlineUserStat{User: fmt.Sprintf("user-%04d", i), IPs: []string{"1.2.3.4", "5.6.7.8"}}
+	return out
+}
+
+func TestBuildTelemetryEnvelopesBatchesTrafficWithoutLoss(t *testing.T) {
+	origLimit := telemetryPayloadLimit
+	telemetryPayloadLimit = 2048
+	defer func() { telemetryPayloadLimit = origLimit }()
+
+	traffic := make([]shared.TrafficCounter, 120)
+	for i := range traffic {
+		traffic[i] = shared.TrafficCounter{
+			NodeID: int64(i + 1), User: fmt.Sprintf("user-%04d", i),
+			Up: int64(100 + i), Down: int64(200 + i),
+		}
+	}
+	users := []shared.OnlineUserStat{
+		{User: "u1", IPs: []string{"1.2.3.4"}},
+		{User: "u2", IPs: []string{"5.6.7.8", "9.9.9.9"}},
 	}
 	payload := shared.TelemetryPayload{
 		XrayVersion: "26.10.1", XrayRunning: true, XrayInstanceID: "inst",
-		Host:        &shared.HostMetrics{Load1: 1.0},
-		Traffic:     traffic,
-		OnlineUsers: users,
+		Host:    &shared.HostMetrics{Load1: 1.5, MemTotal: 1024},
+		Traffic: traffic, OnlineUsers: users,
 	}
-	trimmed := fitTelemetryPayload(payload, 4096)
-	raw, err := json.Marshal(trimmed)
-	if err != nil {
-		t.Fatal(err)
+	envelopes := buildTelemetryEnvelopes(payload)
+	if len(envelopes) < 3 {
+		t.Fatalf("expected multiple telemetry frames, got %d", len(envelopes))
 	}
-	if len(raw) > 4096 {
-		t.Fatalf("trimmed payload = %d bytes, want <= 4096", len(raw))
+	frames := telemetryFramesPayload(t, envelopes)
+	type counterKey struct {
+		node, endpoint, hop int64
+		user                string
 	}
-	if trimmed.OnlineUsers != nil {
-		t.Fatalf("oversized online users should be omitted (nil) instead of partial snapshot")
+	seen := map[counterKey]shared.TrafficCounter{}
+	onlineFrames, hostFrames := 0, 0
+	for _, frame := range frames {
+		if len(frame.Traffic) > 0 && frame.Host != nil {
+			// first traffic frame may also carry host; count separately below
+		}
+		if frame.Host != nil {
+			hostFrames++
+		}
+		if frame.OnlineUsers != nil {
+			onlineFrames++
+			if len(frame.OnlineUsers) != len(users) ||
+				frame.OnlineUsers[0].User != users[0].User || len(frame.OnlineUsers[1].IPs) != 2 {
+				t.Fatalf("online_users snapshot corrupted: %+v", frame.OnlineUsers)
+			}
+		}
+		for _, counter := range frame.Traffic {
+			key := counterKey{counter.NodeID, counter.EndpointID, counter.HopID, counter.User}
+			if _, duplicate := seen[key]; duplicate {
+				t.Fatalf("traffic counter %+v sent in multiple frames", counter)
+			}
+			seen[key] = counter
+		}
 	}
-	if trimmed.Host == nil || trimmed.XrayVersion != payload.XrayVersion {
-		t.Fatalf("small mandatory fields must be preserved: %+v", trimmed)
+	if len(seen) != len(traffic) {
+		t.Fatalf("traffic counters preserved = %d, want %d (no drop allowed)", len(seen), len(traffic))
+	}
+	for _, want := range traffic {
+		got, ok := seen[counterKey{want.NodeID, want.EndpointID, want.HopID, want.User}]
+		if !ok || got.Up != want.Up || got.Down != want.Down {
+			t.Fatalf("traffic counter mismatch for %+v: got %+v ok=%v", want, got, ok)
+		}
+	}
+	if onlineFrames != 1 {
+		t.Fatalf("online_users snapshot frames = %d, want exactly 1", onlineFrames)
+	}
+	if hostFrames != 1 {
+		t.Fatalf("host metrics frames = %d, want exactly 1", hostFrames)
+	}
+}
+
+func TestBuildTelemetryEnvelopesDefaultLimitSplitsLargeFrame(t *testing.T) {
+	origLimit := telemetryPayloadLimit
+	telemetryPayloadLimit = maxWSMessageBytes - telemetryFrameReserve
+	defer func() { telemetryPayloadLimit = origLimit }()
+
+	traffic := make([]shared.TrafficCounter, 400)
+	for i := range traffic {
+		traffic[i] = shared.TrafficCounter{
+			NodeID: int64(i + 1),
+			User:   strings.Repeat("u", 3000) + strconv.Itoa(i),
+			Up:     int64(i), Down: int64(i * 2),
+		}
+	}
+	payload := shared.TelemetryPayload{
+		XrayVersion: "26.10.1", XrayRunning: true, XrayInstanceID: "inst",
+		Traffic: traffic, OnlineUsers: []shared.OnlineUserStat{},
+	}
+	envelopes := buildTelemetryEnvelopes(payload)
+	if len(envelopes) < 2 {
+		t.Fatalf("expected oversized telemetry to split into multiple frames, got %d", len(envelopes))
+	}
+	frames := telemetryFramesPayload(t, envelopes)
+	total := 0
+	for _, frame := range frames {
+		total += len(frame.Traffic)
+	}
+	if total != len(traffic) {
+		t.Fatalf("split frames traffic count = %d, want %d", total, len(traffic))
+	}
+}
+
+func TestBuildTelemetryEnvelopesOmitsOnlyAnomalouslyOversizedOnlineUsers(t *testing.T) {
+	origLimit := telemetryPayloadLimit
+	telemetryPayloadLimit = 2048
+	defer func() { telemetryPayloadLimit = origLimit }()
+
+	traffic := make([]shared.TrafficCounter, 30)
+	for i := range traffic {
+		traffic[i] = shared.TrafficCounter{NodeID: int64(i + 1), Up: int64(i), Down: int64(i + 1)}
+	}
+	users := make([]shared.OnlineUserStat, 100)
+	for i := range users {
+		users[i] = shared.OnlineUserStat{User: strings.Repeat("u", 120) + strconv.Itoa(i), IPs: []string{"1.2.3.4"}}
+	}
+	payload := shared.TelemetryPayload{
+		XrayVersion: "26.10.1", XrayRunning: true, XrayInstanceID: "inst",
+		Traffic: traffic, OnlineUsers: users,
+	}
+	envelopes := buildTelemetryEnvelopes(payload)
+	frames := telemetryFramesPayload(t, envelopes)
+	if len(frames) == 0 {
+		t.Fatal("expected telemetry frames")
+	}
+	seen := 0
+	for _, frame := range frames {
+		if frame.OnlineUsers != nil {
+			t.Fatalf("oversized online_users must not be sent partially: %d users", len(frame.OnlineUsers))
+		}
+		seen += len(frame.Traffic)
+	}
+	if seen != len(traffic) {
+		t.Fatalf("traffic counters preserved = %d, want %d", seen, len(traffic))
+	}
+}
+
+func TestQueuedCommandReceiptRoutesToCurrentActiveSession(t *testing.T) {
+	oldSC, oldClient := upgradeTestConnection(t)
+	newSC, newClient := upgradeTestConnection(t)
+	ctx := &agentContext{
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+		session:   &activeSessionState{},
+	}
+	ctx.commandConn = &safeConn{route: func() *safeConn {
+		conn, _ := ctx.currentSession()
+		return conn
+	}}
+	oldLatency := newLatencyTracker()
+	newLatency := newLatencyTracker()
+	ctx.setActiveSession(oldSC, oldLatency)
+	capturedWriter := ctx.commandConn
+
+	idOld := shared.NewMessageID()
+	if err := capturedWriter.writeJSON(shared.Envelope{
+		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
+		RequestID: idOld, TraceID: idOld, Data: json.RawMessage(`{}`),
+	}); err != nil {
+		t.Fatalf("write via current active session: %v", err)
+	}
+	_ = oldClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var gotOld shared.Envelope
+	if err := oldClient.ReadJSON(&gotOld); err != nil || gotOld.RequestID != idOld {
+		t.Fatalf("old session read = %+v err=%v", gotOld, err)
 	}
 
-	env := buildTelemetryEnvelope(payload)
-	frame, err := json.Marshal(env)
-	if err != nil {
-		t.Fatal(err)
+	// 命令执行期间切到新连接并关闭旧连接：已捕获的 writer 必须写到新活跃连接。
+	ctx.setActiveSession(newSC, newLatency)
+	_ = oldSC.conn.Close()
+	idNew := shared.NewMessageID()
+	if err := capturedWriter.writeJSON(shared.Envelope{
+		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
+		RequestID: idNew, TraceID: idNew, Data: json.RawMessage(`{}`),
+	}); err != nil {
+		t.Fatalf("write after reconnect: %v", err)
 	}
-	if len(frame) > maxWSMessageBytes {
-		t.Fatalf("telemetry frame = %d bytes, limit %d", len(frame), maxWSMessageBytes)
+	_ = newClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var gotNew shared.Envelope
+	if err := newClient.ReadJSON(&gotNew); err != nil || gotNew.RequestID != idNew {
+		t.Fatalf("new session read = %+v err=%v", gotNew, err)
 	}
-	if err := env.Validate(); err != nil {
-		t.Fatalf("trimmed telemetry envelope invalid: %v", err)
+
+	// 队列执行闭包传入旧 fallback 连接，但回执必须路由到当前活跃的新连接。
+	requestID := shared.NewMessageID()
+	request := shared.Envelope{
+		Kind: shared.KindRequest, Type: "test.unknown.command",
+		RequestID: requestID, TraceID: requestID, Data: json.RawMessage(`{}`),
+	}
+	ctx.executeQueuedCommand(request, oldSC, oldLatency)
+	responseID := shared.NewMessageID()
+	if err := capturedWriter.writeJSON(shared.Envelope{
+		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
+		RequestID: responseID, TraceID: responseID, Data: json.RawMessage(`{}`),
+	}); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+	var response shared.Envelope
+	for {
+		_ = newClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := newClient.ReadJSON(&response); err != nil {
+			t.Fatalf("read queued command response: %v", err)
+		}
+		if response.Kind == shared.KindResponse {
+			break
+		}
+	}
+	if response.RequestID != requestID || response.Type != request.Type || response.Code != shared.CodeUnsupportedAction {
+		t.Fatalf("queued command response = %+v", response)
+	}
+
+	// 清除旧 active 不影响新 active；清除新 active 后路由写入返回明确错误。
+	ctx.clearActiveSession(oldSC)
+	if conn, _ := ctx.currentSession(); conn != newSC {
+		t.Fatal("stale clear removed new active session")
+	}
+	ctx.clearActiveSession(newSC)
+	if err := capturedWriter.writeJSON(shared.Envelope{Kind: shared.KindEvent, Type: shared.TypeTelemetry, Data: json.RawMessage(`{}`)}); !errors.Is(err, errNoActiveSession) {
+		t.Fatalf("write without active session error = %v, want errNoActiveSession", err)
 	}
 }
 

@@ -34,11 +34,21 @@ func NewRunner(kind, bin, configPath string) Runner {
 
 // SystemdRunner 通过 systemctl 管理 xray.service（生产，install.sh 注册的单元）。
 type SystemdRunner struct {
-	unit string
+	unit        string
+	restartHook func()
+}
+
+func (r *SystemdRunner) setRestartHook(hook func()) { r.restartHook = hook }
+
+func (r *SystemdRunner) notifyRestart() {
+	if r.restartHook != nil {
+		r.restartHook()
+	}
 }
 
 // Restart 实现 Runner。
 func (r *SystemdRunner) Restart(ctx context.Context) error {
+	defer r.notifyRestart()
 	cmdCtx, cancel := context.WithTimeout(ctx, runnerRestartTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(cmdCtx, "systemctl", "restart", r.unit).CombinedOutput()
@@ -125,15 +135,25 @@ type ExecRunner struct {
 	bin        string
 	configPath string
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	done    chan struct{}
-	running atomic.Bool
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	cancel      context.CancelFunc
+	done        chan struct{}
+	running     atomic.Bool
+	restartHook func()
+}
+
+func (r *ExecRunner) setRestartHook(hook func()) { r.restartHook = hook }
+
+func (r *ExecRunner) notifyRestart() {
+	if r.restartHook != nil {
+		r.restartHook()
+	}
 }
 
 // Restart 实现 Runner：杀掉旧子进程后以当前配置重新拉起。
 func (r *ExecRunner) Restart(ctx context.Context) error {
+	defer r.notifyRestart()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopLocked()

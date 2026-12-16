@@ -353,10 +353,10 @@ func readCPUTicks() (idle, total uint64, ok bool) {
 // telemetryFrameReserve 为信封字段（kind/type/request_id/trace_id 等）预留的空间。
 const telemetryFrameReserve = 1024
 
-// buildTelemetryEnvelope 组装可安全发出的遥测帧：超限时裁剪 traffic/online_users，
-// 避免接收端 ErrReadLimit 断开并反复重放（RC2）。
-func buildTelemetryEnvelope(payload shared.TelemetryPayload) shared.Envelope {
-	payload = fitTelemetryPayload(payload, maxWSMessageBytes-telemetryFrameReserve)
+// telemetryPayloadLimit 是单帧 data 载荷上限（var 便于测试压缩）。
+var telemetryPayloadLimit = maxWSMessageBytes - telemetryFrameReserve
+
+func telemetryEnvelopeFor(payload shared.TelemetryPayload) shared.Envelope {
 	messageID := shared.NewMessageID()
 	return shared.Envelope{
 		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
@@ -365,62 +365,144 @@ func buildTelemetryEnvelope(payload shared.TelemetryPayload) shared.Envelope {
 	}
 }
 
+// buildTelemetryEnvelope 返回首批遥测帧（兼容单帧调用方）。
+func buildTelemetryEnvelope(payload shared.TelemetryPayload) shared.Envelope {
+	frames := buildTelemetryEnvelopes(payload)
+	if len(frames) == 0 {
+		return telemetryEnvelopeFor(shared.TelemetryPayload{
+			XrayVersion: payload.XrayVersion, XrayRunning: payload.XrayRunning,
+			XrayInstanceID: payload.XrayInstanceID,
+		})
+	}
+	return frames[0]
+}
+
+// buildTelemetryEnvelopes 将遥测载荷分批组装为多个不超过对端安全上限的帧：
+//   - 全部 traffic 计数器按确定性顺序完整保留，绝不因超限丢弃尾部；
+//   - Host 指标放入首帧，OnlineUsers 全量快照只放入某一帧（保持面板替换语义）；
+//   - 仅当单条 traffic 计数器或 online_users 快照本身异常超大无法装入单帧时告警，
+//     traffic 异常单条跳过，online_users 置 nil（语义为未知，保留面板旧快照）。
+func buildTelemetryEnvelopes(payload shared.TelemetryPayload) []shared.Envelope {
+	limit := telemetryPayloadLimit
+	if limit <= 0 || limit > maxWSMessageBytes-telemetryFrameReserve {
+		limit = maxWSMessageBytes - telemetryFrameReserve
+	}
+	base := shared.TelemetryPayload{
+		XrayVersion: payload.XrayVersion, XrayRunning: payload.XrayRunning,
+		XrayInstanceID: payload.XrayInstanceID,
+	}
+	traffic := append([]shared.TrafficCounter(nil), payload.Traffic...)
+	sort.SliceStable(traffic, func(i, j int) bool {
+		a, b := traffic[i], traffic[j]
+		if a.NodeID != b.NodeID {
+			return a.NodeID < b.NodeID
+		}
+		if a.EndpointID != b.EndpointID {
+			return a.EndpointID < b.EndpointID
+		}
+		if a.HopID != b.HopID {
+			return a.HopID < b.HopID
+		}
+		return a.User < b.User
+	})
+
+	onlineUsers := payload.OnlineUsers
+	includeOnline := onlineUsers != nil
+	if includeOnline {
+		onlinePayload := base
+		onlinePayload.OnlineUsers = onlineUsers
+		if telemetryPayloadBytes(onlinePayload) > limit {
+			log.Printf("telemetry: online_users snapshot too large (%d bytes > per-frame limit %d), omitted from this cycle",
+				telemetryPayloadBytes(onlinePayload), limit)
+			includeOnline = false
+			onlineUsers = nil
+		}
+	}
+
+	current := base
+	current.Host = payload.Host
+	if telemetryPayloadBytes(current) > limit {
+		// Host 指标本身极小；仅当 limit 被测试压到极端值时放弃 host 以保证帧不超限。
+		current.Host = nil
+	}
+	hasContent := func(p shared.TelemetryPayload) bool {
+		return len(p.Traffic) > 0 || p.Host != nil || p.OnlineUsers != nil
+	}
+	frames := make([]shared.TelemetryPayload, 0, 1)
+	flush := func() {
+		frames = append(frames, current)
+		current = base
+	}
+	withCounter := func(p shared.TelemetryPayload, counter shared.TrafficCounter) shared.TelemetryPayload {
+		next := p
+		next.Traffic = append(append([]shared.TrafficCounter(nil), p.Traffic...), counter)
+		return next
+	}
+
+	for _, counter := range traffic {
+		candidate := withCounter(current, counter)
+		if telemetryPayloadBytes(candidate) <= limit {
+			current = candidate
+			continue
+		}
+		if len(current.Traffic) > 0 {
+			flush()
+			if retry := withCounter(current, counter); telemetryPayloadBytes(retry) <= limit {
+				current = retry
+				continue
+			}
+		}
+		if current.Host != nil {
+			flush()
+			if retry := withCounter(current, counter); telemetryPayloadBytes(retry) <= limit {
+				current = retry
+				continue
+			}
+		}
+		// 单条 counter 本身超过帧限（异常超大字段）：告警并跳过，避免整帧超限断连。
+		log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user=%q (limit=%d)",
+			counter.NodeID, counter.EndpointID, counter.HopID, counter.User, limit)
+	}
+
+	if includeOnline {
+		candidate := current
+		candidate.OnlineUsers = onlineUsers
+		if telemetryPayloadBytes(candidate) <= limit {
+			current = candidate
+		} else {
+			if hasContent(current) {
+				flush()
+			}
+			current.OnlineUsers = onlineUsers
+		}
+	}
+	if hasContent(current) || len(frames) == 0 {
+		frames = append(frames, current)
+	}
+
+	envelopes := make([]shared.Envelope, 0, len(frames))
+	for _, frame := range frames {
+		env := telemetryEnvelopeFor(frame)
+		raw, err := json.Marshal(env)
+		if err != nil {
+			log.Printf("telemetry: drop unencodable frame: %v", err)
+			continue
+		}
+		if len(raw) > maxWSMessageBytes {
+			log.Printf("telemetry: drop frame exceeding wire limit (%d > %d bytes)", len(raw), maxWSMessageBytes)
+			continue
+		}
+		envelopes = append(envelopes, env)
+	}
+	return envelopes
+}
+
 func telemetryPayloadBytes(payload shared.TelemetryPayload) int {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return 0
 	}
 	return len(raw)
-}
-
-// fitTelemetryPayload 将遥测载荷裁剪到 limit 字节以内：
-//  1. 先按确定性顺序保留可容纳的 traffic 计数器前缀；
-//  2. 仍超限则把 online_users 置 nil（语义为"本帧未知，保留面板旧快照"）；
-//  3. 仍超限则丢弃 host 指标。
-func fitTelemetryPayload(payload shared.TelemetryPayload, limit int) shared.TelemetryPayload {
-	if limit <= 0 || telemetryPayloadBytes(payload) <= limit {
-		return payload
-	}
-	original := payload
-	if len(payload.Traffic) > 0 {
-		sort.SliceStable(payload.Traffic, func(i, j int) bool {
-			a, b := payload.Traffic[i], payload.Traffic[j]
-			if a.NodeID != b.NodeID {
-				return a.NodeID < b.NodeID
-			}
-			if a.EndpointID != b.EndpointID {
-				return a.EndpointID < b.EndpointID
-			}
-			if a.HopID != b.HopID {
-				return a.HopID < b.HopID
-			}
-			return a.User < b.User
-		})
-		low, high := 0, len(payload.Traffic)
-		for low < high {
-			mid := (low + high + 1) / 2
-			candidate := payload
-			candidate.Traffic = payload.Traffic[:mid]
-			if telemetryPayloadBytes(candidate) <= limit {
-				low = mid
-			} else {
-				high = mid - 1
-			}
-		}
-		payload.Traffic = payload.Traffic[:low]
-		if low == 0 {
-			payload.Traffic = nil
-		}
-	}
-	if telemetryPayloadBytes(payload) > limit {
-		payload.OnlineUsers = nil
-	}
-	if telemetryPayloadBytes(payload) > limit {
-		payload.Host = nil
-	}
-	log.Printf("telemetry: payload trimmed from %d traffic to %d traffic (online_users=%v, host=%v) to fit %d bytes",
-		len(original.Traffic), len(payload.Traffic), payload.OnlineUsers != nil, payload.Host != nil, limit)
-	return payload
 }
 
 // logTelemetryError 记录遥测发送失败（连接断开时外层重连会重建遥测循环）。

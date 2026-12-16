@@ -105,6 +105,9 @@ func (m *Manager) upgradeXray(expectVer, dlRef string) error {
 		return fmt.Errorf("替换 xray 二进制失败: %w", err)
 	}
 
+	if m.hot != nil {
+		m.hot.Reset()
+	}
 	if err := m.restartRunnerAndRefresh(context.Background()); err != nil {
 		m.rollbackXray(backup)
 		return fmt.Errorf("重启 xray 失败(%v)，已回滚", err)
@@ -129,8 +132,14 @@ func (m *Manager) restartRunner(ctx context.Context) error {
 }
 
 // restartRunnerAndRefresh 重启 xray 并立即刷新状态缓存（版本/运行状态/实例 ID）。
+// 无论重启成功与否都主动失效 HotClient 单例连接，避免下一次热操作复用旧进程/
+// 半开连接误判失败后触发多余降级重启。
 func (m *Manager) restartRunnerAndRefresh(ctx context.Context) error {
-	if err := m.restartRunner(ctx); err != nil {
+	err := m.restartRunner(ctx)
+	if m.hot != nil {
+		m.hot.Reset()
+	}
+	if err != nil {
 		return err
 	}
 	_ = m.RefreshStatus(context.Background())

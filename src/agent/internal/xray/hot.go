@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -85,23 +86,49 @@ func (c *HotClient) Close() error {
 	return conn.Close()
 }
 
+// Reset 主动失效当前持久化 gRPC 连接；下一次热操作会懒建新连接。
+// xray 重启/升级/重建后由 Manager 调用，避免复用半开或指向旧进程的连接。
+func (c *HotClient) Reset() {
+	_ = c.Close()
+}
+
+// Invalidate 与 Reset 等价，便于语义化调用。
+func (c *HotClient) Invalidate() {
+	c.Reset()
+}
+
 func (c *HotClient) callConn(fn func(ctx context.Context, conn *grpc.ClientConn) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
-	defer cancel()
-	conn, err := c.getConn()
-	if err != nil {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		conn, err := c.getConn()
+		if err != nil {
+			cancel()
+			return err
+		}
+		err = fn(ctx, conn)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !shouldResetHotConn(err) {
+			return err
+		}
+		c.resetConn(conn)
+		if attempt == 0 && shouldRetryHotCall(err) {
+			// 连接可能因 xray 重启进入半开/瞬态错误：重建连接后安全重试一次，
+			// 再失败才交由 Manager 降级重启。
+			continue
+		}
 		return err
 	}
-	err = fn(ctx, conn)
-	if err != nil && shouldResetHotConn(err) {
-		c.resetConn(conn)
-	}
-	return err
+	return lastErr
 }
 
 // shouldResetHotConn 在传输/连接类错误后重建持久化连接；业务/兼容性错误保留连接。
 func shouldResetHotConn(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
 		return false
 	}
 	switch status.Code(err) {
@@ -110,6 +137,26 @@ func shouldResetHotConn(err error) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+// shouldRetryHotCall 判断是否值得在重建连接后重试一次：仅连接断开/瞬态传输错误
+// 重试，业务错误与不可用语义错误不重试。
+func shouldRetryHotCall(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Aborted, codes.Unknown:
+		return true
+	default:
+		return false
 	}
 }
 

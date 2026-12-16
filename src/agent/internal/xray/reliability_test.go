@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	statscommand "github.com/xtls/xray-core/app/stats/command"
 )
 
 type countingRunner struct {
@@ -292,9 +295,30 @@ func TestUpgradeXrayReplacesBinaryAndRefreshesCache(t *testing.T) {
 	defer server.Close()
 	mgr.SetReleaseBase(server.URL)
 
+	origGRPC := newGRPCClient
+	defer func() { newGRPCClient = origGRPC }()
+	var hotConnections atomic.Int32
+	newGRPCClient = func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+		hotConnections.Add(1)
+		return origGRPC(target, opts...)
+	}
+	if _, err := mgr.hot.getConn(); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := mgr.UpgradeXray("v26.10.1"); err != nil {
 		t.Fatalf("UpgradeXray: %v", err)
 	}
+	if mgr.hot.conn != nil {
+		t.Fatal("UpgradeXray did not invalidate stale HotClient connection")
+	}
+	if _, err := mgr.hot.getConn(); err != nil {
+		t.Fatal(err)
+	}
+	if got := hotConnections.Load(); got != 2 {
+		t.Fatalf("HotClient connections after upgrade = %d, want 2 (pre-upgrade + rebuilt)", got)
+	}
+	_ = mgr.hot.Close()
 	if got := runner.restarts.Load(); got != 1 {
 		t.Fatalf("restarts = %d, want 1", got)
 	}
@@ -387,4 +411,141 @@ func TestShouldResetHotConn(t *testing.T) {
 	if shouldResetHotConn(nil) {
 		t.Fatal("nil error must not reset connection")
 	}
+}
+
+type statsTestServer struct {
+	statscommand.UnimplementedStatsServiceServer
+	attempts  atomic.Int32
+	failFirst bool
+	value     int64
+}
+
+func (s *statsTestServer) QueryStats(context.Context, *statscommand.QueryStatsRequest) (*statscommand.QueryStatsResponse, error) {
+	n := s.attempts.Add(1)
+	if s.failFirst && n == 1 {
+		return nil, status.Error(codes.Unavailable, "xray restarting")
+	}
+	return &statscommand.QueryStatsResponse{Stat: []*statscommand.Stat{{
+		Name: "inbound>>>node_1>>>traffic>>>uplink", Value: s.value,
+	}}}, nil
+}
+
+func startStatsTestServer(t *testing.T, handler *statsTestServer) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	statscommand.RegisterStatsServiceServer(server, handler)
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = lis.Close()
+	})
+	return lis.Addr().String()
+}
+
+func TestHotClientRetriesOnceWithFreshConnectionOnTransientFailure(t *testing.T) {
+	orig := newGRPCClient
+	defer func() { newGRPCClient = orig }()
+	var created atomic.Int32
+	newGRPCClient = func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+		created.Add(1)
+		return orig(target, opts...)
+	}
+	handler := &statsTestServer{failFirst: true, value: 7}
+	addr := startStatsTestServer(t, handler)
+	client := NewHotClient(addr)
+	defer client.Close()
+
+	stats, err := client.QueryStats()
+	if err != nil {
+		t.Fatalf("QueryStats should recover after one reconnect retry: %v", err)
+	}
+	if stats["inbound>>>node_1>>>traffic>>>uplink"] != 7 {
+		t.Fatalf("stats = %+v, want value 7", stats)
+	}
+	if got := handler.attempts.Load(); got != 2 {
+		t.Fatalf("RPC attempts = %d, want 2 (one retry)", got)
+	}
+	if got := created.Load(); got != 2 {
+		t.Fatalf("gRPC connections created = %d, want 2 (reset + recreate)", got)
+	}
+}
+
+func TestHotClientResetAndInvalidateRebuildConnection(t *testing.T) {
+	orig := newGRPCClient
+	defer func() { newGRPCClient = orig }()
+	var created atomic.Int32
+	newGRPCClient = func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+		created.Add(1)
+		return orig(target, opts...)
+	}
+	handler := &statsTestServer{value: 3}
+	addr := startStatsTestServer(t, handler)
+	client := NewHotClient(addr)
+	defer client.Close()
+
+	for i := 0; i < 2; i++ {
+		if _, err := client.QueryStats(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := created.Load(); got != 1 {
+		t.Fatalf("repeated calls created %d connections, want reused 1", got)
+	}
+	client.Reset()
+	if _, err := client.QueryStats(); err != nil {
+		t.Fatal(err)
+	}
+	if got := created.Load(); got != 2 {
+		t.Fatalf("after Reset connections = %d, want 2", got)
+	}
+	client.Invalidate()
+	if _, err := client.QueryStats(); err != nil {
+		t.Fatal(err)
+	}
+	if got := created.Load(); got != 3 {
+		t.Fatalf("after Invalidate connections = %d, want 3", got)
+	}
+}
+
+func TestRestartInvalidatesHotClientConnection(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "xray")
+	writeExecutableScript(t, bin, `case "$1" in version) echo "Xray 26.10.1 (Xray)";; esac`)
+	runner := newCountingRunner(true, "inst")
+	mgr := NewManager(bin, filepath.Join(dir, "xray.json"), "127.0.0.1:19085", runner)
+	orig := newGRPCClient
+	defer func() { newGRPCClient = orig }()
+	var created atomic.Int32
+	newGRPCClient = func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+		created.Add(1)
+		return orig(target, opts...)
+	}
+	first, err := mgr.hot.getConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == nil || created.Load() != 1 {
+		t.Fatalf("initial hot connection created=%d", created.Load())
+	}
+	if err := mgr.restartRunnerAndRefresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runner.restarts.Load(); got != 1 {
+		t.Fatalf("restarts = %d, want 1", got)
+	}
+	if mgr.hot.conn != nil {
+		t.Fatal("restartRunnerAndRefresh did not invalidate cached hot connection")
+	}
+	second, err := mgr.hot.getConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first || created.Load() != 2 {
+		t.Fatalf("post-restart getConn did not rebuild connection: created=%d", created.Load())
+	}
+	_ = mgr.hot.Close()
 }

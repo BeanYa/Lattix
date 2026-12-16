@@ -122,7 +122,12 @@ func main() {
 		upgrades:           upgrades,
 		results:            resultStore,
 		observations:       newPanelObservationPersister(*statePath, st),
+		session:            &activeSessionState{},
 	}
+	ctx.commandConn = &safeConn{route: func() *safeConn {
+		conn, _ := ctx.currentSession()
+		return conn
+	}}
 	// xray 状态缓存周期刷新（有界 timeout），遥测/握手只读缓存不再直接 fork（RC3）。
 	go mgr.RunStatusRefresh(context.Background(), 0)
 	connectionPath := filepath.Join(filepath.Dir(*statePath), "connection.json")
@@ -201,9 +206,24 @@ func waitForShutdown() {
 }
 
 // safeConn 串行化 WS 写帧（业务回执与遥测协程并发写，gorilla 不允许并发写）。
+// route 非空时表示这是一个动态路由写句柄：每次写入解析到当前活跃连接，
+// 使跨重连执行的离线命令回执能够落到新连接而不是已关闭的旧连接。
 type safeConn struct {
-	conn *websocket.Conn
-	mu   sync.Mutex
+	conn  *websocket.Conn
+	mu    sync.Mutex
+	route func() *safeConn
+}
+
+var errNoActiveSession = errors.New("no active agent session")
+
+func (s *safeConn) target() *safeConn {
+	if s == nil {
+		return nil
+	}
+	if s.route != nil {
+		return s.route()
+	}
+	return s
 }
 
 // WS 应用层心跳（§2）：Agent 每 30s 发 Ping，Panel 回 Pong；任一侧
@@ -229,6 +249,13 @@ const maxWSMessageBytes = 1 << 20
 var errFrameTooLarge = errors.New("websocket frame exceeds maximum message size")
 
 func (s *safeConn) writeJSON(v any) error {
+	target := s.target()
+	if target == nil {
+		return errNoActiveSession
+	}
+	if target != s {
+		return target.writeJSON(v)
+	}
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -238,6 +265,9 @@ func (s *safeConn) writeJSON(v any) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.conn == nil {
+		return errNoActiveSession
+	}
 	if err := s.conn.SetWriteDeadline(time.Now().Add(wsBusinessWriteTimeout)); err != nil {
 		_ = s.conn.Close()
 		return err
@@ -253,11 +283,58 @@ func (s *safeConn) writeJSON(v any) error {
 // writeControl 不再持有 safeConn.mu：gorilla/websocket 内部已串行化控制帧写，
 // 避免心跳 Ping 与业务 writeJSON 互相阻塞（RC6）。
 func (s *safeConn) writeControl(messageType int, data []byte) error {
+	target := s.target()
+	if target == nil {
+		return errNoActiveSession
+	}
+	if target != s {
+		return target.writeControl(messageType, data)
+	}
+	if s.conn == nil {
+		return errNoActiveSession
+	}
 	return s.conn.WriteControl(messageType, data, time.Now().Add(wsWriteTimeout))
 }
 
 func (s *safeConn) writeClose(code int, reason string) error {
 	return s.writeControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
+}
+
+// activeSessionState 跟踪当前已 ready 的活跃 WS 会话，供跨重连的离线命令
+// 执行器在最终回执阶段路由到当前连接。
+type activeSessionState struct {
+	mu      sync.RWMutex
+	conn    *safeConn
+	latency *latencyTracker
+}
+
+func (s *activeSessionState) set(conn *safeConn, latency *latencyTracker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.conn, s.latency = conn, latency
+	s.mu.Unlock()
+}
+
+func (s *activeSessionState) clear(conn *safeConn) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.conn == conn {
+		s.conn, s.latency = nil, nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *activeSessionState) current() (*safeConn, *latencyTracker) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.conn, s.latency
 }
 
 // agentContext 打包 agent 主循环的长期依赖：落盘路径、本地状态、各运行时
@@ -278,6 +355,46 @@ type agentContext struct {
 	upgrades           *agentUpgradeTracker
 	results            *commandResultStore
 	observations       *panelObservationPersister
+	session            *activeSessionState
+	commandConn        *safeConn
+}
+
+func (c *agentContext) setActiveSession(conn *safeConn, latency *latencyTracker) {
+	if c.session != nil {
+		c.session.set(conn, latency)
+	}
+}
+
+func (c *agentContext) clearActiveSession(conn *safeConn) {
+	if c.session != nil {
+		c.session.clear(conn)
+	}
+}
+
+func (c *agentContext) currentSession() (*safeConn, *latencyTracker) {
+	if c.session == nil {
+		return nil, nil
+	}
+	return c.session.current()
+}
+
+// executeQueuedCommand 执行持久化命令队列中的命令：写回执通过 ctx.commandConn
+// 动态路由到当前活跃连接，命令执行期间重连也能落到新连接（RC1/RC7）。
+func (c *agentContext) executeQueuedCommand(envelope shared.Envelope, fallbackConn *safeConn, fallbackLatency *latencyTracker) {
+	direct := *c
+	direct.queue = nil
+	writer := c.commandConn
+	if writer == nil {
+		writer = fallbackConn
+	}
+	latency := fallbackLatency
+	if _, currentLatency := c.currentSession(); currentLatency != nil {
+		latency = currentLatency
+	}
+	if latency == nil {
+		latency = newLatencyTracker()
+	}
+	handle(writer, envelope, latency, &direct)
 }
 
 // run 建立连接并完成首连认证，返回本次换发/确认的 token 与断开原因；到达 online
@@ -409,6 +526,8 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 		return newToken, err
 	}
 	saveConnectionStatus(true, state.ConnStateOnline, nil)
+	ctx.setActiveSession(sc, latency)
+	defer ctx.clearActiveSession(sc)
 	upgradeAttachment, err := ctx.upgrades.attach(sc, saveConnectionStatus)
 	if err != nil {
 		return newToken, fmt.Errorf("report agent lifecycle: %w", err)
@@ -421,10 +540,8 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	ctx.tests.Attach(func(envelope shared.Envelope) error { return sc.writeJSON(envelope) })
 	defer ctx.tests.Detach()
 	queueAttachment := ctx.queue.Attach(func(envelope shared.Envelope) {
-		// 队列内命令已随日志落盘，直接分发不再入队（原 handle 的 commandQueue=nil 语义）。
-		direct := *ctx
-		direct.queue = nil
-		handle(sc, envelope, latency, &direct)
+		// 队列内命令已随日志落盘，直接分发不再入队；回执动态路由到当前活跃连接。
+		ctx.executeQueuedCommand(envelope, sc, latency)
 	})
 	defer ctx.queue.Detach(queueAttachment)
 	var resultAttachment uint64
@@ -464,10 +581,11 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	go func() {
 		t := newTelemetry(ctx.mgr, latency.snapshot)
 		send := func() bool {
-			env := buildTelemetryEnvelope(t.collect())
-			if err := sc.writeJSON(env); err != nil {
-				logTelemetryError(err)
-				return false
+			for _, env := range buildTelemetryEnvelopes(t.collect()) {
+				if err := sc.writeJSON(env); err != nil {
+					logTelemetryError(err)
+					return false
+				}
 			}
 			return true
 		}

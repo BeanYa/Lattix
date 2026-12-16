@@ -74,7 +74,7 @@ const defaultReleaseBase = "https://github.com/XTLS/Xray-core/releases/download"
 
 // NewManager 创建 xray 管理器。
 func NewManager(bin, configPath, apiAddr string, runner Runner) *Manager {
-	return &Manager{
+	m := &Manager{
 		bin:               bin,
 		configPath:        configPath,
 		apiAddr:           apiAddr,
@@ -83,6 +83,10 @@ func NewManager(bin, configPath, apiAddr string, runner Runner) *Manager {
 		releaseBase:       defaultReleaseBase,
 		statusExecTimeout: xrayStatusExecTimeout,
 	}
+	if hookable, ok := runner.(interface{ setRestartHook(func()) }); ok && hookable != nil {
+		hookable.setRestartHook(func() { m.hot.Reset() })
+	}
+	return m
 }
 
 // SetReleaseBase 覆盖 xray release 下载基址（§18 镜像/代理场景）。
@@ -111,6 +115,9 @@ func (m *Manager) ResetForPanelRebind() error {
 	m.chainPieces = nil
 	m.lastHash = ""
 	m.drifted = false
+	if m.hot != nil {
+		m.hot.Reset()
+	}
 	return nil
 }
 
