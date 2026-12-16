@@ -222,17 +222,19 @@ func waitForShutdown(ctx context.Context) {
 }
 
 // shutdownSequence performs the ordered graceful-exit work shared by every
-// shutdown trigger: cancel background work, disable xray crash recovery,
-// synchronously flush the command queue, then exit.
+// shutdown trigger: cancel background work, synchronously flush the command
+// queue first, then disable xray crash recovery (which may wait on m.mu for a
+// long xray operation) and exit. Flushing before disable guarantees SIGTERM
+// never loses queued commands to a blocked DisableGuardian call.
 func shutdownSequence(cancel context.CancelFunc, flush func(), disable func(), exit func(int)) {
 	if cancel != nil {
 		cancel()
 	}
-	if disable != nil {
-		disable()
-	}
 	if flush != nil {
 		flush()
+	}
+	if disable != nil {
+		disable()
 	}
 	if exit != nil {
 		exit(0)
@@ -272,6 +274,17 @@ func (s *safeConn) target() *safeConn {
 		return s.route()
 	}
 	return s
+}
+
+// active reports whether the route currently resolves to a live WS connection.
+func (s *safeConn) active() bool {
+	target := s.target()
+	if target == nil {
+		return false
+	}
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	return target.conn != nil
 }
 
 // WS 应用层心跳（§2）：Agent 每 30s 发 Ping，Panel 回 Pong；任一侧

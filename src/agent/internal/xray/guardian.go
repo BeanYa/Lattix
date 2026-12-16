@@ -118,20 +118,30 @@ func (m *Manager) RunGuardian(ctx context.Context) {
 	}
 }
 
-// guardianNextDelay returns how long to wait before the next check: normally
-// the configured check interval, shortened to hit a scheduled backoff retry on
-// time.
-func (m *Manager) guardianNextDelay() time.Duration {
+func (m *Manager) guardianCheckIntervalOrDefault() time.Duration {
 	interval := m.guardianCheckInterval
 	if interval <= 0 {
 		interval = defaultGuardianCheckInterval
 	}
+	return interval
+}
+
+// guardianNextDelay returns how long to wait before the next check: normally
+// the configured check interval, shortened to hit a scheduled backoff retry on
+// time. A stale past-due retry falls back to the full check interval so repeated
+// probe uncertainty can never turn into a tight polling loop.
+func (m *Manager) guardianNextDelay() time.Duration {
+	interval := m.guardianCheckIntervalOrDefault()
 	m.guardianMu.Lock()
 	next := m.guardianNextAttempt
 	down := m.guardianDown
 	m.guardianMu.Unlock()
 	if down && !next.IsZero() {
-		if wait := time.Until(next); wait < interval {
+		wait := time.Until(next)
+		if wait <= 0 {
+			return interval
+		}
+		if wait < interval {
 			if wait < 10*time.Millisecond {
 				wait = 10 * time.Millisecond
 			}
@@ -287,53 +297,66 @@ func (m *Manager) guardianCheck(ctx context.Context) {
 
 func (m *Manager) guardianObserveRunning(now time.Time) {
 	m.guardianMu.Lock()
-	defer m.guardianMu.Unlock()
 	stableAfter := m.guardianStableAfter
 	if stableAfter <= 0 {
 		stableAfter = defaultGuardianStableAfter
 	}
+	recovered := false
+	var failures int
+	var stableReset bool
+	var resetFailures int
 	if m.guardianDown {
 		m.guardianDown = false
 		m.guardianSkipLogged = false
 		m.guardianRunningSince = now
-		log.Printf("xray: guardian event=recovered failures=%d", m.guardianFailures)
+		m.guardianNextAttempt = time.Time{}
+		recovered = true
+		failures = m.guardianFailures
 	} else if m.guardianRunningSince.IsZero() {
 		m.guardianRunningSince = now
 	}
 	if m.guardianFailures > 0 && !m.guardianRunningSince.IsZero() &&
 		now.Sub(m.guardianRunningSince) >= stableAfter {
-		failures := m.guardianFailures
+		stableReset = true
+		resetFailures = m.guardianFailures
 		m.guardianFailures = 0
 		m.guardianNextAttempt = time.Time{}
 		m.guardianRunningSince = time.Time{}
+	}
+	m.guardianMu.Unlock()
+	if recovered {
+		log.Printf("xray: guardian event=recovered failures=%d", failures)
+		// The process recovered (possibly via systemd auto-restart): refresh the
+		// cached version/running/instanceID asynchronously so telemetry and
+		// session.open stop reporting stale down state for up to 30s.
+		m.triggerAsyncStatusRefresh()
+	}
+	if stableReset {
 		log.Printf("xray: guardian event=backoff_reset failures=%d stable_for=%s",
-			failures, stableAfter.Round(time.Millisecond))
+			resetFailures, stableAfter.Round(time.Millisecond))
 	}
 }
 
 // guardianObserveStarting handles systemd activating/auto-restart states: it
 // invalidates HotClient and updates status but leaves the restart to systemd so
-// the guardian never races Restart=on-failure. If systemd later settles into a
-// confirmed failed/inactive state the normal stopped-state recovery applies.
+// the guardian never races Restart=on-failure. Every observation refreshes the
+// next check deadline to now+checkInterval so staying activating cannot fall
+// into a past-due 10ms polling loop. If systemd later settles into a confirmed
+// failed/inactive state the normal stopped-state recovery applies.
 func (m *Manager) guardianObserveStarting(now time.Time) {
-	backoff := m.guardianBackoff
-	if len(backoff) == 0 {
-		backoff = defaultGuardianBackoff
-	}
+	interval := m.guardianCheckIntervalOrDefault()
 	m.guardianMu.Lock()
 	if m.guardianDisabled || !m.guardianDesired || m.guardianSuspended > 0 {
 		m.guardianMu.Unlock()
 		return
 	}
 	first := !m.guardianDown
-	var delay time.Duration
+	m.guardianNextAttempt = now.Add(interval)
 	var failures int
 	if first {
 		m.guardianDown = true
 		m.guardianRunningSince = time.Time{}
 		m.guardianSkipLogged = false
-		delay = guardianBackoffDelay(backoff, m.guardianFailures)
-		m.guardianNextAttempt = now.Add(delay)
 		failures = m.guardianFailures
 	}
 	m.guardianMu.Unlock()
@@ -345,7 +368,7 @@ func (m *Manager) guardianObserveStarting(now time.Time) {
 	}
 	m.markStatusNotRunning()
 	log.Printf("xray: guardian event=process_restarting owner=systemd failures=%d next_check_in=%s",
-		failures, delay.Round(time.Millisecond))
+		failures, interval.Round(time.Millisecond))
 }
 
 // DisableGuardian permanently suppresses crash recovery (uninstall/purge/close).
@@ -403,6 +426,7 @@ func (m *Manager) markStatusNotRunning() {
 	m.statusMu.Lock()
 	if m.status.initialized {
 		m.status.running = false
+		m.status.instanceID = ""
 	}
 	m.statusMu.Unlock()
 }

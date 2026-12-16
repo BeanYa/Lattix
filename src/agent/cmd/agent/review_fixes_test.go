@@ -38,7 +38,7 @@ func TestShutdownSequenceCancelsDisablesFlushesBeforeExit(t *testing.T) {
 			events = append(events, "exit")
 		},
 	)
-	want := []string{"cancel", "disable", "flush", "exit"}
+	want := []string{"cancel", "flush", "disable", "exit"}
 	if len(events) != len(want) {
 		t.Fatalf("events = %v, want %v", events, want)
 	}
@@ -214,6 +214,76 @@ func TestUserBatchWithoutWriterKeepsCommandsQueued(t *testing.T) {
 		defer queue.mu.Unlock()
 		return len(queue.commands) == 0
 	})
+}
+
+func TestUserBatchRouteReturnsNilKeepsBatchQueued(t *testing.T) {
+	sc, _ := upgradeTestConnection(t)
+	ctx := &agentContext{
+		mgr: xray.NewManager("xray", filepath.Join(t.TempDir(), "xray.json"), "127.0.0.1:1", nil),
+		commandConn: &safeConn{route: func() *safeConn {
+			return nil
+		}},
+	}
+	var envs []shared.Envelope
+	for _, uuid := range []string{"u1", "u2"} {
+		env := queuedEnvelope(shared.TypeAddUser)
+		env.Data = json.RawMessage(`{"uuid":"` + uuid + `","nodes":{"node_1":{"protocol":"vless"}}}`)
+		envs = append(envs, env)
+	}
+	// Even with a non-nil fallback handle, the dynamic route resolves to no
+	// active WS session: the batch must be deferred, not silently executed/deleted.
+	if ok := ctx.executeQueuedCommandBatch(envs, sc, newLatencyTracker()); ok {
+		t.Fatal("batch with route returning nil was treated as handled")
+	}
+}
+
+func TestPanelObservationPersisterBoundsConsecutivePanics(t *testing.T) {
+	origSave := savePanelObservation
+	origMax := panelObservationMaxPanicAttempts
+	origBackoff := panelObservationPanicBaseBackoff
+	panelObservationMaxPanicAttempts = 3
+	panelObservationPanicBaseBackoff = 2 * time.Millisecond
+	defer func() {
+		savePanelObservation = origSave
+		panelObservationMaxPanicAttempts = origMax
+		panelObservationPanicBaseBackoff = origBackoff
+	}()
+	var calls atomic.Int32
+	savePanelObservation = func(string, *state.State, *shared.PanelLifecycleSnapshot) error {
+		calls.Add(1)
+		panic("persistent save panic")
+	}
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	st, err := state.Load(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persister := newPanelObservationPersister(statePath, st)
+	persister.delay = time.Millisecond
+	persister.Schedule(shared.PanelLifecycleSnapshot{
+		PanelInstanceID: "panel", State: shared.PanelStateActive, Epoch: "epoch", Revision: 11,
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		persister.mu.Lock()
+		running := persister.running
+		persister.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("persister did not stop after max consecutive panics (calls=%d)", calls.Load())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("panic save attempts = %d, want bounded at 3", got)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("persister kept retrying after degrade exit: calls=%d", got)
+	}
 }
 
 func TestPanelObservationPersisterRetainsSnapshotAfterPanic(t *testing.T) {

@@ -83,9 +83,11 @@ func TestGuardianIgnoresProbeTimeoutAndUncertainty(t *testing.T) {
 }
 
 type stateProbeRunner struct {
-	mu       sync.Mutex
-	state    runnerState
-	restarts int
+	mu         sync.Mutex
+	state      runnerState
+	restarts   int
+	probes     int
+	instanceID string
 }
 
 func (r *stateProbeRunner) Restart(context.Context) error {
@@ -112,6 +114,7 @@ func (r *stateProbeRunner) Stop(context.Context) error {
 func (r *stateProbeRunner) probeState(context.Context) runnerState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.probes++
 	return r.state
 }
 
@@ -121,10 +124,28 @@ func (r *stateProbeRunner) setState(state runnerState) {
 	r.mu.Unlock()
 }
 
+func (r *stateProbeRunner) InstanceID(context.Context) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.instanceID
+}
+
+func (r *stateProbeRunner) setInstanceID(id string) {
+	r.mu.Lock()
+	r.instanceID = id
+	r.mu.Unlock()
+}
+
 func (r *stateProbeRunner) restartCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.restarts
+}
+
+func (r *stateProbeRunner) probeCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.probes
 }
 
 func TestGuardianObservesSystemdAutoRestartWithoutCompeting(t *testing.T) {
@@ -163,6 +184,71 @@ func TestGuardianObservesSystemdAutoRestartWithoutCompeting(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "guardian recovery after systemd gives up", func() bool {
 		m.guardianCheck(context.Background())
 		return runner.restartCount() >= 1
+	})
+}
+
+func TestGuardianStartingStateProbeRateBounded(t *testing.T) {
+	runner := &stateProbeRunner{state: runnerStateStarting}
+	m := newGuardianTestManager(t, runner, `{"tag":"node_1","protocol":"vless","port":10001}`)
+	m.guardianCheckInterval = 80 * time.Millisecond
+	m.guardianBackoff = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond, 160 * time.Millisecond, 320 * time.Millisecond}
+	m.noteDesiredRunning()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.RunGuardian(ctx)
+	time.Sleep(600 * time.Millisecond)
+	cancel()
+
+	probes := runner.probeCount()
+	if probes < 2 {
+		t.Fatalf("guardian stopped probing starting state: probes=%d", probes)
+	}
+	if probes > 20 {
+		t.Fatalf("guardian probed starting state %d times in 600ms; expected bounded by checkInterval=80ms", probes)
+	}
+	if got := runner.restartCount(); got != 0 {
+		t.Fatalf("guardian restarted while systemd was starting: restarts=%d", got)
+	}
+}
+
+func TestGuardianRecoveryRefreshesStatusCache(t *testing.T) {
+	dir := t.TempDir()
+	bin, _ := writeCountingXrayBinary(t, dir)
+	configPath := filepath.Join(dir, "xray.json")
+	if err := os.WriteFile(configPath, []byte(`{"inbounds":[],"outbounds":[{"protocol":"freedom","tag":"direct"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &stateProbeRunner{state: runnerStateRunning, instanceID: "inst-A"}
+	m := NewManager(bin, configPath, "127.0.0.1:10085", runner)
+	m.noteDesiredRunning()
+	if err := m.RefreshStatus(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ver, running := m.Version(); ver != "26.10.1" || !running {
+		t.Fatalf("initial cache = (%q, %v), want (26.10.1, true)", ver, running)
+	}
+	if got := m.StatsInstanceID(); got != "inst-A" {
+		t.Fatalf("initial instanceID = %q, want inst-A", got)
+	}
+
+	// systemd enters activating/auto-restart: cache must clear running+instanceID.
+	runner.setState(runnerStateStarting)
+	m.guardianCheck(context.Background())
+	if _, running := m.Version(); running {
+		t.Fatal("starting observation left running=true in status cache")
+	}
+	if got := m.StatsInstanceID(); got != "" {
+		t.Fatalf("starting observation left stale instanceID %q", got)
+	}
+
+	// systemd recovery to active must asynchronously refresh the cache instead of
+	// waiting up to 30s for the periodic status refresh TTL.
+	runner.setState(runnerStateRunning)
+	runner.setInstanceID("inst-B")
+	m.guardianCheck(context.Background())
+	waitForCondition(t, 2*time.Second, "guardian recovery status refresh", func() bool {
+		_, running := m.Version()
+		return running && m.StatsInstanceID() == "inst-B"
 	})
 }
 

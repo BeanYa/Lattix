@@ -100,12 +100,12 @@ func (c *agentContext) executeQueuedCommandBatch(envelopes []shared.Envelope, fa
 	if writer == nil {
 		writer = fallbackConn
 	}
-	if writer == nil {
+	if writer == nil || !writer.active() {
 		ids := make([]string, 0, len(envelopes))
 		for _, env := range envelopes {
 			ids = append(ids, env.RequestID)
 		}
-		log.Printf("user batch: no active connection for %d queued user commands request_ids=%v; keeping batch queued",
+		log.Printf("user batch: no active WS session for %d queued user commands request_ids=%v; keeping batch queued",
 			len(envelopes), ids)
 		return false
 	}
