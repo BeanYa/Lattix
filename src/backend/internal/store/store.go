@@ -370,7 +370,17 @@ CREATE TABLE IF NOT EXISTS subscription_snapshots (
     source_sha256 TEXT NOT NULL,
     warnings      TEXT NOT NULL DEFAULT '',
     generated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    base_url      TEXT NOT NULL DEFAULT '',
     UNIQUE (user_id, revision)
+);
+
+-- Content-addressed blob store（v41）：同一内容（SHA-256）只存一份，订阅文件与
+-- 规则产物行通过 content_sha256 引用；content_sha256='' 的旧行仍读取内联 content。
+CREATE TABLE IF NOT EXISTS subscription_content_blobs (
+    sha256     TEXT PRIMARY KEY,
+    content    BLOB NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS subscription_files (
@@ -378,6 +388,7 @@ CREATE TABLE IF NOT EXISTS subscription_files (
     format       TEXT NOT NULL,
     content_type TEXT NOT NULL,
     content      BLOB NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (snapshot_id, format)
 );
 
@@ -390,7 +401,19 @@ CREATE TABLE IF NOT EXISTS subscription_rule_files (
     source_sha256 TEXT NOT NULL,
     content_type TEXT NOT NULL,
     content      BLOB NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (snapshot_id, name, format)
+);
+
+-- 规则产物编译结果按输入内容摘要缓存（v41）：source_sha256 → 各格式产物 blob，
+-- 新进程/新 Server 可直接从 DB 恢复，避免重复解析与渲染大规则集。
+CREATE TABLE IF NOT EXISTS subscription_rule_artifact_cache (
+    source_sha256  TEXT NOT NULL,
+    format         TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    content_type   TEXT NOT NULL,
+    created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (source_sha256, format)
 );
 
 CREATE TABLE IF NOT EXISTS published_subscription_snapshots (

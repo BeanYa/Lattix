@@ -2,15 +2,17 @@ package sub
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 
-	"lattix/shared"
 	"lattix/backend/internal/store"
+	"lattix/shared"
 )
 
 // 预编译测试共用策略：节点选择 + 自动选择，经 expandPolicy 展开后含来源分组。
@@ -271,10 +273,12 @@ func TestLinksPrecompile(t *testing.T) {
 	}
 }
 
-// 发布快照同时落盘 <format>-pre 中间态文件，交付文件不含占位符。
-func TestPublishUserStoresPrecompiledArtifacts(t *testing.T) {
+// 发布快照不再落盘 <format>-pre 中间态文件；请求 -pre 时按共享目录快照与规则
+// 缓存按需渲染（与旧落盘内容/Content-Type/Revision 一致），历史 -pre 行仍兼容读取。
+func TestPublishUserSkipsStoredPreArtifactsAndRendersPreOnDemand(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(":memory:")
+	path := filepath.Join(t.TempDir(), "pre-on-demand.db")
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,16 +311,58 @@ func TestPublishUserStoresPrecompiledArtifacts(t *testing.T) {
 	if len(result.Files) != len(subscriptionFormats) {
 		t.Fatalf("visible files = %d, want %d（-pre 不进入交付集）", len(result.Files), len(subscriptionFormats))
 	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var storedPre, storedFiles, contentAddressed int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM subscription_files WHERE format LIKE '%-pre'`).Scan(&storedPre); err != nil {
+		t.Fatal(err)
+	}
+	if storedPre != 0 {
+		t.Fatalf("publish persisted %d legacy -pre rows, want 0", storedPre)
+	}
+	if err := raw.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN content_sha256 != '' THEN 1 ELSE 0 END), 0)
+		FROM subscription_files`).Scan(&storedFiles, &contentAddressed); err != nil {
+		t.Fatal(err)
+	}
+	if storedFiles != len(subscriptionFormats) || contentAddressed != len(subscriptionFormats) {
+		t.Fatalf("stored files=%d content-addressed=%d, want %d/%d", storedFiles, contentAddressed, len(subscriptionFormats), len(subscriptionFormats))
+	}
 	for _, format := range subscriptionFormats {
 		if err := assertNoPrecompiledPlaceholders(format, result.Files[format]); err != nil {
 			t.Fatal(err)
 		}
+		finalFile, err := st.PublishedSubscriptionFile(ctx, userID, format)
+		if err != nil {
+			t.Fatal(err)
+		}
 		preFile, err := st.PublishedSubscriptionFile(ctx, userID, format+"-pre")
 		if err != nil {
-			t.Fatalf("pre-compiled artifact for %s missing: %v", format, err)
+			t.Fatalf("on-demand pre-compiled artifact for %s missing: %v", format, err)
 		}
 		if !strings.Contains(string(preFile.Content), placeholderLattixNodes) {
 			t.Fatalf("pre-compiled %s missing node placeholder:\n%s", format, preFile.Content)
 		}
+		if preFile.ContentType != finalFile.ContentType {
+			t.Fatalf("pre %s content type = %q, want %q", format, preFile.ContentType, finalFile.ContentType)
+		}
+		if preFile.Revision != result.Revision {
+			t.Fatalf("pre %s revision = %d, want %d", format, preFile.Revision, result.Revision)
+		}
+	}
+	// 历史落盘 -pre 行优先于按需渲染返回（升级兼容）。
+	var snapshotID int64
+	if err := raw.QueryRow(`SELECT snapshot_id FROM published_subscription_snapshots WHERE user_id = ?`, userID).Scan(&snapshotID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO subscription_files (snapshot_id, format, content_type, content)
+		VALUES (?, 'clash-pre', 'text/yaml; charset=utf-8', ?)`, snapshotID, []byte("legacy-stored-pre")); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := st.PublishedSubscriptionFile(ctx, userID, "clash-pre")
+	if err != nil || string(legacy.Content) != "legacy-stored-pre" {
+		t.Fatalf("legacy stored -pre read = %q, err %v", legacy.Content, err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -748,8 +749,8 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 40 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 40", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 41 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 41", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "publish_outbox",
 		"event_key", "kind", "target_id", "payload", "status", "attempts",
@@ -797,4 +798,204 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("second open lost outbox: %+v, %v", entries, err)
 	}
+}
+
+// TestOpenMigratesV40SubscriptionContentAddressedStorage 覆盖 v40 → v41 存量库
+// 升级：新增内容寻址表/列/索引由迁移补齐，与全新库 Schema 完全一致；升级前
+// 已发布的内联 content 快照与 -pre 行无损可读，重复打开幂等。
+func TestOpenMigratesV40SubscriptionContentAddressedStorage(t *testing.T) {
+	ctx := context.Background()
+	fresh, err := Open(filepath.Join(t.TempDir(), "fresh-v41.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshSchema := captureSubscriptionStorageSchema(t, fresh.db)
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "upgrade-v40.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := st.InsertUser(ctx, "legacy", "legacy-uuid", "legacy-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.db.Exec(`INSERT INTO subscription_snapshots
+		(user_id, revision, source_label, source_sha256, warnings) VALUES (?, 1, 'legacy', 'legacy-sha', '')`, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO subscription_files (snapshot_id, format, content_type, content)
+		VALUES (?, 'clash', 'text/yaml', ?)`, snapshotID, []byte("v40-clash")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO subscription_files (snapshot_id, format, content_type, content)
+		VALUES (?, 'clash-pre', 'text/yaml', ?)`, snapshotID, []byte("v40-clash-pre")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO subscription_rule_files
+		(snapshot_id, name, format, source_sha256, content_type, content)
+		VALUES (?, 'legacy-rule', 'mihomo', 'legacy-rule-sha', 'text/yaml', ?)`,
+		snapshotID, []byte("v40-rule")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO published_subscription_snapshots (user_id, snapshot_id) VALUES (?, ?)`,
+		userID, snapshotID); err != nil {
+		t.Fatal(err)
+	}
+	// 还原 v40 表结构：移除 v41 索引/新表/新列并回退 user_version。
+	if _, err := st.db.Exec(`DROP INDEX IF EXISTS idx_subscription_files_content_sha;
+		DROP INDEX IF EXISTS idx_subscription_rule_files_content_sha;
+		DROP INDEX IF EXISTS idx_subscription_rule_artifact_cache_content_sha;
+		DROP TABLE IF EXISTS subscription_content_blobs;
+		DROP TABLE IF EXISTS subscription_rule_artifact_cache;
+		ALTER TABLE subscription_snapshots DROP COLUMN base_url;
+		ALTER TABLE subscription_files DROP COLUMN content_sha256;
+		ALTER TABLE subscription_rule_files DROP COLUMN content_sha256;
+		PRAGMA user_version = 40;`); err != nil {
+		t.Fatalf("prepare v40 schema: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = Open(path)
+	if err != nil {
+		t.Fatalf("upgrade v40 -> v41: %v", err)
+	}
+	var version int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion || schemaVersion != 41 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 41", version, schemaVersion)
+	}
+	assertColumns(t, st.db, "subscription_snapshots", "base_url")
+	assertColumns(t, st.db, "subscription_files", "content_sha256")
+	assertColumns(t, st.db, "subscription_rule_files", "content_sha256")
+	assertColumns(t, st.db, "subscription_content_blobs", "sha256", "content", "size_bytes", "created_at")
+	assertColumns(t, st.db, "subscription_rule_artifact_cache",
+		"source_sha256", "format", "content_sha256", "content_type", "created_at")
+	upgradedSchema := captureSubscriptionStorageSchema(t, st.db)
+	if upgradedSchema != freshSchema {
+		t.Fatalf("upgraded v41 schema differs from fresh v41 schema\nfresh:\n%s\nupgraded:\n%s", freshSchema, upgradedSchema)
+	}
+	for _, index := range []string{
+		"idx_subscription_files_content_sha",
+		"idx_subscription_rule_files_content_sha",
+		"idx_subscription_rule_artifact_cache_content_sha",
+	} {
+		var count int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, index).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("index %s missing after v41 migration", index)
+		}
+	}
+	// 升级前已发布的内联 content 行（正式文件、-pre 行、规则文件）无损可读。
+	file, err := st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil || string(file.Content) != "v40-clash" {
+		t.Fatalf("legacy inline file after upgrade = %q, err %v", file.Content, err)
+	}
+	pre, err := st.PublishedSubscriptionFile(ctx, userID, "clash-pre")
+	if err != nil || string(pre.Content) != "v40-clash-pre" {
+		t.Fatalf("legacy inline -pre after upgrade = %q, err %v", pre.Content, err)
+	}
+	rule, err := st.SubscriptionRuleFile(ctx, userID, "legacy-rule-sha", "mihomo", "legacy-rule")
+	if err != nil || string(rule.Content) != "v40-rule" {
+		t.Fatalf("legacy inline rule after upgrade = %q, err %v", rule.Content, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 二次打开幂等且数据保留。
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	file, err = st.PublishedSubscriptionFile(ctx, userID, "clash")
+	if err != nil || string(file.Content) != "v40-clash" {
+		t.Fatalf("legacy inline file after reopen = %q, err %v", file.Content, err)
+	}
+}
+
+func captureSubscriptionStorageSchema(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	tables := []string{
+		"subscription_snapshots", "subscription_files", "subscription_rule_files",
+		"subscription_content_blobs", "subscription_rule_artifact_cache",
+	}
+	var b strings.Builder
+	for _, table := range tables {
+		fmt.Fprintf(&b, "TABLE %s\n", table)
+		rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var cid, notNull, pk int
+			var name, typ string
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&b, "col %s %s notnull=%d default=%q pk=%d\n", name, typ, notNull, dflt.String, pk)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		rows.Close()
+		indexRows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? AND name NOT LIKE 'sqlite_%' ORDER BY name`, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var indexes []string
+		for indexRows.Next() {
+			var name string
+			if err := indexRows.Scan(&name); err != nil {
+				indexRows.Close()
+				t.Fatal(err)
+			}
+			indexes = append(indexes, name)
+		}
+		if err := indexRows.Err(); err != nil {
+			indexRows.Close()
+			t.Fatal(err)
+		}
+		indexRows.Close()
+		for _, name := range indexes {
+			infoRows, err := db.Query(`PRAGMA index_info(` + name + `)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cols []string
+			for infoRows.Next() {
+				var seqno, cid int
+				var col string
+				if err := infoRows.Scan(&seqno, &cid, &col); err != nil {
+					infoRows.Close()
+					t.Fatal(err)
+				}
+				cols = append(cols, col)
+			}
+			if err := infoRows.Err(); err != nil {
+				infoRows.Close()
+				t.Fatal(err)
+			}
+			infoRows.Close()
+			fmt.Fprintf(&b, "index %s %s\n", name, strings.Join(cols, ","))
+		}
+	}
+	return b.String()
 }

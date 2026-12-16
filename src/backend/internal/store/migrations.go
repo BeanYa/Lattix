@@ -39,7 +39,11 @@ import (
 // 与 (latency_probe_active,server_id,sampled_at)、user_nodes(node_id,user_id)。
 // v40: 发布副作用持久化 outbox——新增 publish_outbox（migrations.go 幂等建表，
 // 不放进迁移前执行的 Schema，避免旧库升级时依赖新表的语句先于建表执行）。
-const schemaVersion = 40
+// v41: 订阅产物内容寻址去重——subscription_content_blobs /
+// subscription_rule_artifact_cache，subscription_files / subscription_rule_files
+// 增加 content_sha256（旧内联 content 行保留可读），subscription_snapshots 增加
+// base_url（按需渲染 -pre 预览时保持原发布地址语义）。
+const schemaVersion = 41
 
 type columnMigration struct {
 	name       string
@@ -229,6 +233,13 @@ func migrateSchema(tx sqlTx) error {
 		},
 		"subscription_snapshots": {
 			{"warnings", "TEXT NOT NULL DEFAULT ''"},
+			{"base_url", "TEXT NOT NULL DEFAULT ''"},
+		},
+		"subscription_files": {
+			{"content_sha256", "TEXT NOT NULL DEFAULT ''"},
+		},
+		"subscription_rule_files": {
+			{"content_sha256", "TEXT NOT NULL DEFAULT ''"},
 		},
 		"user_subscription_profiles": {
 			{"disable_region_groups", "INTEGER NOT NULL DEFAULT 0"},
@@ -287,6 +298,9 @@ func migrateSchema(tx sqlTx) error {
 	if err := migratePublishOutbox(tx); err != nil {
 		return err
 	}
+	if err := migrateSubscriptionContentAddressedStorage(tx); err != nil {
+		return err
+	}
 	if err := migrateChainRollbackTable(tx); err != nil {
 		return err
 	}
@@ -334,6 +348,41 @@ func migrateUserGroupMembersUnique(tx sqlTx) error {
 	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_group_members_unique_user
 		ON user_group_members(user_id)`); err != nil {
 		return fmt.Errorf("create unique user group member index: %w", err)
+	}
+	return nil
+}
+
+// migrateSubscriptionContentAddressedStorage 幂等创建 v41 内容寻址存储对象：
+// 新表（subscription_content_blobs / subscription_rule_artifact_cache）由 Schema 与
+// 本函数一致建表；已有表通过 ensureColumns 补 content_sha256 / base_url 列后，
+// 再创建引用新列的索引（不能在迁移前的 Schema 中建索引，旧库此时尚无新列）。
+func migrateSubscriptionContentAddressedStorage(tx sqlTx) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS subscription_content_blobs (
+			sha256     TEXT PRIMARY KEY,
+			content    BLOB NOT NULL,
+			size_bytes INTEGER NOT NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS subscription_rule_artifact_cache (
+			source_sha256  TEXT NOT NULL,
+			format         TEXT NOT NULL,
+			content_sha256 TEXT NOT NULL,
+			content_type   TEXT NOT NULL,
+			created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (source_sha256, format)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_files_content_sha
+			ON subscription_files(content_sha256)`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_rule_files_content_sha
+			ON subscription_rule_files(content_sha256)`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_rule_artifact_cache_content_sha
+			ON subscription_rule_artifact_cache(content_sha256)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("migrate subscription content blobs: %w", err)
+		}
 	}
 	return nil
 }
