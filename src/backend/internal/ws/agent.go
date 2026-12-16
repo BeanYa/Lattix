@@ -21,7 +21,13 @@ const (
 	protocolHeader     = "X-Lattix-Protocol"
 	panelStateHeader   = "X-Lattix-Panel-State"
 	protocolVersion    = "1"
-	maxMessageBytes    = 1 << 20
+	maxMessageBytes    = MaxMessageBytes
+)
+
+// 分片重组器参数与 GC 周期使用包级 var，便于测试注入短超时/短清理周期。
+var (
+	chunkAssemblerOptions = shared.DefaultChunkAssemblerOptions()
+	chunkGCInterval       = shared.ChunkGCInterval
 )
 
 var upgrader = websocket.Upgrader{
@@ -68,15 +74,47 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := shared.NewMessageID()
 	h.beginHandshake(auth.ServerID, connectionState, sessionID, sessionKind)
+	// 能力协商通过握手 HTTP 头完成：旧版对端忽略未知头（能力集为空），
+	// 新 Agent 只在收到本面板响应头后才启用分片发送；旧 Agent 未声明能力时
+	// 面板维持 1MiB 单帧语义与读上限，实现双向 100% 兼容。
+	agentCapabilities := shared.ParseCapabilities(r.Header.Get(shared.CapabilitiesHeader))
 	responseHeaders := http.Header{}
 	responseHeaders.Set(protocolHeader, protocolVersion)
+	responseHeaders.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(shared.CapabilityFrameChunkV1))
 	conn, err := upgrader.Upgrade(w, r, responseHeaders)
 	if err != nil {
 		log.Printf("ws upgrade: %v", err)
 		h.restoreAfterHandshakeFailure(auth.ServerID, auth.Reconnect)
 		return
 	}
-	conn.SetReadLimit(maxMessageBytes)
+	var assembler *shared.ChunkAssembler
+	if agentCapabilities.SupportsFrameChunk() {
+		conn.SetReadLimit(shared.MaxChunkedMessageBytes)
+		assembler = shared.NewChunkAssembler(chunkAssemblerOptions)
+	} else {
+		conn.SetReadLimit(maxMessageBytes)
+	}
+	gcStop := make(chan struct{})
+	defer func() {
+		close(gcStop)
+		if assembler != nil {
+			assembler.Reset()
+		}
+	}()
+	if assembler != nil {
+		go func() {
+			ticker := time.NewTicker(chunkGCInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					assembler.GCExpired()
+				case <-gcStop:
+					return
+				}
+			}
+		}()
+	}
 	if h.OnUpgrade != nil {
 		h.OnUpgrade(r)
 	}
@@ -93,7 +131,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The first application frame opens the authenticated session.
 	conn.SetReadDeadline(time.Now().Add(sessionOpenTimeout))
 	var open shared.Envelope
-	if err := readEnvelope(conn, &open); err != nil ||
+	if err := readEnvelopeChunked(conn, assembler, agentCapabilities.SupportsFrameChunk(), &open); err != nil ||
 		open.Kind != shared.KindRequest || open.Type != shared.TypeSessionOpen {
 		log.Printf("ws: first frame is not session.open: %v", err)
 		h.protocolError(auth.ServerID, open, "first frame must be agent.session.open")
@@ -143,6 +181,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		inbound:       make(chan shared.Envelope, inboundBuffer),
 		done:          make(chan struct{}),
 		lifecycleAcks: make(map[string]chan struct{}),
+		capabilities:  agentCapabilities,
+		chunks:        assembler,
 	}
 	go c.writePump()
 	go c.handlerPump()
@@ -164,7 +204,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only credential.commit and session.ready are accepted before registration.
 	for !registered {
 		var env shared.Envelope
-		if err := readEnvelope(conn, &env); err != nil {
+		if err := readEnvelopeChunked(conn, assembler, agentCapabilities.SupportsFrameChunk(), &env); err != nil {
 			c.close()
 			return
 		}
@@ -235,7 +275,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	for {
 		var env shared.Envelope
-		if err := readEnvelope(conn, &env); err != nil {
+		if err := readEnvelopeChunked(conn, assembler, agentCapabilities.SupportsFrameChunk(), &env); err != nil {
 			if isCleanWebSocketClose(err) {
 				log.Printf("ws: server %d closed connection cleanly: %v", auth.ServerID, err)
 				return
@@ -346,17 +386,43 @@ func (h *Hub) protocolError(serverID int64, env shared.Envelope, message string)
 }
 
 func readEnvelope(conn *websocket.Conn, target *shared.Envelope) error {
-	messageType, data, err := conn.ReadMessage()
-	if err != nil {
-		return err
+	return readEnvelopeChunked(conn, nil, false, target)
+}
+
+// readEnvelopeChunked 读取并重组下一条完整业务信封：普通文本帧走原有严格解码；
+// 分片帧（仅当对端已协商 frame_chunk_v1 时允许）交给 ChunkAssembler 重组，
+// 收齐且校验通过后把原始 JSON 字节送入同一信封校验流程，上层业务完全无感。
+func readEnvelopeChunked(conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, target *shared.Envelope) error {
+	for {
+		messageType, data, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		if messageType != websocket.TextMessage {
+			return errors.New("message must be a JSON text frame")
+		}
+		if shared.IsFrameChunk(data) {
+			if !allowChunk || assembler == nil {
+				return errors.New("frame.chunk received without negotiated frame_chunk_v1 capability")
+			}
+			chunk, err := shared.DecodeFrameChunk(data)
+			if err != nil {
+				return err
+			}
+			assembled, complete, err := assembler.Accept(chunk)
+			if err != nil {
+				return err
+			}
+			if !complete {
+				continue
+			}
+			data = assembled
+		}
+		if err := strictUnmarshal(data, target); err != nil {
+			return err
+		}
+		return target.Validate()
 	}
-	if messageType != websocket.TextMessage {
-		return errors.New("message must be a JSON text frame")
-	}
-	if err := strictUnmarshal(data, target); err != nil {
-		return err
-	}
-	return target.Validate()
 }
 
 func strictUnmarshal(data []byte, target any) error {

@@ -262,6 +262,14 @@ type safeConn struct {
 	conn  *websocket.Conn
 	mu    sync.Mutex
 	route func() *safeConn
+	// peerCapabilities 是 Panel 在 WS 握手响应头声明的能力集合（构造后不可变）。
+	// 旧版 Panel 不返回该头时为空集，维持 1MiB 单帧语义，100% 向后兼容。
+	peerCapabilities shared.Capabilities
+}
+
+// supportsFrameChunk 报告 Panel 是否协商了 frame_chunk_v1。
+func (s *safeConn) supportsFrameChunk() bool {
+	return s != nil && s.peerCapabilities.SupportsFrameChunk()
 }
 
 var errNoActiveSession = errors.New("no active agent session")
@@ -312,6 +320,12 @@ const maxWSMessageBytes = 1 << 20
 
 var errFrameTooLarge = errors.New("websocket frame exceeds maximum message size")
 
+// 分片重组器参数与 GC 周期使用包级 var，便于测试注入短超时/短清理周期。
+var (
+	agentChunkAssemblerOptions = shared.DefaultChunkAssemblerOptions()
+	agentChunkGCInterval       = shared.ChunkGCInterval
+)
+
 func (s *safeConn) writeJSON(v any) error {
 	target := s.target()
 	if target == nil {
@@ -324,22 +338,45 @@ func (s *safeConn) writeJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	if len(payload) > maxWSMessageBytes {
-		return fmt.Errorf("%w: %d bytes > %d bytes", errFrameTooLarge, len(payload), maxWSMessageBytes)
+	limit := maxWSMessageBytes
+	if target.supportsFrameChunk() {
+		limit = shared.MaxChunkedMessageBytes
+	}
+	if len(payload) > limit {
+		return fmt.Errorf("%w: %d bytes > %d bytes", errFrameTooLarge, len(payload), limit)
+	}
+	var frames [][]byte
+	if target.supportsFrameChunk() && len(payload) > shared.FrameChunkThreshold {
+		chunks, err := shared.EncodeFrameChunks(payload)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errFrameTooLarge, err)
+		}
+		frames = make([][]byte, 0, len(chunks))
+		for _, chunk := range chunks {
+			raw, err := json.Marshal(chunk)
+			if err != nil {
+				return err
+			}
+			frames = append(frames, raw)
+		}
+	} else {
+		frames = [][]byte{payload}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.conn == nil {
 		return errNoActiveSession
 	}
-	if err := s.conn.SetWriteDeadline(time.Now().Add(wsBusinessWriteTimeout)); err != nil {
-		_ = s.conn.Close()
-		return err
-	}
-	if err := s.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
-		// 写超时/写失败说明连接已不可用：关闭底层连接，让读循环返回并触发重连。
-		_ = s.conn.Close()
-		return err
+	for _, frame := range frames {
+		if err := s.conn.SetWriteDeadline(time.Now().Add(wsBusinessWriteTimeout)); err != nil {
+			_ = s.conn.Close()
+			return err
+		}
+		if err := s.conn.WriteMessage(websocket.TextMessage, frame); err != nil {
+			// 写超时/写失败说明连接已不可用：关闭底层连接，让读循环返回并触发重连。
+			_ = s.conn.Close()
+			return err
+		}
 	}
 	return nil
 }
@@ -467,6 +504,9 @@ func (c *agentContext) executeQueuedCommand(envelope shared.Envelope, fallbackCo
 func run(panel, token string, saveConnectionStatus func(connected bool, stateName string, connectionErr error), ctx *agentContext) (string, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+token)
+	// 声明本 Agent 支持的大帧分片能力：旧版 Panel 会忽略未知 HTTP 头（能力集为空），
+	// 仅当新版 Panel 在握手响应头返回 frame_chunk_v1 时才启用分片发送/接收。
+	header.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(shared.CapabilityFrameChunkV1))
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), wsDialTimeout)
 	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, panel, header)
 	cancelDial()
@@ -489,10 +529,34 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 		return "", err
 	}
 	defer conn.Close()
-	conn.SetReadLimit(maxWSMessageBytes)
+	peerCapabilities := responseCapabilities(response)
+	allowChunk := peerCapabilities.SupportsFrameChunk()
+	var assembler *shared.ChunkAssembler
+	if allowChunk {
+		conn.SetReadLimit(shared.MaxChunkedMessageBytes)
+		assembler = shared.NewChunkAssembler(agentChunkAssemblerOptions)
+	} else {
+		conn.SetReadLimit(maxWSMessageBytes)
+	}
 	done := make(chan struct{})
 	defer close(done)
-	sc := &safeConn{conn: conn}
+	sc := &safeConn{conn: conn, peerCapabilities: peerCapabilities}
+	if assembler != nil {
+		defer assembler.Reset()
+		go func() {
+			defer recoverGoroutine("chunk gc")
+			ticker := time.NewTicker(agentChunkGCInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					assembler.GCExpired()
+				case <-done:
+					return
+				}
+			}
+		}()
+	}
 
 	// 独立的 liveness Ping 负责保活；latency Ping 只在 active 生命周期采样。
 	conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
@@ -520,7 +584,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 
 	// The first response carries the complete lifecycle snapshot.
 	var resp shared.Envelope
-	if err := conn.ReadJSON(&resp); err != nil {
+	if err := readChunkedEnvelope(conn, assembler, allowChunk, &resp); err != nil {
 		return "", fmt.Errorf("read session open response: %w", err)
 	}
 	if err := resp.Validate(); err != nil {
@@ -578,7 +642,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 		return latency.handlePong(data)
 	})
 	if opened.CredentialExchangeID != "" && saved {
-		if err := exchangeCredential(sc, conn, opened.CredentialExchangeID); err != nil {
+		if err := exchangeCredentialChunked(sc, conn, assembler, allowChunk, opened.CredentialExchangeID); err != nil {
 			return newToken, err
 		}
 	}
@@ -588,7 +652,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	if err := sendLiveness(sc); err != nil {
 		return newToken, fmt.Errorf("initial liveness: %w", err)
 	}
-	if err := markSessionReady(sc, conn, opened.SessionID, ctx.panel, ctx.statePath, ctx.st, latency); err != nil {
+	if err := markSessionReadyChunked(sc, conn, assembler, allowChunk, opened.SessionID, ctx.panel, ctx.statePath, ctx.st, latency); err != nil {
 		return newToken, err
 	}
 	saveConnectionStatus(true, state.ConnStateOnline, nil)
@@ -727,12 +791,54 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 
 	for {
 		var env shared.Envelope
-		if err := conn.ReadJSON(&env); err != nil {
+		if err := readChunkedEnvelope(conn, assembler, allowChunk, &env); err != nil {
 			return newToken, err
 		}
 		conn.SetReadDeadline(time.Now().Add(wsReadTimeout)) // 任何消息到达即续期
 		handle(sc, env, latency, ctx)
 	}
+}
+
+// readChunkedEnvelope 读取下一条完整业务信封：普通文本帧保持原有解码语义；
+// 分片帧（仅对端协商 frame_chunk_v1 后允许）经 ChunkAssembler 重组并校验
+// 总字节与 sha256 后返回原始 JSON，上层 handle 完全无感。
+func readChunkedEnvelope(conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, target *shared.Envelope) error {
+	for {
+		messageType, data, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		if messageType != websocket.TextMessage {
+			return errors.New("message must be a JSON text frame")
+		}
+		if shared.IsFrameChunk(data) {
+			if !allowChunk || assembler == nil {
+				return errors.New("frame.chunk received without negotiated frame_chunk_v1 capability")
+			}
+			chunk, err := shared.DecodeFrameChunk(data)
+			if err != nil {
+				return err
+			}
+			assembled, complete, err := assembler.Accept(chunk)
+			if err != nil {
+				return err
+			}
+			if !complete {
+				continue
+			}
+			data = assembled
+		}
+		return json.Unmarshal(data, target)
+	}
+}
+
+// responseCapabilities 从 Panel 的 WS 握手响应头解析能力集合；旧版 Panel 不返回
+// 该头时能力集为空，Agent 保持 1MiB 单帧语义。
+func responseCapabilities(response *http.Response) shared.Capabilities {
+	if response == nil {
+		return shared.Capabilities{}
+	}
+	return shared.ParseCapabilities(response.Header.Get(shared.CapabilitiesHeader))
 }
 
 func lifecycleVersion(snapshot *shared.PanelLifecycleSnapshot) *shared.LifecycleVersion {
@@ -744,6 +850,10 @@ func lifecycleVersion(snapshot *shared.PanelLifecycleSnapshot) *shared.Lifecycle
 }
 
 func exchangeCredential(sc *safeConn, conn *websocket.Conn, exchangeID string) error {
+	return exchangeCredentialChunked(sc, conn, nil, false, exchangeID)
+}
+
+func exchangeCredentialChunked(sc *safeConn, conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, exchangeID string) error {
 	id := shared.NewMessageID()
 	request := shared.Envelope{
 		Kind: shared.KindRequest, Type: shared.TypeCredentialCommit,
@@ -753,7 +863,7 @@ func exchangeCredential(sc *safeConn, conn *websocket.Conn, exchangeID string) e
 	if err := sc.writeJSON(request); err != nil {
 		return fmt.Errorf("send credential commit: %w", err)
 	}
-	response, err := readExpectedResponse(conn, shared.TypeCredentialCommit, id)
+	response, err := readExpectedResponseChunked(conn, assembler, allowChunk, shared.TypeCredentialCommit, id)
 	if err != nil {
 		return fmt.Errorf("credential commit: %w", err)
 	}
@@ -764,6 +874,11 @@ func exchangeCredential(sc *safeConn, conn *websocket.Conn, exchangeID string) e
 }
 
 func markSessionReady(sc *safeConn, conn *websocket.Conn, sessionID string,
+	panelRuntime *panelStateTracker, statePath string, st *state.State, latency *latencyTracker) error {
+	return markSessionReadyChunked(sc, conn, nil, false, sessionID, panelRuntime, statePath, st, latency)
+}
+
+func markSessionReadyChunked(sc *safeConn, conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, sessionID string,
 	panelRuntime *panelStateTracker, statePath string, st *state.State, latency *latencyTracker) error {
 	for attempts := 0; attempts < 3; attempts++ {
 		observed, _ := panelRuntime.snapshot()
@@ -778,7 +893,7 @@ func markSessionReady(sc *safeConn, conn *websocket.Conn, sessionID string,
 		if err := sc.writeJSON(request); err != nil {
 			return fmt.Errorf("send session ready: %w", err)
 		}
-		response, err := readExpectedResponse(conn, shared.TypeSessionReady, id)
+		response, err := readExpectedResponseChunked(conn, assembler, allowChunk, shared.TypeSessionReady, id)
 		if err != nil {
 			return fmt.Errorf("session ready: %w", err)
 		}
@@ -804,8 +919,12 @@ func markSessionReady(sc *safeConn, conn *websocket.Conn, sessionID string,
 }
 
 func readExpectedResponse(conn *websocket.Conn, typ, requestID string) (shared.Envelope, error) {
+	return readExpectedResponseChunked(conn, nil, false, typ, requestID)
+}
+
+func readExpectedResponseChunked(conn *websocket.Conn, assembler *shared.ChunkAssembler, allowChunk bool, typ, requestID string) (shared.Envelope, error) {
 	var response shared.Envelope
-	if err := conn.ReadJSON(&response); err != nil {
+	if err := readChunkedEnvelope(conn, assembler, allowChunk, &response); err != nil {
 		return response, err
 	}
 	if err := response.Validate(); err != nil {

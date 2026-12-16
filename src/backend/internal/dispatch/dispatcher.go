@@ -129,6 +129,9 @@ type Dispatcher struct {
 	// LKG 回滚串行化：失败回滚与周期恢复不得并发重复入队补偿命令。
 	rollbackMu          sync.Mutex
 	rollbackReconcileMu sync.Mutex
+
+	// 遥测 CQRS 写缓冲：合并周期遥测的版本/指标/流量快照，后台 group commit 落库。
+	telemetry *TelemetryAggregator
 }
 
 // syncWaiterOut 是一次同步命令等待的投递结果。
@@ -198,7 +201,59 @@ func New(st *store.Store, req ws.AgentRequester, opts Options, events Events) *D
 	}
 	d.fsm = &chainFSM{d: d}
 	d.efsm = &endpointFSM{d: d}
+	d.telemetry = NewTelemetryAggregator(TelemetryAggregatorOptions{
+		Persist: func(ctx context.Context, batch store.TelemetryBatch) error {
+			if d.st == nil {
+				return errors.New("dispatch: store unavailable for telemetry batch")
+			}
+			return d.st.ApplyTelemetryBatch(ctx, batch)
+		},
+		OnMetricsCommitted: func(ctx context.Context, serverID int64) {
+			if d.events.OnTelemetryMetrics != nil {
+				d.events.OnTelemetryMetrics(ctx, serverID)
+			}
+		},
+	})
 	return d
+}
+
+// TelemetryAggregator 返回遥测聚合器（测试/运维观测用）。
+func (d *Dispatcher) TelemetryAggregator() *TelemetryAggregator {
+	if d == nil {
+		return nil
+	}
+	return d.telemetry
+}
+
+// StartTelemetryAggregator 启动遥测 group-commit 后台 worker（main 在控制面就绪后调用）。
+func (d *Dispatcher) StartTelemetryAggregator(ctx context.Context) {
+	if d != nil && d.telemetry != nil {
+		d.telemetry.Start(ctx)
+	}
+}
+
+// FlushTelemetry 同步刷出全部内存脏遥测（测试确定性等待 / 关停辅助）。
+func (d *Dispatcher) FlushTelemetry(ctx context.Context) error {
+	if d == nil || d.telemetry == nil {
+		return nil
+	}
+	return d.telemetry.Flush(ctx)
+}
+
+// StopTelemetryAggregator 停止后台 worker 并同步刷完剩余脏遥测（store 关闭前调用）。
+func (d *Dispatcher) StopTelemetryAggregator(ctx context.Context) error {
+	if d == nil || d.telemetry == nil {
+		return nil
+	}
+	return d.telemetry.Stop(ctx)
+}
+
+// LatestTelemetryMetrics 返回某服务器最近一次遥测上报的内存态主机指标（实时读态）。
+func (d *Dispatcher) LatestTelemetryMetrics(serverID int64) (store.ServerMetrics, bool) {
+	if d == nil || d.telemetry == nil {
+		return store.ServerMetrics{}, false
+	}
+	return d.telemetry.LatestMetrics(serverID)
 }
 
 // baseCtx 返回回执/事件处理（HandleMessage 链路及 hub 回调触发的重算）的父 context：
@@ -475,7 +530,36 @@ func (d *Dispatcher) send(ctx context.Context, serverID int64, env shared.Envelo
 		isBusinessCommand(env) {
 		return ErrPanelNotActive
 	}
+	// 发送端大帧判定与连接协商一致：支持 frame_chunk_v1 的连接按 16MiB 硬上限
+	// （超过 512KiB 由 WS 层分片），未声明能力的旧版连接维持 1MiB 上限。
+	// 仅当 Data 已超过普通小帧量级时才序列化精确计量，正常小消息零额外开销。
+	if len(env.Data) > dispatchFrameCheckThreshold {
+		payload, err := json.Marshal(env)
+		if err != nil {
+			return fmt.Errorf("dispatch: encode outbound envelope type=%s: %w", env.Type, err)
+		}
+		limit := dispatchFrameLimit(d.req, serverID)
+		if len(payload) > limit {
+			return ws.FrameTooLargeError(len(payload), limit)
+		}
+	}
 	return d.req.Send(ctx, serverID, env)
+}
+
+// dispatchFrameCheckThreshold 是触发精确帧体积校验的 data 阈值（远小于 1MiB 上限）。
+const dispatchFrameCheckThreshold = 256 << 10
+
+// frameChunkCapabilityProvider 由支持能力协商的 Requester（ws.Hub）实现。
+type frameChunkCapabilityProvider interface {
+	SupportsFrameChunk(serverID int64) bool
+}
+
+// dispatchFrameLimit 返回目标连接协商后的单帧上限（未协商分片时为 1MiB）。
+func dispatchFrameLimit(req ws.AgentRequester, serverID int64) int {
+	if provider, ok := req.(frameChunkCapabilityProvider); ok && provider.SupportsFrameChunk(serverID) {
+		return shared.MaxChunkedMessageBytes
+	}
+	return ws.MaxMessageBytes
 }
 
 // panelLifecycleSnapshot 读取面板生命周期快照；未注入时视为 active（测试直调场景）。
@@ -1822,20 +1906,75 @@ func marshalMessageData(value any) json.RawMessage {
 	return raw
 }
 
-// handleTelemetry 落库周期遥测（§13）：xray 版本、主机指标、流量增量（仅统计）。
+// handleTelemetry 处理周期遥测（§13）：实时读态（在线用户、内存态最新主机指标）
+// 立即更新；需落库的 xray 版本、主机指标、流量快照合入 TelemetryAggregator 内存
+// 缓冲，由后台 worker 以周期/高水位触发的单次 SQLite 事务批量落库，不阻塞读循环。
 func (d *Dispatcher) handleTelemetry(serverID int64, env shared.Envelope) {
-	ctx := d.baseCtx()
 	var p shared.TelemetryPayload
 	if err := json.Unmarshal(env.Data, &p); err != nil {
 		log.Printf("dispatch: server %d: bad telemetry data: %v", serverID, err)
 		return
 	}
-	if p.XrayVersion != "" {
+	if d.telemetry == nil {
+		d.handleTelemetryImmediately(serverID, p)
+		return
+	}
+	now := time.Now().UTC()
+	snapshot := TelemetrySnapshot{
+		ServerID: serverID, XrayVersion: p.XrayVersion, SampledAt: now,
+	}
+	if p.Host != nil {
+		metrics := store.ServerMetrics{
+			Load1: p.Host.Load1, Load5: p.Host.Load5, Load15: p.Host.Load15,
+			CPUPercent: p.Host.CPUPercent, MemTotal: p.Host.MemTotal, MemUsed: p.Host.MemUsed,
+			DiskTotal: p.Host.DiskTotal, DiskUsed: p.Host.DiskUsed,
+			NetworkInterface: p.Host.NetworkInterface,
+			NetworkTXBytes:   p.Host.NetworkTXBytes, NetworkRXBytes: p.Host.NetworkRXBytes,
+			NetworkTXBPS: p.Host.NetworkTXBPS, NetworkRXBPS: p.Host.NetworkRXBPS,
+			UptimeSeconds: p.Host.UptimeSeconds, LatencyMS: p.Host.LatencyMS,
+		}
+		snapshot.Metrics = &metrics
+		snapshot.LatencyProbeActive = d.latencyProbeActive(p.Host.LatencyProbeActive)
+	}
+	if len(p.Traffic) > 0 {
+		if p.XrayInstanceID == "" {
+			// 与旧同步路径一致：缺少实例 ID 的流量快照无法折算增量，记录错误并丢弃。
+			log.Printf("dispatch: server %d: apply traffic snapshot: xray instance id is required", serverID)
+		} else {
+			counters := make([]store.TrafficCounterSnapshot, 0, len(p.Traffic))
+			for _, counter := range p.Traffic {
+				counters = append(counters, store.TrafficCounterSnapshot{
+					NodeID: counter.NodeID, EndpointID: counter.EndpointID, HopID: counter.HopID, User: counter.User,
+					Up: counter.Up, Down: counter.Down,
+				})
+			}
+			snapshot.InstanceID = p.XrayInstanceID
+			snapshot.Counters = counters
+		}
+	}
+	if snapshot.XrayVersion != "" || snapshot.Metrics != nil || len(snapshot.Counters) > 0 {
+		if err := d.telemetry.Ingest(snapshot); err != nil && !errors.Is(err, ErrTelemetryAggregatorStopped) {
+			log.Printf("dispatch: server %d: buffer telemetry: %v", serverID, err)
+		}
+	}
+	// 链路延迟探测已重构为面板调度的 latency.probe 轮次（§链路统计，dispatch/latency.go）。
+	// 在线用户快照：每帧全量覆盖该服务器记录（空快照 [] = 清除，保留在线时为 0 的语义）。
+	// nil = 该帧未携带在线数据（agent 查询失败/不支持），保留旧快照直至新鲜度窗口过期。
+	if p.OnlineUsers != nil && d.events.OnOnlineUsers != nil {
+		d.events.OnOnlineUsers(serverID, p.OnlineUsers, now)
+	}
+}
+
+// handleTelemetryImmediately 是未构造聚合器时的兼容同步路径（仅直接构造 Dispatcher
+// 的极端测试场景使用；正常控制面始终走 group commit 聚合路径）。
+func (d *Dispatcher) handleTelemetryImmediately(serverID int64, p shared.TelemetryPayload) {
+	ctx := d.baseCtx()
+	if d.st != nil && p.XrayVersion != "" {
 		if err := d.st.UpdateServerVersion(ctx, serverID, p.XrayVersion); err != nil {
 			log.Printf("dispatch: server %d: update xray version: %v", serverID, err)
 		}
 	}
-	if p.Host != nil {
+	if d.st != nil && p.Host != nil {
 		latencyProbeActive := d.latencyProbeActive(p.Host.LatencyProbeActive)
 		metrics := store.ServerMetrics{
 			Load1: p.Host.Load1, Load5: p.Host.Load5, Load15: p.Host.Load15,
@@ -1852,7 +1991,7 @@ func (d *Dispatcher) handleTelemetry(serverID int64, env shared.Envelope) {
 			d.events.OnTelemetryMetrics(ctx, serverID)
 		}
 	}
-	if len(p.Traffic) > 0 {
+	if d.st != nil && len(p.Traffic) > 0 {
 		counters := make([]store.TrafficCounterSnapshot, 0, len(p.Traffic))
 		for _, counter := range p.Traffic {
 			counters = append(counters, store.TrafficCounterSnapshot{
@@ -1864,9 +2003,6 @@ func (d *Dispatcher) handleTelemetry(serverID int64, env shared.Envelope) {
 			log.Printf("dispatch: server %d: apply traffic snapshot: %v", serverID, err)
 		}
 	}
-	// 链路延迟探测已重构为面板调度的 latency.probe 轮次（§链路统计，dispatch/latency.go）。
-	// 在线用户快照：每帧全量覆盖该服务器记录（空快照 [] = 清除，保留在线时为 0 的语义）。
-	// nil = 该帧未携带在线数据（agent 查询失败/不支持），保留旧快照直至新鲜度窗口过期。
 	if p.OnlineUsers != nil && d.events.OnOnlineUsers != nil {
 		d.events.OnOnlineUsers(serverID, p.OnlineUsers, time.Now().UTC())
 	}

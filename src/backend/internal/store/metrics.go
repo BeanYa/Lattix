@@ -46,18 +46,29 @@ func metricArgs(serverID int64, m ServerMetrics) []any {
 
 // SaveServerMetrics 原子更新最新值并插入历史样本（telemetry 上报驱动）。
 func (s *Store) SaveServerMetrics(ctx context.Context, serverID int64, m ServerMetrics, latencyProbeActive bool) error {
-	loc := s.TimezoneLocation(ctx)
-	usageDate := time.Now().In(loc).Format("2006-01-02")
+	usageDate := time.Now().In(s.TimezoneLocation(ctx)).Format("2006-01-02")
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin server metrics: %w", err)
 	}
 	defer tx.Rollback()
+	if err := saveServerMetricsTx(ctx, tx, serverID, m, latencyProbeActive, usageDate); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit server metrics: %w", err)
+	}
+	return nil
+}
+
+// saveServerMetricsTx 在调用方已开启的 BEGIN IMMEDIATE 事务内落库单台服务器指标，
+// 供 SaveServerMetrics 单机路径与 ApplyTelemetryBatch 多服务器 group-commit 共用。
+func saveServerMetricsTx(ctx context.Context, tx sqlTx, serverID int64, m ServerMetrics, latencyProbeActive bool, usageDate string) error {
 	var previous ServerMetrics
 	previousErr := scanServerMetrics(tx.QueryRowContext(ctx,
 		`SELECT `+metricColumns+`, updated_at FROM server_metrics WHERE server_id = ?`, serverID), &previous)
 	args := metricArgs(serverID, m)
-	_, err = tx.ExecContext(ctx,
+	_, err := tx.ExecContext(ctx,
 		`INSERT INTO server_metrics (`+metricColumns+`, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT (server_id) DO UPDATE SET
@@ -96,8 +107,104 @@ func (s *Store) SaveServerMetrics(ctx context.Context, serverID int64, m ServerM
 	} else if previousErr != nil && !errors.Is(previousErr, sql.ErrNoRows) {
 		return fmt.Errorf("read previous server metrics: %w", previousErr)
 	}
+	return nil
+}
+
+// TelemetryServerVersion 是同一批遥测落库中的 xray 版本更新条目。
+type TelemetryServerVersion struct {
+	ServerID    int64
+	XrayVersion string
+}
+
+// TelemetryMetricsEntry 是同一批遥测落库中的单台服务器主机指标快照。
+type TelemetryMetricsEntry struct {
+	ServerID           int64
+	Metrics            ServerMetrics
+	LatencyProbeActive bool
+}
+
+// TelemetryTrafficEntry 是同一批遥测落库中单台服务器的一次绝对计数器快照。
+// 同一服务器在一个窗口内可能产生多段（实例变更 / 计数器回退）条目，按切片顺序
+// 在同一事务内依次折算增量并推进游标。
+type TelemetryTrafficEntry struct {
+	ServerID   int64
+	InstanceID string
+	Counters   []TrafficCounterSnapshot
+	SampledAt  time.Time
+}
+
+// TelemetryBatch 是遥测 CQRS 聚合器的 group-commit 批量落库载荷：
+// 单次 BEGIN IMMEDIATE 事务内原子完成全部服务器的版本、指标与流量入账。
+type TelemetryBatch struct {
+	ServerVersions []TelemetryServerVersion
+	Metrics        []TelemetryMetricsEntry
+	Traffic        []TelemetryTrafficEntry
+}
+
+func (b TelemetryBatch) empty() bool {
+	return len(b.ServerVersions) == 0 && len(b.Metrics) == 0 && len(b.Traffic) == 0
+}
+
+// ApplyTelemetryBatch 在单个 BEGIN IMMEDIATE 写事务内落库一批遥测数据（group commit）：
+//   - 服务器 xray 版本更新；
+//   - 主机指标最新值 + 历史样本 + 网卡日流量增量；
+//   - 流量绝对计数器快照（复用链目录/访问归属加载与倍率折算逻辑）。
+//
+// 任一条目失败都会整体回滚并返回错误，由调用方（TelemetryAggregator）把未落库
+// 数据安全合并回内存缓冲等待下一次重试；成功时所有条目同时可见。
+func (s *Store) ApplyTelemetryBatch(ctx context.Context, batch TelemetryBatch) error {
+	if batch.empty() {
+		return nil
+	}
+	for _, entry := range batch.Traffic {
+		if entry.InstanceID == "" {
+			return fmt.Errorf("xray instance id is required")
+		}
+	}
+	now := time.Now()
+	metricUsageDate := now.In(s.TimezoneLocation(ctx)).Format("2006-01-02")
+	var trafficTimezone string
+	var trafficLocation *time.Location
+	if len(batch.Traffic) > 0 {
+		trafficTimezone, trafficLocation = s.trafficLocation(ctx)
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return fmt.Errorf("begin telemetry batch: %w", err)
+	}
+	defer tx.Rollback()
+	for _, version := range batch.ServerVersions {
+		if version.XrayVersion == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE servers SET xray_version = ? WHERE id = ?`,
+			version.XrayVersion, version.ServerID); err != nil {
+			return fmt.Errorf("update server version: %w", err)
+		}
+	}
+	for _, entry := range batch.Metrics {
+		if err := saveServerMetricsTx(ctx, tx, entry.ServerID, entry.Metrics, entry.LatencyProbeActive, metricUsageDate); err != nil {
+			return err
+		}
+	}
+	if len(batch.Traffic) > 0 {
+		catalog, err := s.loadPublishedChainCatalog(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, entry := range batch.Traffic {
+			sampledAt := entry.SampledAt
+			if sampledAt.IsZero() {
+				sampledAt = now
+			}
+			if err := s.applyTrafficSnapshotTx(ctx, tx, catalog, entry.ServerID, entry.InstanceID,
+				entry.Counters, sampledAt, trafficTimezone, trafficLocation); err != nil {
+				return err
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit server metrics: %w", err)
+		return fmt.Errorf("commit telemetry batch: %w", err)
 	}
 	return nil
 }

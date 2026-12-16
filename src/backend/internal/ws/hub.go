@@ -270,6 +270,15 @@ func (h *Hub) IsOnline(serverID int64) bool {
 	return ok
 }
 
+// SupportsFrameChunk 实现 FrameChunkCapabilityProvider：报告目标服务器当前活跃
+// 连接是否在握手时声明了 frame_chunk_v1 能力。
+func (h *Hub) SupportsFrameChunk(serverID int64) bool {
+	h.mu.RLock()
+	c := h.conns[serverID]
+	h.mu.RUnlock()
+	return c != nil && c.supportsFrameChunk()
+}
+
 // Send 实现 Requester：投递到连接的发送队列（由 writePump 串行写出）。
 // 队列满时在短超时/context 内等待背压释放，仍满则返回 ErrBackpressure，
 // 由调用方停止本轮并在收到回执或下次触发时续发，不再直接断开连接（RC1）。
@@ -289,10 +298,12 @@ func (h *Hub) Send(ctx context.Context, serverID int64, env shared.Envelope) err
 	}
 	// 发送端在入队前校验帧体积（RC2）：超限帧直接返回可诊断错误，避免对端触发
 	// ErrReadLimit 断开后进入反复重放循环。writePump 仍保留写前校验兜底直接投递路径。
+	// 已协商 frame_chunk_v1 的连接按 16MiB 硬上限判定（>512KiB 由 writePump 分片），
+	// 未协商的旧版连接维持 1MiB 上限与单帧发送，零破坏性变更。
 	if payload, err := json.Marshal(env); err != nil {
 		return fmt.Errorf("ws: encode outbound envelope type=%s: %w", env.Type, err)
-	} else if len(payload) > maxMessageBytes {
-		return frameTooLargeError(len(payload), maxMessageBytes)
+	} else if limit := c.outboundFrameLimit(); len(payload) > limit {
+		return frameTooLargeError(len(payload), limit)
 	}
 	timeout := h.sendBackpressureTimeout
 	if timeout <= 0 {
@@ -472,6 +483,24 @@ type agentConn struct {
 	once          sync.Once
 	ackMu         sync.Mutex
 	lifecycleAcks map[string]chan struct{}
+	// capabilities 是 Agent 在握手请求头声明的能力集合（构造后不可变）；
+	// chunks 是该连接的分片重组器（断连时 Reset 释放全部未完成缓冲）。
+	capabilities shared.Capabilities
+	chunks       *shared.ChunkAssembler
+}
+
+// supportsFrameChunk 报告对端是否协商了 frame_chunk_v1。
+func (c *agentConn) supportsFrameChunk() bool {
+	return c != nil && c.capabilities.SupportsFrameChunk()
+}
+
+// outboundFrameLimit 返回当前连接单条出站消息的硬上限：协商分片为 16MiB，
+// 否则维持 1MiB。
+func (c *agentConn) outboundFrameLimit() int {
+	if c.supportsFrameChunk() {
+		return shared.MaxChunkedMessageBytes
+	}
+	return maxMessageBytes
 }
 
 func (c *agentConn) registerLifecycleAck(requestID string) <-chan struct{} {
@@ -598,10 +627,17 @@ func (c *agentConn) writePump() {
 				log.Printf("ws: server %d encode outbound frame type=%s: %v", c.serverID, env.Type, err)
 				continue
 			}
-			if len(payload) > maxMessageBytes {
+			limit := c.outboundFrameLimit()
+			if len(payload) > limit {
 				log.Printf("ws: server %d drop oversized outbound frame type=%s request_id=%s size=%d limit=%d: %v",
-					c.serverID, env.Type, env.RequestID, len(payload), maxMessageBytes,
-					frameTooLargeError(len(payload), maxMessageBytes))
+					c.serverID, env.Type, env.RequestID, len(payload), limit,
+					frameTooLargeError(len(payload), limit))
+				continue
+			}
+			if c.supportsFrameChunk() && len(payload) > shared.FrameChunkThreshold {
+				if !c.writeChunked(payload, env.Type) {
+					return
+				}
 				continue
 			}
 			c.ws.SetWriteDeadline(time.Now().Add(writeTimeoutForSize(len(payload))))
@@ -613,6 +649,36 @@ func (c *agentConn) writePump() {
 			return
 		}
 	}
+}
+
+// writeChunked 将超过分片阈值的消息切分并逐片写出。每片独立设置写期限并复用
+// gorilla 并发安全控制帧通道，保证 Ping/Pong 不会在大帧传输期间被饿死；
+// 片间检查 done 以便断连/关停立即中止。返回 false 表示连接已关闭应退出 writePump。
+func (c *agentConn) writeChunked(payload []byte, frameType string) bool {
+	chunks, err := shared.EncodeFrameChunks(payload)
+	if err != nil {
+		log.Printf("ws: server %d drop oversized outbound frame type=%s size=%d: %v",
+			c.serverID, frameType, len(payload), err)
+		return true
+	}
+	for _, chunk := range chunks {
+		select {
+		case <-c.done:
+			return false
+		default:
+		}
+		raw, err := json.Marshal(chunk)
+		if err != nil {
+			log.Printf("ws: server %d encode frame.chunk: %v", c.serverID, err)
+			return true
+		}
+		c.ws.SetWriteDeadline(time.Now().Add(writeTimeoutForSize(len(raw))))
+		if err := c.ws.WriteMessage(websocket.TextMessage, raw); err != nil {
+			c.close()
+			return false
+		}
+	}
+	return true
 }
 
 // handlerPump 顺序消费上行消息处理队列（每连接一个 goroutine，保持消息顺序）：

@@ -185,6 +185,36 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 		return fmt.Errorf("xray instance id is required")
 	}
 	timezone, location := s.trafficLocation(ctx)
+	// 预加载查询与后续游标/流量写入必须处于同一 BEGIN IMMEDIATE 事务快照，
+	// 避免并发编辑/删链/改倍率导致无发布映射与游标数据跨快照不一致。
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	catalog, err := s.loadPublishedChainCatalog(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := s.applyTrafficSnapshotTx(ctx, tx, catalog, serverID, instanceID, counters, sampledAt, timezone, location); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// telemetryPrepareTx 是 immediateTx 支持预处理语句的最小接口（不扩展 tx.go 的 sqlTx，
+// 保持既有只读辅助函数签名不变）。
+type telemetryPrepareTx interface {
+	sqlTx
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
+}
+
+// applyTrafficSnapshotTx 在调用方已开启的 BEGIN IMMEDIATE 事务内执行单台服务器
+// 的绝对计数器折算与流量/统计/链路落库。catalog 由调用方在同一事务内一次性加载，
+// 批量落库多台服务器时共享同一份已发布链目录，避免重复扫描 chains 全表。
+func (s *Store) applyTrafficSnapshotTx(ctx context.Context, tx telemetryPrepareTx, catalog *publishedChainCatalog,
+	serverID int64, instanceID string, counters []TrafficCounterSnapshot,
+	sampledAt time.Time, timezone string, location *time.Location) error {
 	usageDate := sampledAt.In(location).Format("2006-01-02")
 	bucketTS := sampledAt.UTC().Truncate(time.Minute).Unix()
 
@@ -199,17 +229,6 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 		case strings.HasPrefix(counter.User, "group:"):
 			needGroup = true
 		}
-	}
-	// 预加载查询与后续游标/流量写入必须处于同一 BEGIN IMMEDIATE 事务快照，
-	// 避免并发编辑/删链/改倍率导致无发布映射与游标数据跨快照不一致。
-	tx, err := s.beginImmediate(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	catalog, err := s.loadPublishedChainCatalog(ctx, tx)
-	if err != nil {
-		return err
 	}
 	accessOwners, groupChains, err := s.loadFrameAccessOwners(ctx, tx, serverID, needAccess, needGroup)
 	if err != nil {
@@ -599,7 +618,13 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 		}
 	}
 	stmts = nil
-	return tx.Commit()
+	return nil
+}
+
+// TrafficCounterKey 返回计数器快照的稳定合并键（与游标表 counter_key 同口径），
+// 供控制面内存聚合器在落库前按服务器/维度合并同一计数器。
+func TrafficCounterKey(counter TrafficCounterSnapshot) string {
+	return trafficCounterKey(counter)
 }
 
 func trafficCounterKey(counter TrafficCounterSnapshot) string {
