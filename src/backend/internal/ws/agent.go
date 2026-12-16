@@ -24,12 +24,6 @@ const (
 	maxMessageBytes    = MaxMessageBytes
 )
 
-// 分片重组器参数与 GC 周期使用包级 var，便于测试注入短超时/短清理周期。
-var (
-	chunkAssemblerOptions = shared.DefaultChunkAssemblerOptions()
-	chunkGCInterval       = shared.ChunkGCInterval
-)
-
 var upgrader = websocket.Upgrader{
 	// MVP 运行于本地/受信网络（§12）。
 	CheckOrigin: func(r *http.Request) bool { return true },
@@ -95,14 +89,25 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		conn.SetReadLimit(maxMessageBytes)
 	}
-	assembler := shared.NewChunkAssembler(chunkAssemblerOptions)
+	// 读取实例配置到局部变量后再启动 janitor，避免 goroutine 与配置写入并发。
+	h.mu.RLock()
+	assemblerOptions := h.chunkAssemblerOptions
+	gcInterval := h.chunkGCInterval
+	h.mu.RUnlock()
+	if gcInterval <= 0 {
+		gcInterval = shared.ChunkGCInterval
+	}
+	assembler := shared.NewChunkAssembler(assemblerOptions)
 	gcStop := make(chan struct{})
+	gcDone := make(chan struct{})
 	defer func() {
 		close(gcStop)
+		<-gcDone
 		assembler.Reset()
 	}()
-	go func() {
-		ticker := time.NewTicker(chunkGCInterval)
+	go func(interval time.Duration) {
+		defer close(gcDone)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -112,7 +117,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	}()
+	}(gcInterval)
 	if h.OnUpgrade != nil {
 		h.OnUpgrade(r)
 	}

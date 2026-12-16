@@ -65,6 +65,10 @@ type Hub struct {
 	pongTimeout             time.Duration
 	updateTimeout           time.Duration
 	sendBackpressureTimeout time.Duration
+	// 分片重组器参数与 GC 周期为 Hub 实例字段（NewHub 注入默认值），避免
+	// 并发连接读取包级可变配置引发数据竞争；测试可在建连前覆盖。
+	chunkAssemblerOptions shared.ChunkAssemblerOptions
+	chunkGCInterval       time.Duration
 
 	mu       sync.RWMutex
 	conns    map[int64]*agentConn
@@ -80,6 +84,8 @@ func NewHub() *Hub {
 		pongTimeout:             pongTimeoutDefault,
 		updateTimeout:           10 * time.Minute,
 		sendBackpressureTimeout: sendBackpressureDefault,
+		chunkAssemblerOptions:   shared.DefaultChunkAssemblerOptions(),
+		chunkGCInterval:         shared.ChunkGCInterval,
 	}
 }
 

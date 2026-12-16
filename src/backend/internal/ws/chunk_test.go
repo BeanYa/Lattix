@@ -434,21 +434,16 @@ func TestPanelChunkAssemblerFreesMemoryOnDisconnectAndTimeout(t *testing.T) {
 			messages, buffered := conn.chunks.Pending()
 			return messages == 0 && buffered == 0
 		})
+		waitHubConnectionExit(t, h)
 	})
 
 	t.Run("timeout janitor clears pending assembly without closing connection", func(t *testing.T) {
-		origOptions := chunkAssemblerOptions
-		origInterval := chunkGCInterval
 		opts := shared.DefaultChunkAssemblerOptions()
 		opts.Timeout = 80 * time.Millisecond
-		chunkAssemblerOptions = opts
-		chunkGCInterval = 10 * time.Millisecond
-		t.Cleanup(func() {
-			chunkAssemblerOptions = origOptions
-			chunkGCInterval = origInterval
-		})
 		h := NewHub()
 		h.Auth = stubAuthenticator{}
+		h.chunkAssemblerOptions = opts
+		h.chunkGCInterval = 10 * time.Millisecond
 		client, _ := dialChunkTestAgent(t, h, shared.CapabilityFrameChunkV1)
 		h.mu.RLock()
 		conn := h.conns[7]
@@ -472,7 +467,21 @@ func TestPanelChunkAssemblerFreesMemoryOnDisconnectAndTimeout(t *testing.T) {
 		if !h.IsOnline(7) {
 			t.Fatal("timeout GC must not close an idle healthy connection")
 		}
+		_ = client.Close()
+		waitForCondition(t, func() bool { return !h.IsOnline(7) })
+		waitHubConnectionExit(t, h)
 	})
+}
+
+// waitHubConnectionExit 等待连接 ServeHTTP 彻底返回（含 janitor goroutine 退出），
+// 避免子测试结束/清理阶段与连接 goroutine 发生竞态。
+func waitHubConnectionExit(t *testing.T, h *Hub) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := h.Wait(ctx); err != nil {
+		t.Fatalf("wait hub connections exit: %v", err)
+	}
 }
 
 func TestPanelRejectsInvalidChunkFramesAndClosesConnection(t *testing.T) {
