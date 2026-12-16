@@ -1,6 +1,7 @@
 package fileutil
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,5 +104,50 @@ func TestBackupCorruptFileMovesAtomicallyAndPreservesContent(t *testing.T) {
 	}
 	if second == backup {
 		t.Fatalf("second backup overwrote first backup path %q", backup)
+	}
+}
+
+func TestBackupCorruptFilePrunesOldestBackups(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	for i := 0; i < maxCorruptBackups+3; i++ {
+		content := fmt.Sprintf("version-%d", i)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := BackupCorruptFile(path); err != nil {
+			t.Fatalf("backup %d: %v", i, err)
+		}
+	}
+	matches, err := filepath.Glob(path + ".corrupt.*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != maxCorruptBackups {
+		t.Fatalf("corrupt backups = %d, want capped at %d", len(matches), maxCorruptBackups)
+	}
+	seen := map[string]bool{}
+	for _, match := range matches {
+		raw, err := os.ReadFile(match)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[string(raw)] = true
+	}
+	for i := 0; i < 3; i++ {
+		if seen[fmt.Sprintf("version-%d", i)] {
+			t.Fatalf("oldest backup version-%d was not pruned: %v", i, matches)
+		}
+	}
+	if !seen[fmt.Sprintf("version-%d", maxCorruptBackups+2)] {
+		t.Fatalf("newest backup missing after pruning: %v", matches)
+	}
+}
+
+func TestBackupCorruptFileMissingSourceReportsRenameFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.json")
+	backup, err := BackupCorruptFile(path)
+	if err == nil || backup != "" {
+		t.Fatalf("BackupCorruptFile(missing) = (%q, %v), want empty backup with rename error", backup, err)
 	}
 }

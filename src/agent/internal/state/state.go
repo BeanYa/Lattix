@@ -3,6 +3,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log"
@@ -121,11 +122,18 @@ type ChainPiece struct {
 // warning so startup can continue with clean defaults instead of failing.
 func quarantineCorruptState(path string, cause error) {
 	backup, err := fileutil.BackupCorruptFile(path)
-	if err != nil {
-		log.Printf("state: %s corrupted (%v); backup failed: %v (continuing with clean state)", path, cause, err)
-		return
+	switch {
+	case backup == "":
+		log.Printf("state: %s corrupted (%v); rename backup failed: %v (continuing with clean state)", path, cause, err)
+	case err != nil:
+		log.Printf("state: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (continuing with clean state)", path, cause, backup, err)
+	default:
+		log.Printf("state: %s corrupted (%v); backed up to %s and continuing with clean state", path, cause, backup)
 	}
-	log.Printf("state: %s corrupted (%v); backed up to %s and continuing with clean state", path, cause, backup)
+}
+
+func isEmptyJSONFile(b []byte) bool {
+	return len(bytes.TrimSpace(b)) == 0
 }
 
 // Load 读取状态文件；不存在或为空时返回零值 State（首次启动）。
@@ -140,7 +148,7 @@ func Load(path string) (*State, error) {
 	if err != nil {
 		return st, err
 	}
-	if len(b) == 0 {
+	if isEmptyJSONFile(b) {
 		return st, nil
 	}
 	if err := json.Unmarshal(b, st); err != nil {
@@ -214,6 +222,9 @@ func LoadSettings(path string) (shared.AgentSettingsDocument, error) {
 	if err != nil {
 		return settings, err
 	}
+	if isEmptyJSONFile(b) {
+		return shared.AgentSettingsDocument{}, nil
+	}
 	if err := json.Unmarshal(b, &settings); err != nil {
 		quarantineCorruptState(path, err)
 		return shared.AgentSettingsDocument{}, nil
@@ -247,6 +258,9 @@ func LoadServerSettings(path string) (shared.ServerSettingsDocument, error) {
 	}
 	if err != nil {
 		return settings, err
+	}
+	if isEmptyJSONFile(b) {
+		return shared.ServerSettingsDocument{}, nil
 	}
 	if err := json.Unmarshal(b, &settings); err != nil {
 		quarantineCorruptState(path, err)

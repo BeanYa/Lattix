@@ -45,11 +45,42 @@ func xrayRecoverPanic(component string) {
 	}
 }
 
+// probeRunnerState returns the confirmed runner state. A probe timeout or
+// runner error yields runnerStateUnknown so the guardian never mistakes a
+// temporarily unresponsive health check for a crashed xray.
+func (m *Manager) probeRunnerState(ctx context.Context) runnerState {
+	if m.runner == nil || ctx.Err() != nil {
+		return runnerStateUnknown
+	}
+	timeout := m.guardianProbeTimeout
+	if timeout <= 0 {
+		timeout = runnerShortTimeout
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if prober, ok := m.runner.(runnerStateProber); ok {
+		state := prober.probeState(checkCtx)
+		if checkCtx.Err() != nil || ctx.Err() != nil {
+			return runnerStateUnknown
+		}
+		return state
+	}
+	running := m.runner.IsRunning(checkCtx)
+	if checkCtx.Err() != nil || ctx.Err() != nil {
+		return runnerStateUnknown
+	}
+	if running {
+		return runnerStateRunning
+	}
+	return runnerStateStopped
+}
+
 // RunGuardian watches the managed xray process while xray is expected to be
-// running (after config has been applied, and covering user-mode / systemd-not-
-// started scenarios). On an unexpected exit it invalidates HotClient, backs off
-// exponentially and restarts xray; active stop/restart/upgrade/uninstall paths
-// suspend or disable the guardian so they are never mistaken for crashes.
+// running (after config has been applied, covering user-mode and systemd-not-
+// started scenarios). On a confirmed unexpected exit it invalidates HotClient,
+// backs off exponentially and restarts xray; systemd-managed activating/
+// auto-restart states are observed without racing systemd's own Restart=, and
+// active stop/restart/upgrade/uninstall paths suspend or disable the guardian.
 func (m *Manager) RunGuardian(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -145,6 +176,9 @@ func (m *Manager) guardianCheck(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if ctx.Err() != nil {
+		return
+	}
 	m.guardianMu.Lock()
 	disabled, desired, suspended := m.guardianDisabled, m.guardianDesired, m.guardianSuspended
 	m.guardianMu.Unlock()
@@ -152,38 +186,25 @@ func (m *Manager) guardianCheck(ctx context.Context) {
 		return
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout+5*time.Second)
-	running := m.runner.IsRunning(checkCtx)
-	cancel()
+	state := m.probeRunnerState(ctx)
 	if ctx.Err() != nil {
 		return
 	}
 	now := time.Now()
-
-	if running {
-		m.guardianMu.Lock()
-		defer m.guardianMu.Unlock()
-		stableAfter := m.guardianStableAfter
-		if stableAfter <= 0 {
-			stableAfter = defaultGuardianStableAfter
-		}
-		if m.guardianDown {
-			m.guardianDown = false
-			m.guardianSkipLogged = false
-			m.guardianRunningSince = now
-			log.Printf("xray: guardian event=recovered failures=%d", m.guardianFailures)
-		} else if m.guardianRunningSince.IsZero() {
-			m.guardianRunningSince = now
-		}
-		if m.guardianFailures > 0 && !m.guardianRunningSince.IsZero() &&
-			now.Sub(m.guardianRunningSince) >= stableAfter {
-			failures := m.guardianFailures
-			m.guardianFailures = 0
-			m.guardianNextAttempt = time.Time{}
-			m.guardianRunningSince = time.Time{}
-			log.Printf("xray: guardian event=backoff_reset failures=%d stable_for=%s",
-				failures, stableAfter.Round(time.Millisecond))
-		}
+	switch state {
+	case runnerStateUnknown:
+		// Probe timed out or failed: leave guardian state untouched and retry
+		// on the next tick instead of restarting a potentially healthy xray.
+		return
+	case runnerStateRunning:
+		m.guardianObserveRunning(now)
+		return
+	case runnerStateStarting:
+		m.guardianObserveStarting(now)
+		return
+	case runnerStateStopped:
+		// Confirmed stopped: continue with backoff recovery below.
+	default:
 		return
 	}
 
@@ -226,6 +247,13 @@ func (m *Manager) guardianCheck(ctx context.Context) {
 		m.guardianMu.Unlock()
 		return
 	}
+	// Final re-check immediately before launching the restart. DisableGuardian
+	// also serializes on m.mu, so an uninstall/purge cannot complete while this
+	// restart is in flight.
+	if ctx.Err() != nil || m.guardianDisabled || !m.guardianDesired || m.guardianSuspended > 0 {
+		m.guardianMu.Unlock()
+		return
+	}
 	m.guardianFailures++
 	attempt := m.guardianFailures
 	m.guardianMu.Unlock()
@@ -257,8 +285,80 @@ func (m *Manager) guardianCheck(ctx context.Context) {
 	log.Printf("xray: guardian event=restart_succeeded attempt=%d", attempt)
 }
 
+func (m *Manager) guardianObserveRunning(now time.Time) {
+	m.guardianMu.Lock()
+	defer m.guardianMu.Unlock()
+	stableAfter := m.guardianStableAfter
+	if stableAfter <= 0 {
+		stableAfter = defaultGuardianStableAfter
+	}
+	if m.guardianDown {
+		m.guardianDown = false
+		m.guardianSkipLogged = false
+		m.guardianRunningSince = now
+		log.Printf("xray: guardian event=recovered failures=%d", m.guardianFailures)
+	} else if m.guardianRunningSince.IsZero() {
+		m.guardianRunningSince = now
+	}
+	if m.guardianFailures > 0 && !m.guardianRunningSince.IsZero() &&
+		now.Sub(m.guardianRunningSince) >= stableAfter {
+		failures := m.guardianFailures
+		m.guardianFailures = 0
+		m.guardianNextAttempt = time.Time{}
+		m.guardianRunningSince = time.Time{}
+		log.Printf("xray: guardian event=backoff_reset failures=%d stable_for=%s",
+			failures, stableAfter.Round(time.Millisecond))
+	}
+}
+
+// guardianObserveStarting handles systemd activating/auto-restart states: it
+// invalidates HotClient and updates status but leaves the restart to systemd so
+// the guardian never races Restart=on-failure. If systemd later settles into a
+// confirmed failed/inactive state the normal stopped-state recovery applies.
+func (m *Manager) guardianObserveStarting(now time.Time) {
+	backoff := m.guardianBackoff
+	if len(backoff) == 0 {
+		backoff = defaultGuardianBackoff
+	}
+	m.guardianMu.Lock()
+	if m.guardianDisabled || !m.guardianDesired || m.guardianSuspended > 0 {
+		m.guardianMu.Unlock()
+		return
+	}
+	first := !m.guardianDown
+	var delay time.Duration
+	var failures int
+	if first {
+		m.guardianDown = true
+		m.guardianRunningSince = time.Time{}
+		m.guardianSkipLogged = false
+		delay = guardianBackoffDelay(backoff, m.guardianFailures)
+		m.guardianNextAttempt = now.Add(delay)
+		failures = m.guardianFailures
+	}
+	m.guardianMu.Unlock()
+	if !first {
+		return
+	}
+	if m.hot != nil {
+		m.hot.Reset()
+	}
+	m.markStatusNotRunning()
+	log.Printf("xray: guardian event=process_restarting owner=systemd failures=%d next_check_in=%s",
+		failures, delay.Round(time.Millisecond))
+}
+
 // DisableGuardian permanently suppresses crash recovery (uninstall/purge/close).
+// It serializes with any in-flight guardian check/restart via m.mu so an
+// uninstall cleanup can never race a late guardian restart.
 func (m *Manager) DisableGuardian() {
+	m.mu.Lock()
+	m.disableGuardianLocked()
+	m.mu.Unlock()
+}
+
+// disableGuardianLocked is DisableGuardian for callers already holding m.mu.
+func (m *Manager) disableGuardianLocked() {
 	m.guardianMu.Lock()
 	m.guardianDisabled = true
 	m.guardianDesired = false

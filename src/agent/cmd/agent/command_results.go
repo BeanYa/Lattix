@@ -116,11 +116,14 @@ func (s *commandResultStore) quarantineCorrupt(cause error) {
 	s.records = make(map[string]commandResultRecord)
 	s.order = nil
 	backup, err := fileutil.BackupCorruptFile(s.path)
-	if err != nil {
-		log.Printf("command results: %s corrupted (%v); backup failed: %v (starting with empty results)", s.path, cause, err)
-		return
+	switch {
+	case backup == "":
+		log.Printf("command results: %s corrupted (%v); rename backup failed: %v (starting with empty results)", s.path, cause, err)
+	case err != nil:
+		log.Printf("command results: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (starting with empty results)", s.path, cause, backup, err)
+	default:
+		log.Printf("command results: %s corrupted (%v); backed up to %s and starting with empty results", s.path, cause, backup)
 	}
-	log.Printf("command results: %s corrupted (%v); backed up to %s and starting with empty results", s.path, cause, backup)
 }
 
 func (s *commandResultStore) persistenceLocked() error {

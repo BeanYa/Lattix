@@ -53,7 +53,17 @@ func TestNewManagerQuarantinesCorruptJournalAndStartsClean(t *testing.T) {
 		t.Fatalf("backup content = %q, want %q", raw, corrupt)
 	}
 	if _, err := os.Stat(staleResult); !os.IsNotExist(err) {
-		t.Fatalf("stale result file not removed: %v", err)
+		t.Fatalf("stale result file should be moved to backup: %v", err)
+	}
+	resultBackups, err := filepath.Glob(staleResult + ".corrupt.*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resultBackups) != 1 {
+		t.Fatalf("stale result backups = %v, want exactly one", resultBackups)
+	}
+	if raw, err := os.ReadFile(resultBackups[0]); err != nil || string(raw) != "stale" {
+		t.Fatalf("stale result backup = %q err=%v, want %q", raw, err, "stale")
 	}
 
 	// The manager remains usable after recovery: saving a new journal writes a

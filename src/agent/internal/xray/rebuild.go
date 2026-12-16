@@ -83,16 +83,17 @@ const rebuildBackupSuffix = ".rebuild.bak"
 func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Suspend the crash guardian for the entire rebuild window (stop → render →
+	// commit → restart) and always release via defer, even on panic.
+	resumeGuardian := m.suspendGuardian()
+	defer resumeGuardian()
 
 	result := &shared.RebuildXrayResult{
 		RebuiltInbounds: []shared.RebuiltInbound{},
 		RebuiltPieces:   []string{},
 	}
 	// 1. 停止 xray（主动停止窗口暂停崩溃守护，防止误拉起）。
-	resumeGuardian := m.suspendGuardian()
-	stopErr := m.runner.Stop(context.Background())
-	resumeGuardian()
-	if stopErr != nil {
+	if stopErr := m.runner.Stop(context.Background()); stopErr != nil {
 		return result, fmt.Errorf("停止 xray 失败: %w", stopErr)
 	}
 	// 2. 备份当前配置。

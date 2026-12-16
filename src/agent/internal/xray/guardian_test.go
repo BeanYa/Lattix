@@ -259,14 +259,14 @@ func TestGuardianSuppressedDuringMaintenanceWindow(t *testing.T) {
 }
 
 func TestGuardianRestartsRealExecRunnerAfterChildCrash(t *testing.T) {
-	origObservation := execRunnerStartupObservation
-	execRunnerStartupObservation = 10 * time.Millisecond
-	t.Cleanup(func() { execRunnerStartupObservation = origObservation })
-
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "xray")
 	startsFile := filepath.Join(dir, "starts")
 	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo "Xray 26.10.1 (Xray, Penetrates Everything.)"
+  exit 0
+fi
 echo start >> %q
 while :; do sleep 1; done
 `, startsFile)
@@ -280,6 +280,7 @@ while :; do sleep 1; done
 	}
 	runner := NewRunner("exec", bin, configPath)
 	execRunner := runner.(*ExecRunner)
+	execRunner.startupObservation = 10 * time.Millisecond
 	t.Cleanup(func() { _ = runner.Stop(context.Background()) })
 	m := NewManager(bin, configPath, "127.0.0.1:10085", runner)
 	m.guardianCheckInterval = 10 * time.Millisecond
@@ -289,16 +290,26 @@ while :; do sleep 1; done
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go m.RunGuardian(ctx)
+	currentPID := func() int {
+		execRunner.mu.Lock()
+		defer execRunner.mu.Unlock()
+		if execRunner.cmd != nil && execRunner.cmd.Process != nil {
+			return execRunner.cmd.Process.Pid
+		}
+		return 0
+	}
 	waitForCondition(t, 3*time.Second, "initial xray child start", func() bool {
 		raw, _ := os.ReadFile(startsFile)
-		return strings.Count(string(raw), "start") >= 1 && runner.IsRunning(context.Background())
+		if strings.Count(string(raw), "start") < 1 || !runner.IsRunning(context.Background()) {
+			return false
+		}
+		// Wait until the guardian's initial restart cycle (exec + RefreshStatus)
+		// has fully finished so the crash is injected at a deterministic point.
+		m.guardianMu.Lock()
+		defer m.guardianMu.Unlock()
+		return m.guardianDesired && m.guardianFailures == 1 && !m.guardianDown
 	})
-	execRunner.mu.Lock()
-	pid := 0
-	if execRunner.cmd != nil && execRunner.cmd.Process != nil {
-		pid = execRunner.cmd.Process.Pid
-	}
-	execRunner.mu.Unlock()
+	pid := currentPID()
 	if pid <= 0 {
 		t.Fatal("xray child pid unavailable")
 	}
@@ -309,9 +320,11 @@ while :; do sleep 1; done
 	if err := proc.Kill(); err != nil {
 		t.Fatalf("kill xray child: %v", err)
 	}
-	waitForCondition(t, 3*time.Second, "xray child auto restart", func() bool {
+	waitForCondition(t, 5*time.Second, "xray child auto restart", func() bool {
 		raw, _ := os.ReadFile(startsFile)
-		return strings.Count(string(raw), "start") >= 2 && runner.IsRunning(context.Background())
+		newPID := currentPID()
+		return strings.Count(string(raw), "start") >= 2 && newPID > 0 && newPID != pid &&
+			runner.IsRunning(context.Background())
 	})
 	// Active stop must not be restarted by the guardian.
 	cancel()

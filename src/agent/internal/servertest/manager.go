@@ -79,6 +79,7 @@ type Manager struct {
 	resultPath       string
 	agentVersion     string
 	journal          *taskJournal
+	journalCorrupt   bool
 	progress         *shared.ServerTestProgressPayload
 	lastProgressSent time.Time
 	sender           Sender
@@ -101,23 +102,34 @@ func NewManager(dataDir, agentVersion string) (*Manager, error) {
 	if err := manager.load(); err != nil {
 		log.Printf("server test journal: %v (starting with empty state)", err)
 	}
-	if manager.journal == nil || manager.journal.State == taskStateCompleted {
+	switch {
+	case manager.journal == nil:
+		if manager.journalCorrupt {
+			// Preserve any stale result next to its corrupt journal instead of
+			// silently deleting it: it may correspond to the damaged task.
+			manager.quarantineResultFile(errors.New("server test journal was corrupt"))
+		} else {
+			_ = os.Remove(manager.resultPath)
+		}
+		close(manager.idle)
+		manager.executionDone = make(chan struct{})
+		close(manager.executionDone)
+	case manager.journal.State == taskStateCompleted:
 		_ = os.Remove(manager.resultPath)
 		close(manager.idle)
 		manager.executionDone = make(chan struct{})
 		close(manager.executionDone)
-	} else if manager.journal.State == taskStateResultPending {
+	case manager.journal.State == taskStateResultPending:
 		manager.executionDone = make(chan struct{})
 		close(manager.executionDone)
-	} else if manager.journal.State == taskStateRunning {
+	case manager.journal.State == taskStateRunning:
 		manager.executionDone = make(chan struct{})
 		if err := manager.recordInterruptedResult(); err != nil {
 			// Never brick startup on an unrecoverable interrupted-task journal:
-			// log, discard the stale entry, and continue in idle state.
-			log.Printf("server test journal: interrupted task recovery failed: %v (discarding journal and continuing)", err)
-			_ = os.Remove(manager.journalPath)
-			_ = os.Remove(manager.resultPath)
-			manager.journal = nil
+			// log, back up the journal/result, and continue in idle state.
+			log.Printf("server test journal: interrupted task recovery failed: %v (backing up journal and continuing in idle state)", err)
+			manager.quarantineJournal(errors.New("interrupted task recovery failed"))
+			manager.quarantineResultFile(errors.New("interrupted task recovery failed"))
 			close(manager.idle)
 			manager.executionDone = make(chan struct{})
 			close(manager.executionDone)
@@ -514,12 +526,33 @@ func (m *Manager) load() error {
 
 func (m *Manager) quarantineJournal(cause error) {
 	m.journal = nil
+	m.journalCorrupt = true
 	backup, err := fileutil.BackupCorruptFile(m.journalPath)
-	if err != nil {
-		log.Printf("server test journal: %s corrupted (%v); backup failed: %v (starting with empty state)", m.journalPath, cause, err)
+	switch {
+	case backup == "":
+		log.Printf("server test journal: %s corrupted (%v); rename backup failed: %v (starting with empty state)", m.journalPath, cause, err)
+	case err != nil:
+		log.Printf("server test journal: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (starting with empty state)", m.journalPath, cause, backup, err)
+	default:
+		log.Printf("server test journal: %s corrupted (%v); backed up to %s and starting with empty state", m.journalPath, cause, backup)
+	}
+}
+
+// quarantineResultFile preserves a stale result file beside its quarantined
+// journal instead of deleting it outright.
+func (m *Manager) quarantineResultFile(cause error) {
+	if _, err := os.Stat(m.resultPath); err != nil {
 		return
 	}
-	log.Printf("server test journal: %s corrupted (%v); backed up to %s and starting with empty state", m.journalPath, cause, backup)
+	backup, err := fileutil.BackupCorruptFile(m.resultPath)
+	switch {
+	case backup == "":
+		log.Printf("server test result: %s: %v; rename backup failed: %v (leaving file in place)", m.resultPath, cause, err)
+	case err != nil:
+		log.Printf("server test result: %s: %v; backed up to %s but securing/pruning backup failed: %v", m.resultPath, cause, backup, err)
+	default:
+		log.Printf("server test result: %s: %v; backed up to %s", m.resultPath, cause, backup)
+	}
 }
 
 func (m *Manager) recordInterruptedResult() error {

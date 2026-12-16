@@ -240,9 +240,10 @@ func TestCommandQueueBatchesContiguousUserCommands(t *testing.T) {
 	batches := make(chan []shared.Envelope, 8)
 	queue.AttachBatch(
 		func(shared.Envelope) { singles.Add(1) },
-		func(envelopes []shared.Envelope) {
+		func(envelopes []shared.Envelope) bool {
 			copied := append([]shared.Envelope(nil), envelopes...)
 			batches <- copied
+			return true
 		},
 	)
 
@@ -311,11 +312,12 @@ func TestCommandQueueBatchingStopsAtNonUserCommand(t *testing.T) {
 	done := make(chan struct{}, 10)
 	queue.AttachBatch(
 		func(env shared.Envelope) { record(env.Type, env.RequestID); done <- struct{}{} },
-		func(envelopes []shared.Envelope) {
+		func(envelopes []shared.Envelope) bool {
 			for _, env := range envelopes {
 				record(env.Type, env.RequestID)
 				done <- struct{}{}
 			}
+			return true
 		},
 	)
 	deadline := time.After(2 * time.Second)

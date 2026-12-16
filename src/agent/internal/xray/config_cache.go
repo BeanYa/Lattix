@@ -11,13 +11,37 @@ import (
 // configCacheState caches the parsed in-memory config alongside the on-disk
 // file metadata and content hash. m.configMu protects it; callers holding
 // m.mu may lock m.configMu (lock order: m.mu → m.configMu), never the reverse.
+type fileIdentity struct {
+	inode uint64
+	ctime time.Time
+	valid bool
+}
+
 type configCacheState struct {
-	valid   bool
-	parsed  fullConfig
-	raw     []byte
-	hash    string
-	modTime time.Time
-	size    int64
+	valid    bool
+	parsed   fullConfig
+	raw      []byte
+	hash     string
+	modTime  time.Time
+	size     int64
+	identity fileIdentity
+}
+
+// metadataMatches verifies mtime+size plus inode/ctime (ctime cannot be forged
+// through os.Chtimes, catching same-size external edits that preserve mtime).
+// Platforms without stat identity fall back to reading and comparing sha256.
+func (c *configCacheState) metadataMatches(info os.FileInfo) bool {
+	if !c.valid || len(c.raw) == 0 || info == nil {
+		return false
+	}
+	if !info.ModTime().Equal(c.modTime) || info.Size() != c.size {
+		return false
+	}
+	current := fileIdentityFromInfo(info)
+	if !c.identity.valid || !current.valid {
+		return false
+	}
+	return c.identity.inode == current.inode && c.identity.ctime.Equal(current.ctime)
 }
 
 const validationCacheLimit = 128
@@ -39,6 +63,7 @@ func (m *Manager) storeConfigCache(parsed fullConfig, raw []byte, hash string) {
 	m.configCache = configCacheState{
 		valid: true, parsed: parsed, raw: append([]byte(nil), raw...),
 		hash: hash, modTime: info.ModTime(), size: info.Size(),
+		identity: fileIdentityFromInfo(info),
 	}
 }
 
@@ -51,7 +76,7 @@ func (m *Manager) peekConfig() (fullConfig, bool) {
 	if err != nil {
 		return nil, false
 	}
-	if m.configCache.valid && info.ModTime().Equal(m.configCache.modTime) && info.Size() == m.configCache.size {
+	if m.configCache.metadataMatches(info) {
 		return m.configCache.parsed, true
 	}
 	b, err := os.ReadFile(m.configPath)
@@ -63,6 +88,7 @@ func (m *Manager) peekConfig() (fullConfig, bool) {
 		m.configCache.modTime = info.ModTime()
 		m.configCache.size = info.Size()
 		m.configCache.raw = b
+		m.configCache.identity = fileIdentityFromInfo(info)
 		return m.configCache.parsed, true
 	}
 	var fc fullConfig
@@ -72,6 +98,7 @@ func (m *Manager) peekConfig() (fullConfig, bool) {
 	m.configCache = configCacheState{
 		valid: true, parsed: fc, raw: b, hash: h,
 		modTime: info.ModTime(), size: info.Size(),
+		identity: fileIdentityFromInfo(info),
 	}
 	return fc, true
 }
@@ -85,8 +112,7 @@ func (m *Manager) previousConfigBytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.configCache.valid && len(m.configCache.raw) > 0 &&
-		info.ModTime().Equal(m.configCache.modTime) && info.Size() == m.configCache.size {
+	if m.configCache.metadataMatches(info) {
 		return append([]byte(nil), m.configCache.raw...), nil
 	}
 	return os.ReadFile(m.configPath)
@@ -98,8 +124,7 @@ func (m *Manager) previousConfigBytes() ([]byte, error) {
 func (m *Manager) configHashForStat(info os.FileInfo) (string, error) {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
-	if m.configCache.valid && len(m.configCache.raw) > 0 &&
-		info.ModTime().Equal(m.configCache.modTime) && info.Size() == m.configCache.size {
+	if m.configCache.metadataMatches(info) {
 		return m.configCache.hash, nil
 	}
 	b, err := os.ReadFile(m.configPath)
@@ -111,6 +136,7 @@ func (m *Manager) configHashForStat(info os.FileInfo) (string, error) {
 		m.configCache.modTime = info.ModTime()
 		m.configCache.size = info.Size()
 		m.configCache.raw = b
+		m.configCache.identity = fileIdentityFromInfo(info)
 		return h, nil
 	}
 	// External change: drop the parsed snapshot so the next loadConfig re-reads
@@ -131,12 +157,18 @@ func (m *Manager) configFileMatchesHash(hash string) bool {
 	if err != nil {
 		return false
 	}
-	if !info.ModTime().Equal(m.configCache.modTime) || info.Size() != m.configCache.size {
+	if !m.configCache.metadataMatches(info) {
 		return false
 	}
 	if info.Mode().Perm() != 0o600 {
 		if err := os.Chmod(m.configPath, 0o600); err != nil {
 			return false
+		}
+		if refreshed, err := os.Stat(m.configPath); err == nil {
+			info = refreshed
+			m.configCache.modTime = info.ModTime()
+			m.configCache.size = info.Size()
+			m.configCache.identity = fileIdentityFromInfo(info)
 		}
 	}
 	return true

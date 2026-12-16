@@ -376,7 +376,22 @@ ExecStart=/bin/bash %s
 	return spawnSystemdOneshot, nil
 }
 
+// exitFlushFn is registered by main so every process-exit path (SIGTERM/SIGINT,
+// agent self-upgrade, uninstall) synchronously flushes the command queue before
+// os.Exit; exitProcessFn is injectable for exit-path regression tests.
+var (
+	exitFlushFn   = func() {}
+	exitProcessFn = os.Exit
+)
+
+func flushBeforeExit() {
+	if exitFlushFn != nil {
+		exitFlushFn()
+	}
+}
+
 func exitAfter(d time.Duration) {
 	time.Sleep(d)
-	os.Exit(0)
+	flushBeforeExit()
+	exitProcessFn(0)
 }

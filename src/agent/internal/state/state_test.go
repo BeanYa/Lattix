@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,6 +151,59 @@ func TestLoadCorruptSettingsBackUpAndUseDefaults(t *testing.T) {
 		t.Fatalf("server settings after corrupt load = %+v, want zero defaults", serverDoc)
 	}
 	assertCorruptBackup(t, serverPath, serverCorrupt)
+}
+
+func TestLoadEmptySettingsUsesDefaultsWithoutCorruptBackup(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+		load func(string) error
+	}{
+		{
+			name: "settings",
+			path: filepath.Join(dir, "settings.json"),
+			load: func(path string) error {
+				doc, err := LoadSettings(path)
+				if err != nil {
+					return err
+				}
+				if doc.SchemaVersion != 0 || doc.Agent.Revision != 0 {
+					return fmt.Errorf("non-zero defaults: %+v", doc)
+				}
+				return nil
+			},
+		},
+		{
+			name: "server-settings",
+			path: filepath.Join(dir, "server-settings.json"),
+			load: func(path string) error {
+				doc, err := LoadServerSettings(path)
+				if err != nil {
+					return err
+				}
+				if doc.SchemaVersion != 0 || doc.Revision != 0 {
+					return fmt.Errorf("non-zero defaults: %+v", doc)
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, content := range []string{"", "  \n\t"} {
+				if err := os.WriteFile(tc.path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := tc.load(tc.path); err != nil {
+					t.Fatalf("load empty settings: %v", err)
+				}
+				matches, _ := filepath.Glob(tc.path + ".corrupt.*")
+				if len(matches) != 0 {
+					t.Fatalf("empty settings created corrupt backups: %v", matches)
+				}
+			}
+		})
+	}
 }
 
 // The upgrade executor can publish connection.json while the session loop

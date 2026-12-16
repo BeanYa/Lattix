@@ -128,17 +128,27 @@ func main() {
 		conn, _ := ctx.currentSession()
 		return conn
 	}}
-	// xray 状态缓存周期刷新（有界 timeout），遥测/握手只读缓存不再直接 fork（RC3）。
-	go mgr.RunStatusRefresh(context.Background(), 0)
-	// xray 运行态崩溃自愈守护（user 模式/systemd 未拉起场景均覆盖）。
-	guardianCtx, cancelGuardian := context.WithCancel(context.Background())
-	defer cancelGuardian()
-	go mgr.RunGuardian(guardianCtx)
-	defer func() {
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	defer cancelRoot()
+	// Register the synchronous queue flush hook used by every process-exit
+	// path (SIGTERM/SIGINT handler, agent upgrade, uninstall cleaner).
+	exitFlushFn = func() {
 		if commandQueue != nil {
-			_ = commandQueue.Flush()
+			if err := commandQueue.Flush(); err != nil {
+				log.Printf("flush command queue before exit: %v", err)
+			}
 		}
-	}()
+	}
+	defer exitFlushFn()
+	watchShutdownSignals(cancelRoot, exitFlushFn, func() {
+		if mgr != nil {
+			mgr.DisableGuardian()
+		}
+	})
+	// xray 状态缓存周期刷新（有界 timeout），遥测/握手只读缓存不再直接 fork（RC3）。
+	go mgr.RunStatusRefresh(rootCtx, 0)
+	// xray 运行态崩溃自愈守护（user 模式/systemd 未拉起场景均覆盖）。
+	go mgr.RunGuardian(rootCtx)
 	connectionPath := filepath.Join(filepath.Dir(*statePath), "connection.json")
 	// 连接状态机（state.ConnState*）：进程内跟踪当前状态并校验每次写入的转换，
 	// connection.json 的状态序列保持严谨（connecting → online → backoff → connecting …，
@@ -189,7 +199,7 @@ func main() {
 					s.AuthRejected = true
 				})
 				log.Printf("connection: 面板明确拒绝当前凭证（面板可能已重建或凭证已替换）；已停止自动重试，请使用新面板安装命令重新绑定后重启 Agent")
-				waitForShutdown()
+				waitForShutdown(rootCtx)
 				return
 			}
 			saveConnectionStatus(false, state.ConnStateBackoff, err)
@@ -206,12 +216,41 @@ func main() {
 // rejection. This prevents systemd Restart=always and the user-mode watchdog
 // from turning a terminal authentication result into an infinite retry loop.
 // A reinstall/restart supplies a new bootstrap credential and terminates this
-// process through SIGTERM/SIGINT.
-func waitForShutdown() {
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
-	signal.Stop(stop)
+// process through SIGTERM/SIGINT (handled by watchShutdownSignals in main).
+func waitForShutdown(ctx context.Context) {
+	<-ctx.Done()
+}
+
+// shutdownSequence performs the ordered graceful-exit work shared by every
+// shutdown trigger: cancel background work, disable xray crash recovery,
+// synchronously flush the command queue, then exit.
+func shutdownSequence(cancel context.CancelFunc, flush func(), disable func(), exit func(int)) {
+	if cancel != nil {
+		cancel()
+	}
+	if disable != nil {
+		disable()
+	}
+	if flush != nil {
+		flush()
+	}
+	if exit != nil {
+		exit(0)
+	}
+}
+
+// watchShutdownSignals unifies SIGTERM/SIGINT handling in main: it cancels
+// background work, disables xray crash recovery and synchronously flushes the
+// command queue before exiting.
+func watchShutdownSignals(cancel context.CancelFunc, flush func(), disable func()) {
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		defer recoverGoroutine("shutdown signal handler")
+		sig := <-sigCh
+		log.Printf("signal %s received: cancelling and flushing command queue before exit", sig)
+		shutdownSequence(cancel, flush, disable, exitProcessFn)
+	}()
 }
 
 // safeConn 串行化 WS 写帧（业务回执与遥测协程并发写，gorilla 不允许并发写）。
@@ -558,8 +597,8 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 			// 队列内命令已随日志落盘，直接分发不再入队；回执动态路由到当前活跃连接。
 			ctx.executeQueuedCommand(envelope, sc, latency)
 		},
-		func(envelopes []shared.Envelope) {
-			ctx.executeQueuedCommandBatch(envelopes, sc, latency)
+		func(envelopes []shared.Envelope) bool {
+			return ctx.executeQueuedCommandBatch(envelopes, sc, latency)
 		},
 	)
 	defer ctx.queue.Detach(queueAttachment)

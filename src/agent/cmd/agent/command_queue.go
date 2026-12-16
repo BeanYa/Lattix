@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -73,14 +74,19 @@ var commandQueueBatchDelay = 5 * time.Millisecond
 // commandQueueWriteFile 便于测试观察/注入队列落盘行为。
 var commandQueueWriteFile = fileutil.WriteFileAtomic
 
+// commandQueuePanicBackoff prevents a persistent panic in the queue loop from
+// tight-looping and spamming logs; variable for tests.
+var commandQueuePanicBackoff = 100 * time.Millisecond
+
 type persistentCommandQueue struct {
 	mu       sync.Mutex
 	path     string
 	commands []queuedAgentCommand
 	execute  func(shared.Envelope)
 	// executeBatch 可选：把队列头部连续的纯用户增删命令合并为一批执行，
-	// 由调用方在一次配置提交中完成多用户变更；nil 时退回逐条 execute。
-	executeBatch func([]shared.Envelope)
+	// 由调用方在一次配置提交中完成多用户变更；返回 false 表示当前无法处理
+	// （例如无活跃连接），命令保留队列等待下次 Attach 重试。nil 时退回逐条 execute。
+	executeBatch func([]shared.Envelope) bool
 	after        func(shared.Envelope)
 	attachID     uint64
 	wake         chan struct{}
@@ -90,6 +96,7 @@ type persistentCommandQueue struct {
 	persistReq   chan chan error
 	persistDelay time.Duration
 	batchDelay   time.Duration
+	panicBackoff time.Duration
 	writeFile    func(string, []byte, os.FileMode) error
 }
 
@@ -98,7 +105,8 @@ func newPersistentCommandQueue(path string, after func(shared.Envelope)) (*persi
 		path: path, after: after, wake: make(chan struct{}, 1),
 		persistWake: make(chan struct{}, 1), persistReq: make(chan chan error),
 		persistDelay: commandQueuePersistDelay, batchDelay: commandQueueBatchDelay,
-		writeFile: commandQueueWriteFile,
+		panicBackoff: commandQueuePanicBackoff,
+		writeFile:    commandQueueWriteFile,
 	}
 	if err := queue.load(); err != nil {
 		log.Printf("load command queue: %v (starting with empty queue)", err)
@@ -115,7 +123,7 @@ func (q *persistentCommandQueue) Attach(execute func(shared.Envelope)) uint64 {
 // AttachBatch binds the single-command executor and an optional coalescing
 // executor for contiguous pure user add/remove commands. Passing batch=nil
 // keeps the original one-command-at-a-time behavior.
-func (q *persistentCommandQueue) AttachBatch(execute func(shared.Envelope), batch func([]shared.Envelope)) uint64 {
+func (q *persistentCommandQueue) AttachBatch(execute func(shared.Envelope), batch func([]shared.Envelope) bool) uint64 {
 	q.mu.Lock()
 	q.attachID++
 	id := q.attachID
@@ -214,7 +222,7 @@ func (q *persistentCommandQueue) waitPersistWindow() bool {
 func (q *persistentCommandQueue) flushDirtySafe() (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("panic recovered in command queue persist: %v", r)
+			log.Printf("panic recovered in command queue persist: %v\n%s", r, debug.Stack())
 			err = fmt.Errorf("command queue persist panic: %v", r)
 		}
 	}()
@@ -273,12 +281,23 @@ func (q *persistentCommandQueue) loop() {
 	}
 }
 
-// runLoopCycle 执行一轮队列唤醒后的排空循环；panic 会被记录并重新唤醒，
-// 保证单个异常命令/边界 bug 不会击穿 Agent 进程或静默停掉命令队列。
+type queueStepResult int
+
+const (
+	queueStepNone queueStepResult = iota
+	queueStepDone
+	queueStepDeferred
+)
+
+// runLoopCycle 执行一轮队列唤醒后的排空循环；panic 会被记录并退避后重新唤醒，
+// 保证单个异常命令/边界 bug 不会击穿 Agent 进程、静默停掉命令队列或紧循环刷日志。
 func (q *persistentCommandQueue) runLoopCycle() {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("panic recovered in command queue loop: %v", r)
+			log.Printf("panic recovered in command queue loop: %v\n%s", r, debug.Stack())
+			if backoff := q.panicBackoff; backoff > 0 {
+				time.Sleep(backoff)
+			}
 			q.signal()
 		}
 	}()
@@ -299,8 +318,13 @@ func (q *persistentCommandQueue) runLoopCycle() {
 			if q.batchDelay > 0 {
 				time.Sleep(q.batchDelay)
 			}
-			if q.stepBatch() {
+			switch q.stepBatch() {
+			case queueStepDone:
 				continue
+			case queueStepDeferred:
+				// Batch could not be handled (e.g. no active connection); commands
+				// remain queued until the next Attach/Submit wake.
+				return
 			}
 			// No batch progress: a higher-priority/non-user command may have
 			// arrived during the aggregation window, or execute detached.
@@ -332,7 +356,7 @@ func (q *persistentCommandQueue) runLoopCycle() {
 func (q *persistentCommandQueue) runExecutor(fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("panic recovered in command queue executor: %v", r)
+			log.Printf("panic recovered in command queue executor: %v\n%s", r, debug.Stack())
 		}
 	}()
 	fn()
@@ -389,16 +413,16 @@ func (q *persistentCommandQueue) stepSingle() bool {
 	return true
 }
 
-func (q *persistentCommandQueue) stepBatch() bool {
+func (q *persistentCommandQueue) stepBatch() queueStepResult {
 	q.mu.Lock()
 	index := q.nextLocked()
 	if index < 0 || q.execute == nil || q.executeBatch == nil {
 		q.mu.Unlock()
-		return false
+		return queueStepNone
 	}
 	if !isBatchableUserCommand(q.commands[index].Envelope.Type) {
 		q.mu.Unlock()
-		return false
+		return queueStepNone
 	}
 	order := q.executionOrderLocked()
 	var selected []int
@@ -415,7 +439,7 @@ func (q *persistentCommandQueue) stepBatch() bool {
 	}
 	if len(selected) == 0 {
 		q.mu.Unlock()
-		return false
+		return queueStepNone
 	}
 	batchFn := q.executeBatch
 	envelopes := make([]shared.Envelope, 0, len(selected))
@@ -427,7 +451,32 @@ func (q *persistentCommandQueue) stepBatch() bool {
 	q.mu.Unlock()
 	q.signalPersist()
 
-	q.runExecutor(func() { batchFn(envelopes) })
+	handled := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("panic recovered in command queue batch executor: %v\n%s", r, debug.Stack())
+			}
+		}()
+		handled = batchFn(envelopes)
+	}()
+	if !handled {
+		// Defer the batch: restore entries to queued so a later Attach/Submit
+		// retries them instead of silently deleting them.
+		q.mu.Lock()
+		for _, env := range envelopes {
+			for idx := range q.commands {
+				if q.commands[idx].Envelope.RequestID == env.RequestID && q.commands[idx].State == commandStateRunning {
+					q.commands[idx].State = commandStateQueued
+					break
+				}
+			}
+		}
+		q.dirty = true
+		q.mu.Unlock()
+		q.signalPersist()
+		return queueStepDeferred
+	}
 	if q.after != nil {
 		for _, env := range envelopes {
 			env := env
@@ -442,7 +491,7 @@ func (q *persistentCommandQueue) stepBatch() bool {
 	q.dirty = true
 	q.mu.Unlock()
 	q.signalPersist()
-	return true
+	return queueStepDone
 }
 
 // executionOrderLocked returns queue indexes ordered exactly like nextLocked:
@@ -539,11 +588,14 @@ func (q *persistentCommandQueue) recoverCorrupt(cause error) {
 	q.commands = nil
 	q.dirty = false
 	backup, err := fileutil.BackupCorruptFile(q.path)
-	if err != nil {
-		log.Printf("command queue: %s corrupted (%v); backup failed: %v (starting with empty queue)", q.path, cause, err)
-		return
+	switch {
+	case backup == "":
+		log.Printf("command queue: %s corrupted (%v); rename backup failed: %v (starting with empty queue)", q.path, cause, err)
+	case err != nil:
+		log.Printf("command queue: %s corrupted (%v); backed up to %s but securing/pruning backup failed: %v (starting with empty queue)", q.path, cause, backup, err)
+	default:
+		log.Printf("command queue: %s corrupted (%v); backed up to %s and starting with empty queue", q.path, cause, backup)
 	}
-	log.Printf("command queue: %s corrupted (%v); backed up to %s and starting with empty queue", q.path, cause, backup)
 }
 
 func (q *persistentCommandQueue) saveLocked() error {

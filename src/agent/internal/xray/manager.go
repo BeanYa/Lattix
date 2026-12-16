@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"lattix/agent/internal/fileutil"
 	"lattix/agent/internal/state"
 	"lattix/shared"
 )
@@ -64,6 +65,7 @@ type Manager struct {
 	guardianCheckInterval time.Duration
 	guardianBackoff       []time.Duration
 	guardianStableAfter   time.Duration
+	guardianProbeTimeout  time.Duration
 
 	// 状态缓存（RC3）：Version/StatsInstanceID 只读缓存，绝不直接 fork；由
 	// RefreshStatus（初始、升级/重启后、main 周期刷新、过期时后台刷新）更新。
@@ -243,7 +245,10 @@ func (m *Manager) RunStatusRefresh(ctx context.Context, interval time.Duration) 
 	if interval <= 0 {
 		interval = statusRefreshInterval
 	}
-	_ = m.RefreshStatus(ctx)
+	func() {
+		defer xrayRecoverPanic("xray status refresh initial")
+		_ = m.RefreshStatus(ctx)
+	}()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -491,7 +496,7 @@ func (m *Manager) mutateUser(uuid string, add bool, params map[string]shared.Use
 func (m *Manager) PurgeXray() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.DisableGuardian()
+	m.disableGuardianLocked()
 	m.invalidateConfigCache()
 	m.clearValidationCache()
 	if m.hot != nil {
@@ -540,10 +545,31 @@ func (m *Manager) commitConfig(cand fullConfig) error {
 	}
 	h := hashBytes(b)
 	if !m.drifted && m.configFileMatchesHash(h) {
-		m.lastHash = h
-		m.drifted = false
-		m.noteDesiredRunning()
-		return nil
+		// No-op write, but validation must still be proven for this content
+		// hash (never trust an unvalidated external disk config).
+		if !m.validationCached(h) {
+			if err := m.validateConfigFile(m.configPath, h); err != nil {
+				return err
+			}
+		}
+		// Refresh .prev to the current disk snapshot before returning: a later
+		// hot-RPC failure + restart failure must roll back to this snapshot,
+		// not to an older pre-operational config.
+		prev, prevErr := m.previousConfigBytes()
+		if prevErr == nil {
+			if err := m.writePrevBackup(prev); err != nil {
+				return err
+			}
+			m.lastHash = h
+			m.drifted = false
+			m.noteDesiredRunning()
+			return nil
+		}
+		if !errors.Is(prevErr, os.ErrNotExist) {
+			return fmt.Errorf("snapshot previous xray config: %w", prevErr)
+		}
+		// The file disappeared between the hash check and snapshot; fall
+		// through to the normal atomic write path.
 	}
 	dir := filepath.Dir(m.configPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -565,27 +591,29 @@ func (m *Manager) commitConfig(cand fullConfig) error {
 	}
 
 	if !m.validationCached(h) {
-		// 校验失败则丢弃（§6 步骤 3）；显式超时避免坏配置/异常二进制永久卡住配置锁。
-		testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
-		out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", tmpPath).CombinedOutput()
-		cancelTest()
-		if err != nil {
+		if err := m.validateConfigFile(tmpPath, h); err != nil {
 			os.Remove(tmpPath)
-			return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
+			return err
 		}
-		m.rememberValidated(h)
 	}
 	// 备份上一份可用配置（回滚用，§6 步骤 7）。
-	if prev, err := m.previousConfigBytes(); err == nil {
-		prevPath := m.configPath + ".prev"
-		if err := os.WriteFile(prevPath, prev, 0o600); err != nil {
+	prev, prevErr := m.previousConfigBytes()
+	switch {
+	case prevErr == nil:
+		if err := m.writePrevBackup(prev); err != nil {
 			os.Remove(tmpPath)
 			return err
 		}
-		if err := os.Chmod(prevPath, 0o600); err != nil {
+	case errors.Is(prevErr, os.ErrNotExist):
+		// No previous config exists; drop any stale .prev so rollback cannot
+		// resurrect an unrelated older config.
+		if err := os.Remove(m.configPath + ".prev"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			os.Remove(tmpPath)
 			return err
 		}
+	default:
+		os.Remove(tmpPath)
+		return fmt.Errorf("snapshot previous xray config: %w", prevErr)
 	}
 	if err := os.Rename(tmpPath, m.configPath); err != nil {
 		return err
@@ -598,6 +626,23 @@ func (m *Manager) commitConfig(cand fullConfig) error {
 	m.storeConfigCache(cand.clone(), b, h)
 	m.noteDesiredRunning()
 	return nil
+}
+
+// validateConfigFile runs xray run -test with an explicit timeout and caches
+// success by config content hash.
+func (m *Manager) validateConfigFile(path, hash string) error {
+	testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
+	out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", path).CombinedOutput()
+	cancelTest()
+	if err != nil {
+		return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	m.rememberValidated(hash)
+	return nil
+}
+
+func (m *Manager) writePrevBackup(prev []byte) error {
+	return fileutil.WriteFileAtomic(m.configPath+".prev", prev, 0o600)
 }
 
 // ConfigDrift 检测配置文件是否被外部修改（§17 reconcile）：
@@ -679,9 +724,11 @@ func (m *Manager) loadConfig() (fullConfig, error) {
 		if err := os.Chmod(m.configPath, 0o600); err != nil {
 			return nil, fmt.Errorf("secure xray config permissions: %w", err)
 		}
+		if refreshed, statErr := os.Stat(m.configPath); statErr == nil {
+			info = refreshed
+		}
 	}
-	if m.configCache.valid && len(m.configCache.raw) > 0 &&
-		info.ModTime().Equal(m.configCache.modTime) && info.Size() == m.configCache.size {
+	if m.configCache.metadataMatches(info) {
 		if m.drifted {
 			return m.sanitizeDriftedConfig(m.configCache.parsed), nil
 		}
@@ -696,10 +743,11 @@ func (m *Manager) loadConfig() (fullConfig, error) {
 		return nil, err
 	}
 	h := hashBytes(b)
-	if m.configCache.valid && len(m.configCache.raw) > 0 && m.configCache.hash == h {
+	if m.configCache.valid && m.configCache.hash == h {
 		m.configCache.modTime = info.ModTime()
 		m.configCache.size = info.Size()
 		m.configCache.raw = b
+		m.configCache.identity = fileIdentityFromInfo(info)
 		if m.drifted {
 			return m.sanitizeDriftedConfig(m.configCache.parsed), nil
 		}
@@ -721,6 +769,7 @@ func (m *Manager) loadConfig() (fullConfig, error) {
 	m.configCache = configCacheState{
 		valid: true, parsed: fc, raw: b, hash: h,
 		modTime: info.ModTime(), size: info.Size(),
+		identity: fileIdentityFromInfo(info),
 	}
 	if m.drifted {
 		return m.sanitizeDriftedConfig(fc), nil
