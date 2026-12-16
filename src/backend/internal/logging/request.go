@@ -20,6 +20,9 @@ const (
 	requestQueueSize = 1024
 	minRequestBytes  = int64(1 << 20)
 	maxRequestBytes  = int64(1024 << 20)
+	// requestEnforceInterval 是目录保留扫描的时间间隔下限：除切段与累计字节
+	// 超限外，最多每 30 秒扫描一次目录，避免每写一行 os.ReadDir。
+	requestEnforceInterval = 30 * time.Second
 )
 
 type RequestEntry struct {
@@ -78,13 +81,16 @@ type RequestLog struct {
 	dropped        atomic.Uint64
 	pendingDropped atomic.Uint64
 	reporter       atomic.Pointer[func(uint64, string)]
+	enforceScans   atomic.Int64
 }
 
 type requestWriter struct {
-	owner    *RequestLog
-	file     *os.File
-	fileSize int64
-	maxBytes int64
+	owner         *RequestLog
+	file          *os.File
+	fileSize      int64
+	maxBytes      int64
+	totalBytes    int64
+	lastEnforceAt time.Time
 }
 
 func OpenRequestLog(dir string, maxBytes int64) (*RequestLog, error) {
@@ -96,9 +102,12 @@ func OpenRequestLog(dir string, maxBytes int64) (*RequestLog, error) {
 		commands: make(chan requestCommand, requestQueueSize),
 		done:     make(chan struct{}),
 	}
-	writer := &requestWriter{owner: log, maxBytes: normalizeRequestBytes(maxBytes)}
+	writer := &requestWriter{owner: log, maxBytes: normalizeRequestBytes(maxBytes), lastEnforceAt: time.Now()}
 	if err := writer.openCurrent(); err != nil {
 		return nil, err
+	}
+	if _, total, err := requestFiles(dir); err == nil {
+		writer.totalBytes = total
 	}
 	go writer.run()
 	return log, nil
@@ -249,17 +258,23 @@ func (w *requestWriter) append(entry RequestEntry) error {
 		return fmt.Errorf("marshal request log: %w", err)
 	}
 	line = append(line, '\n')
+	rotated := false
 	if w.fileSize > 0 && w.fileSize+int64(len(line)) > w.segmentLimit() {
 		if err := w.rotate(); err != nil {
 			return err
 		}
+		rotated = true
 	}
 	n, err := w.file.Write(line)
 	w.fileSize += int64(n)
+	w.totalBytes += int64(n)
 	if err != nil {
 		return fmt.Errorf("append request log: %w", err)
 	}
-	return w.enforceLimit()
+	if rotated || w.totalBytes > w.maxBytes || time.Since(w.lastEnforceAt) >= requestEnforceInterval {
+		return w.enforceLimit()
+	}
+	return nil
 }
 
 func (w *requestWriter) openCurrent() error {
@@ -308,10 +323,13 @@ func (w *requestWriter) rotate() error {
 	}
 	w.file = nil
 	w.fileSize = 0
+	w.totalBytes = 0
 	return w.openCurrent()
 }
 
 func (w *requestWriter) enforceLimit() error {
+	w.owner.enforceScans.Add(1)
+	w.lastEnforceAt = time.Now()
 	files, total, err := requestFiles(w.owner.dir)
 	if err != nil {
 		return err
@@ -329,6 +347,7 @@ func (w *requestWriter) enforceLimit() error {
 		}
 		total -= file.size
 	}
+	w.totalBytes = total
 	return nil
 }
 
@@ -349,6 +368,7 @@ func (w *requestWriter) clear() error {
 		}
 	}
 	w.fileSize = 0
+	w.totalBytes = 0
 	return w.openCurrent()
 }
 
@@ -383,6 +403,7 @@ func (w *requestWriter) tail(limit int) ([]RequestEntry, error) {
 
 func (w *requestWriter) status() (RequestLogStatus, error) {
 	files, total, err := requestFiles(w.owner.dir)
+	w.totalBytes = total
 	return RequestLogStatus{
 		UsageBytes:   total,
 		MaxBytes:     w.maxBytes,

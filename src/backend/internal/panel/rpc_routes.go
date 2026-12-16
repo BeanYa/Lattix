@@ -15,6 +15,7 @@ import (
 
 	"lattix/backend/internal/logging"
 	"lattix/backend/internal/store"
+	"lattix/backend/internal/sub"
 	"lattix/shared"
 )
 
@@ -67,6 +68,9 @@ func (s *Server) registerRPC(
 	} else {
 		wrapped = validateRPCQuery(options.AllowedQuery, wrapped)
 	}
+	// 轻量 gzip 响应压缩：仅对 /api JSON/文本 >2KB 且 Accept-Encoding 含 gzip 生效；
+	// 跳过 WebSocket Upgrade 与已压缩/二进制响应（logging rpc 接口由包装器转发）。
+	wrapped = sub.GzipMiddleware(wrapped).ServeHTTP
 	mux.HandleFunc(pattern, wrapped)
 	// 同一路径可能注册多个方法（如 GET/POST /api/setting/sub）：裸路径 405 回退只注册一次。
 	if s.methodFallbacks == nil {

@@ -58,21 +58,25 @@ type AutoOrchestrator struct {
 	offlineSince   map[int64]time.Time
 	quotaExhausted map[int64]bool
 	exhaustAlertAt map[string]time.Time
+	quotaCheckedAt map[int64]time.Time
 
-	workers    *chainWorkerManager
-	workerTick time.Duration
+	quotaCheckInterval time.Duration
+	workers            *chainWorkerManager
+	workerTick         time.Duration
 }
 
 func newAutoOrchestrator(s *Server) *AutoOrchestrator {
 	o := &AutoOrchestrator{
-		s:              s,
-		events:         make(chan HealthEvent, 256),
-		coalesceWindow: defaultOrchestratorCoalesceWindow,
-		sweepInterval:  defaultOrchestratorSweepInterval,
-		offlineSince:   make(map[int64]time.Time),
-		quotaExhausted: make(map[int64]bool),
-		exhaustAlertAt: make(map[string]time.Time),
-		workerTick:     2 * time.Second,
+		s:                  s,
+		events:             make(chan HealthEvent, 256),
+		coalesceWindow:     defaultOrchestratorCoalesceWindow,
+		sweepInterval:      defaultOrchestratorSweepInterval,
+		offlineSince:       make(map[int64]time.Time),
+		quotaExhausted:     make(map[int64]bool),
+		exhaustAlertAt:     make(map[string]time.Time),
+		quotaCheckedAt:     make(map[int64]time.Time),
+		quotaCheckInterval: 10 * time.Second,
+		workerTick:         2 * time.Second,
 	}
 	o.workers = newChainWorkerManager(o)
 	return o
@@ -185,21 +189,42 @@ func (o *AutoOrchestrator) OnLatencyReport(ctx context.Context, fromServerID int
 }
 
 // OnTelemetryMetrics 在主机遥测更新网卡字节后检查当期流量配额是否耗尽。
+// 只查询当前服务器的流量计划（ServerTrafficPlanByServerID），并按服务器节流
+// （默认 10s 一次），避免每台服务器每帧全表扫描 server_traffic_plans + 重复读时区。
 func (o *AutoOrchestrator) OnTelemetryMetrics(ctx context.Context, serverID int64) {
 	if o == nil {
 		return
 	}
-	plans, err := o.s.st.ServerTrafficPlanMap(ctx)
+	now := time.Now()
+	o.mu.Lock()
+	if o.quotaCheckInterval > 0 {
+		if o.quotaCheckedAt == nil {
+			o.quotaCheckedAt = make(map[int64]time.Time)
+		}
+		if last, ok := o.quotaCheckedAt[serverID]; ok && now.Sub(last) < o.quotaCheckInterval {
+			o.mu.Unlock()
+			return
+		}
+		o.quotaCheckedAt[serverID] = now
+	}
+	o.mu.Unlock()
+
+	plan, ok, err := o.s.st.ServerTrafficPlanByServerID(ctx, serverID)
 	if err != nil {
+		o.mu.Lock()
+		delete(o.quotaCheckedAt, serverID)
+		o.mu.Unlock()
 		return
 	}
-	plan, ok := plans[serverID]
 	if !ok || plan.QuotaBytes == nil || *plan.QuotaBytes <= 0 {
 		return
 	}
 	loc := o.s.inspectionLocation(ctx)
 	usage, err := o.s.serverTrafficUsageAt(ctx, serverID, plan, loc, time.Now().In(loc))
 	if err != nil {
+		o.mu.Lock()
+		delete(o.quotaCheckedAt, serverID)
+		o.mu.Unlock()
 		return
 	}
 	exhausted := usage.Used >= *plan.QuotaBytes
@@ -342,14 +367,22 @@ func (o *AutoOrchestrator) loadSnapshot(ctx context.Context) (*orchestratorSnaps
 	quotaExhausted := make(map[int64]bool)
 	quotaUsed := make(map[int64]int64)
 	quotaLimit := make(map[int64]int64)
+	var daily map[int64]map[string]store.NetworkUsageTotals
+	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
+		if loaded, derr := o.s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02")); derr == nil {
+			daily = loaded
+		}
+	}
+	usages := computeTrafficUsageBatch(plans, daily, loc, today)
 	for srvID, plan := range plans {
 		if plan.QuotaBytes == nil || *plan.QuotaBytes <= 0 {
 			continue
 		}
-		usage, uerr := o.s.serverTrafficUsageAt(ctx, srvID, plan, loc, today)
-		if uerr != nil {
+		result, ok := usages[srvID]
+		if !ok || result.err != nil {
 			continue
 		}
+		usage := result.usage
 		quotaUsed[srvID] = usage.Used
 		quotaLimit[srvID] = *plan.QuotaBytes
 		if usage.Used >= *plan.QuotaBytes {

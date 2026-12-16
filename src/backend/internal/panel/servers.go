@@ -106,7 +106,83 @@ type serverDTO struct {
 	CreatedAt                    time.Time              `json:"created_at"`
 }
 
-func (s *Server) toServerDTO(srv store.Server) serverDTO {
+type serverCustomSettingsValue struct {
+	Revision    int64   `json:"revision"`
+	XrayVersion *string `json:"xray_version,omitempty"`
+}
+
+func parseServerCustomSettings(raw string) (*serverCustomSettingsValue, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var value serverCustomSettingsValue
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+func customServerSettingsFromRow(srv store.Server) *shared.ServerSettings {
+	value, err := parseServerCustomSettings(srv.CustomSettings)
+	if err != nil || value == nil || value.XrayVersion == nil {
+		return nil
+	}
+	return &shared.ServerSettings{XrayVersion: value.XrayVersion}
+}
+
+func effectiveXrayVersionFrom(defaultSettings shared.ServerSettings, defaultOK bool, raw string) string {
+	if !defaultOK {
+		return ""
+	}
+	value, err := parseServerCustomSettings(raw)
+	if err != nil {
+		return ""
+	}
+	if value != nil && value.XrayVersion != nil {
+		return *value.XrayVersion
+	}
+	if defaultSettings.XrayVersion == nil {
+		return ""
+	}
+	return *defaultSettings.XrayVersion
+}
+
+// serverDTOPreload 是服务器 DTO 组装共享的低频只读设置快照。
+type serverDTOPreload struct {
+	agentSettings           shared.AgentSettings
+	agentSettingsOK         bool
+	defaultServerSettings   shared.ServerSettings
+	defaultServerSettingsOK bool
+}
+
+// serverListSnapshot 是 /api/server/list 一次性批量加载的只读数据。
+type serverListSnapshot struct {
+	preload           serverDTOPreload
+	billing           map[int64]store.ServerBilling
+	plans             map[int64]store.ServerTrafficPlan
+	planUsages        map[int64]trafficPlanUsageResult
+	providers         map[int64]store.Provider
+	reportingCurrency string
+	rates             []store.ExchangeRate
+	ratesErr          error
+	customRates       []store.CustomExchangeRate
+	customRatesErr    error
+}
+
+func (s *Server) loadServerDTOPreload(ctx context.Context) serverDTOPreload {
+	preload := serverDTOPreload{}
+	if desired, err := s.st.AgentSettings(ctx); err == nil {
+		preload.agentSettings = desired
+		preload.agentSettingsOK = true
+	}
+	if defaults, _, err := s.st.DefaultServerSettings(ctx); err == nil {
+		preload.defaultServerSettings = defaults
+		preload.defaultServerSettingsOK = true
+	}
+	return preload
+}
+
+func (s *Server) toServerDTOWithPreload(srv store.Server, preload serverDTOPreload) serverDTO {
 	ranges, err := shared.ParsePortRanges(srv.AllowedPorts)
 	if err != nil {
 		ranges = nil // 存储值损坏不阻断列表（异常留在 servers 表）
@@ -128,8 +204,8 @@ func (s *Server) toServerDTO(srv store.Server) serverDTO {
 		addresses = []string{}
 	}
 	desiredRevision := int64(0)
-	if desired, err := s.st.AgentSettings(context.Background()); err == nil {
-		desiredRevision = desired.Revision
+	if preload.agentSettingsOK {
+		desiredRevision = preload.agentSettings.Revision
 	}
 	settingsStatus := settingsStatusPending
 	if srv.AgentSettingsError != "" {
@@ -148,7 +224,7 @@ func (s *Server) toServerDTO(srv store.Server) serverDTO {
 		ConnectionState(int64, bool) ws.ConnectionSnapshot
 	}); ok {
 		connection = reader.ConnectionState(srv.ID, srv.LastConnectedAt != nil)
-	} else if s.req.IsOnline(srv.ID) {
+	} else if s.req != nil && s.req.IsOnline(srv.ID) {
 		connection.State = shared.ConnectionStateOnline
 	}
 	kind := srv.Kind
@@ -185,8 +261,8 @@ func (s *Server) toServerDTO(srv store.Server) serverDTO {
 		ExternalExit:                 srv.ParseExternalExit(),
 		PanelLatencyMS:               srv.PanelLatencyMS,
 		PanelProbedAt:                srv.PanelProbedAt,
-		EffectiveXrayVersion:         effectiveXrayVersion(s, srv.ID),
-		CustomSettings:               customServerSettings(s, srv.ID),
+		EffectiveXrayVersion:         effectiveXrayVersionFrom(preload.defaultServerSettings, preload.defaultServerSettingsOK, srv.CustomSettings),
+		CustomSettings:               customServerSettingsFromRow(srv),
 		AgentSettingsStatus:          settingsStatus,
 		AgentSettingsRevision:        srv.AgentSettingsRevision,
 		AgentSettingsDesiredRevision: desiredRevision,
@@ -195,6 +271,11 @@ func (s *Server) toServerDTO(srv store.Server) serverDTO {
 		SortOrder:                    srv.SortOrder,
 		CreatedAt:                    srv.CreatedAt,
 	}
+}
+
+// toServerDTO 组装单个服务器 DTO（非列表路径；上下文由调用方传入）。
+func (s *Server) toServerDTO(ctx context.Context, srv store.Server) serverDTO {
+	return s.toServerDTOWithPreload(srv, s.loadServerDTOPreload(ctx))
 }
 
 // normalizeExternalExit 归一外部出口规格：去空白、协议缺省 http，并按协议清理无关
@@ -268,27 +349,8 @@ func maskCredential(value string) string {
 	return value[:2] + "****" + value[len(value)-2:]
 }
 
-// effectiveXrayVersion 读取合并生效值（读失败按未设置处理，不阻断列表）。
-func effectiveXrayVersion(s *Server, id int64) string {
-	settings, _, err := s.st.EffectiveServerSettings(context.Background(), id)
-	if err != nil || settings.XrayVersion == nil {
-		return ""
-	}
-	return *settings.XrayVersion
-}
-
-// customServerSettings 读取服务器覆盖（读失败或无有效覆盖字段时按无覆盖处理，不阻断列表）。
-// 墓碑（清除后 custom 非 nil 但 XrayVersion 为 nil）同样归入 nil，DTO 显示跟随默认。
-func customServerSettings(s *Server, id int64) *shared.ServerSettings {
-	custom, err := s.st.ServerCustomSettings(context.Background(), id)
-	if err != nil || custom == nil || custom.XrayVersion == nil {
-		return nil
-	}
-	return &shared.ServerSettings{XrayVersion: custom.XrayVersion}
-}
-
 func (s *Server) toServerDTOWithPlans(ctx context.Context, srv store.Server) (serverDTO, error) {
-	dto := s.toServerDTO(srv)
+	dto := s.toServerDTO(ctx, srv)
 	billing, err := s.st.ServerBillingMap(ctx)
 	if err != nil {
 		return dto, err
@@ -307,42 +369,71 @@ func (s *Server) toServerDTOWithPlans(ctx context.Context, srv store.Server) (se
 	return dto, nil
 }
 
-// handleListServers 处理 GET /api/servers。
+// handleListServers 处理 GET /api/server/list：一次性批量加载全部关联数据，
+// 循环内纯内存组装 DTO（不逐服务器查设置/汇率/用量）。
 func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
-	servers, err := s.st.ListServers(r.Context())
+	ctx := r.Context()
+	servers, err := s.st.ListServers(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	metrics, err := s.st.ServerMetricsMap(r.Context())
+	metrics, err := s.st.ServerMetricsMap(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	billing, err := s.st.ServerBillingMap(r.Context())
+	billing, err := s.st.ServerBillingMap(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	plans, err := s.st.ServerTrafficPlanMap(r.Context())
+	plans, err := s.st.ServerTrafficPlanMap(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	providerItems, err := s.st.ListProviders(r.Context())
+	providerItems, err := s.st.ListProviders(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	providers := providerMap(providerItems)
-	banWatches, err := s.st.ServerBanWatchMap(r.Context())
+	banWatches, err := s.st.ServerBanWatchMap(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	preload := s.loadServerDTOPreload(ctx)
+	loc := s.inspectionLocation(ctx)
+	today := time.Now().In(loc)
+	var daily map[int64]map[string]store.NetworkUsageTotals
+	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
+		daily, err = s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02"))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	planUsages := computeTrafficUsageBatch(plans, daily, loc, today)
+	hasEnabledBilling := false
+	for _, b := range billing {
+		if b.Enabled {
+			hasEnabledBilling = true
+			break
+		}
+	}
+	snapshot := &serverListSnapshot{
+		preload: preload, billing: billing, plans: plans, planUsages: planUsages, providers: providers,
+		reportingCurrency: s.getSetting(ctx, store.SettingReportingCurrency),
+	}
+	if hasEnabledBilling {
+		snapshot.rates, snapshot.ratesErr = s.st.ExchangeRates(ctx)
+		snapshot.customRates, snapshot.customRatesErr = s.st.ListCustomExchangeRates(ctx)
+	}
 	out := make([]serverDTO, 0, len(servers))
 	for _, srv := range servers {
-		dto := s.toServerDTO(srv)
+		dto := s.toServerDTOWithPreload(srv, preload)
 		if m, ok := metrics[srv.ID]; ok {
 			value := toMetricsDTO(m)
 			dto.Metrics = &value
@@ -350,7 +441,7 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		if watch, ok := banWatches[srv.ID]; ok {
 			dto.BanWatch = &serverBanWatchDTO{State: watch.State, LossStreak: watch.LossStreak, BannedAt: watch.BannedAt}
 		}
-		if err := s.enrichServerBilling(r.Context(), &dto, billing, plans, providers); err != nil {
+		if err := s.enrichServerBillingFromSnapshot(&dto, snapshot); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -610,7 +701,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"server":           createdDTO,
 		"bootstrap_token":  bootstrap,
-		"install_command":  s.installCommand(base, bootstrap, effectiveXrayVersion(s, srv.ID)),
+		"install_command":  s.installCommand(base, bootstrap, createdDTO.EffectiveXrayVersion),
 		"install_insecure": installInsecure(base),
 	})
 }
@@ -683,7 +774,7 @@ func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server":           rotatedDTO,
 		"bootstrap_token":  bootstrap,
-		"install_command":  s.installCommand(base, bootstrap, effectiveXrayVersion(s, srv.ID)),
+		"install_command":  s.installCommand(base, bootstrap, rotatedDTO.EffectiveXrayVersion),
 		"install_insecure": installInsecure(base),
 	})
 }
@@ -796,7 +887,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	beforeSrv := *srv
-	beforeDTO := s.toServerDTO(*srv)
+	beforeDTO := s.toServerDTO(r.Context(), *srv)
 	alias := srv.Alias
 	if req.Alias != nil {
 		alias = strings.TrimSpace(*req.Alias)
@@ -1113,7 +1204,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	if bootstrapToken != "" {
 		base := s.panelBase(r)
 		resp.BootstrapToken = bootstrapToken
-		resp.InstallCommand = s.installCommand(base, bootstrapToken, effectiveXrayVersion(s, srv.ID))
+		resp.InstallCommand = s.installCommand(base, bootstrapToken, afterDTO.EffectiveXrayVersion)
 		resp.InstallInsecure = installInsecure(base)
 	}
 	writeJSON(w, http.StatusOK, resp)

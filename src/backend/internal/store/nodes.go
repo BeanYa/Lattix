@@ -58,7 +58,7 @@ func scanNode(row interface{ Scan(...any) error }) (*Node, error) {
 
 // InsertNode 插入一个节点（pending），port 为 nil 表示 Agent 自动挑选空闲端口（§7）。
 func (s *Store) InsertNode(ctx context.Context, name string, serverID int64, protocol string, port *int, template json.RawMessage) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`INSERT INTO nodes (name, server_id, protocol, port, config_template) VALUES (?, ?, ?, ?, ?)`,
 		name, serverID, protocol, port, string(template))
 	if err != nil {
@@ -69,7 +69,7 @@ func (s *Store) InsertNode(ctx context.Context, name string, serverID int64, pro
 
 // ListNodes 列出全部节点（联表带服务器别名，按 id 升序）。
 func (s *Store) ListNodes(ctx context.Context) ([]Node, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+nodeCols+` FROM nodes n JOIN servers s ON s.id = n.server_id ORDER BY n.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
@@ -88,7 +88,7 @@ func (s *Store) ListNodes(ctx context.Context) ([]Node, error) {
 
 // NodeByID 按 id 查找节点。
 func (s *Store) NodeByID(ctx context.Context, id int64) (*Node, error) {
-	n, err := scanNode(s.db.QueryRowContext(ctx,
+	n, err := scanNode(s.conn.QueryRowContext(ctx,
 		`SELECT `+nodeCols+` FROM nodes n JOIN servers s ON s.id = n.server_id WHERE n.id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -102,7 +102,7 @@ func (s *Store) NodeByID(ctx context.Context, id int64) (*Node, error) {
 // SetNodeApplying 节点进入 applying（apply_node 已下发）。
 // pending/failed/active 可转入：active 为管理员修复（repair）重放生效配置（§17）。
 func (s *Store) SetNodeApplying(ctx context.Context, id int64) error {
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`UPDATE nodes SET status = ?, error = NULL WHERE id = ? AND status IN (?, ?, ?)`,
 		NodeStatusApplying, id, NodeStatusPending, NodeStatusFailed, NodeStatusActive)
 	if err != nil {
@@ -119,7 +119,7 @@ func (s *Store) SetNodeApplying(ctx context.Context, id int64) error {
 // SetNodeActive 节点生效，记录 Agent 上报的实际生效值（§7）。
 // 仅 pending/applying 可转入；终态回执（重复 ack/死信后迟到回执）不得翻写。
 func (s *Store) SetNodeActive(ctx context.Context, id int64, realized json.RawMessage) error {
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`UPDATE nodes SET status = ?, realized_config = ?, error = NULL
 		 WHERE id = ? AND status IN (?, ?)`,
 		NodeStatusActive, string(realized), id, NodeStatusPending, NodeStatusApplying)
@@ -137,7 +137,7 @@ func (s *Store) SetNodeActive(ctx context.Context, id int64, realized json.RawMe
 // SetNodeFailed 节点失败，携带错误详情（面板提供重试按钮，§6）。
 // 仅 pending/applying/active 可转入（active 失败保留重试入口；测试夹具亦依赖）。
 func (s *Store) SetNodeFailed(ctx context.Context, id int64, errMsg string) error {
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`UPDATE nodes SET status = ?, error = ? WHERE id = ? AND status IN (?, ?, ?)`,
 		NodeStatusFailed, errMsg, id, NodeStatusPending, NodeStatusApplying, NodeStatusActive)
 	if err != nil {
@@ -153,7 +153,7 @@ func (s *Store) SetNodeFailed(ctx context.Context, id int64, errMsg string) erro
 
 // DeleteNode 删除一个节点（remove_node 已由面板先行下发，§5）；同时清理用户关联（§16）。
 func (s *Store) DeleteNode(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}

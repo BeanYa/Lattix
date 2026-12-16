@@ -27,7 +27,7 @@ type CustomExchangeRate struct {
 }
 
 func (s *Store) ReplaceExchangeRates(ctx context.Context, rates []ExchangeRate) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -40,11 +40,25 @@ func (s *Store) ReplaceExchangeRates(ctx context.Context, rates []ExchangeRate) 
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.caches.exchangeMu.Lock()
+	s.caches.exchangeValid = false
+	s.caches.exchange = nil
+	s.caches.exchangeMu.Unlock()
+	return nil
 }
 
 func (s *Store) ExchangeRates(ctx context.Context) ([]ExchangeRate, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT base_currency, quote_currency, rate, rate_date, source, fetched_at FROM exchange_rates ORDER BY base_currency, quote_currency`)
+	s.caches.exchangeMu.RLock()
+	if s.caches.exchangeValid {
+		out := append([]ExchangeRate(nil), s.caches.exchange...)
+		s.caches.exchangeMu.RUnlock()
+		return out, nil
+	}
+	s.caches.exchangeMu.RUnlock()
+	rows, err := s.conn.QueryContext(ctx, `SELECT base_currency, quote_currency, rate, rate_date, source, fetched_at FROM exchange_rates ORDER BY base_currency, quote_currency`)
 	if err != nil {
 		return nil, err
 	}
@@ -57,12 +71,19 @@ func (s *Store) ExchangeRates(ctx context.Context) ([]ExchangeRate, error) {
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.caches.exchangeMu.Lock()
+	s.caches.exchange = append([]ExchangeRate(nil), out...)
+	s.caches.exchangeValid = true
+	s.caches.exchangeMu.Unlock()
+	return out, nil
 }
 
 func (s *Store) LatestExchangeFetch(ctx context.Context) (time.Time, error) {
 	var value sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT MAX(fetched_at) FROM exchange_rates`).Scan(&value)
+	err := s.conn.QueryRowContext(ctx, `SELECT MAX(fetched_at) FROM exchange_rates`).Scan(&value)
 	if err != nil || !value.Valid {
 		return time.Time{}, err
 	}
@@ -70,7 +91,14 @@ func (s *Store) LatestExchangeFetch(ctx context.Context) (time.Time, error) {
 }
 
 func (s *Store) ListCustomExchangeRates(ctx context.Context) ([]CustomExchangeRate, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, source_currency, source_amount, target_currency, target_amount, enabled, updated_at FROM custom_exchange_rates ORDER BY id`)
+	s.caches.customExchangeMu.RLock()
+	if s.caches.customExchangeValid {
+		out := append([]CustomExchangeRate(nil), s.caches.customExchange...)
+		s.caches.customExchangeMu.RUnlock()
+		return out, nil
+	}
+	s.caches.customExchangeMu.RUnlock()
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, source_currency, source_amount, target_currency, target_amount, enabled, updated_at FROM custom_exchange_rates ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -83,11 +111,18 @@ func (s *Store) ListCustomExchangeRates(ctx context.Context) ([]CustomExchangeRa
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.caches.customExchangeMu.Lock()
+	s.caches.customExchange = append([]CustomExchangeRate(nil), out...)
+	s.caches.customExchangeValid = true
+	s.caches.customExchangeMu.Unlock()
+	return out, nil
 }
 
 func (s *Store) UpsertCustomExchangeRate(ctx context.Context, r CustomExchangeRate) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -121,10 +156,24 @@ func (s *Store) UpsertCustomExchangeRate(ctx context.Context, r CustomExchangeRa
 			return 0, ErrNotFound
 		}
 	}
-	return r.ID, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.caches.customExchangeMu.Lock()
+	s.caches.customExchangeValid = false
+	s.caches.customExchange = nil
+	s.caches.customExchangeMu.Unlock()
+	return r.ID, nil
 }
 
 func (s *Store) DeleteCustomExchangeRate(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM custom_exchange_rates WHERE id = ?`, id)
-	return err
+	_, err := s.conn.ExecContext(ctx, `DELETE FROM custom_exchange_rates WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	s.caches.customExchangeMu.Lock()
+	s.caches.customExchangeValid = false
+	s.caches.customExchange = nil
+	s.caches.customExchangeMu.Unlock()
+	return nil
 }

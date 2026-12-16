@@ -92,7 +92,7 @@ func (s *Store) InsertUserFull(ctx context.Context, u User) (int64, error) {
 		t := now.Unix()
 		started = &t
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`INSERT INTO users (name, uuid, sub_token, expires_at, effective_at, started_at, is_trial, quota_exhausted)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
 		u.Name, u.UUID, u.SubToken, exp, eff, started, isTrial)
@@ -134,7 +134,7 @@ const userCols = `id, name, uuid, sub_token, expires_at, expired, disabled, effe
 
 // ListUsers 列出全部用户（按 id 升序）。
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+userCols+` FROM users ORDER BY id`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT `+userCols+` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
 	}
@@ -152,7 +152,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 
 // UserByID 按 id 查找用户。
 func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
-	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE id = ?`, id))
+	u, err := scanUser(s.conn.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -164,7 +164,7 @@ func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
 
 // UserBySubToken 按 sub_token 查找用户（订阅端点，§9）。
 func (s *Store) UserBySubToken(ctx context.Context, subToken string) (*User, error) {
-	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE sub_token = ?`, subToken))
+	u, err := scanUser(s.conn.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE sub_token = ?`, subToken))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -176,7 +176,7 @@ func (s *Store) UserBySubToken(ctx context.Context, subToken string) (*User, err
 
 // DeleteUser 删除一个用户（含其节点关联，§16）。
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -207,7 +207,7 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 // ListExpiryDue 返回已到期的普通用户（expired=0，且非试用；§9 sweeper 扫描）。
 // 试用用户到期走自动删除（ListTrialExpiryDue），不进入停权路径。
 func (s *Store) ListExpiryDue(ctx context.Context, now time.Time) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+userCols+` FROM users
 		 WHERE expired = 0 AND is_trial = 0 AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY id`, now.Unix())
 	if err != nil {
@@ -229,7 +229,7 @@ func (s *Store) ListExpiryDue(ctx context.Context, now time.Time) ([]User, error
 // 到期即自动删除，因此在扫描时不做 expired 过滤；调用方仍需重读用户，避免与
 // 管理员延长有效期/重新激活并发时误删。
 func (s *Store) ListTrialExpiryDue(ctx context.Context, now time.Time) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+userCols+` FROM users
 		 WHERE is_trial = 1 AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY id`, now.Unix())
 	if err != nil {
@@ -251,7 +251,7 @@ func (s *Store) ListTrialExpiryDue(ctx context.Context, now time.Time) ([]User, 
 // 不按 expired/disabled 过滤：激活标记记录的是"生效时刻已越过"这一事实，
 // 是否扇出 add_user 由调用方按有效停权态决定。
 func (s *Store) ListActivationDue(ctx context.Context, now time.Time) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+userCols+` FROM users
 		 WHERE started_at IS NULL AND effective_at IS NOT NULL AND effective_at <= ? ORDER BY id`, now.Unix())
 	if err != nil {
@@ -271,7 +271,7 @@ func (s *Store) ListActivationDue(ctx context.Context, now time.Time) ([]User, e
 
 // MarkUserStarted 置位激活标记（幂等：仅在 started_at 为空时写入）。
 func (s *Store) MarkUserStarted(ctx context.Context, id int64, now time.Time) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE users SET started_at = ? WHERE id = ? AND started_at IS NULL`, now.Unix(), id)
 	if err != nil {
 		return fmt.Errorf("mark user started: %w", err)
@@ -290,7 +290,7 @@ func (s *Store) SetUserExpired(ctx context.Context, id int64, expired bool) erro
 	if expired {
 		v = 1
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET expired = ? WHERE id = ?`, v, id)
+	res, err := s.conn.ExecContext(ctx, `UPDATE users SET expired = ? WHERE id = ?`, v, id)
 	if err != nil {
 		return fmt.Errorf("set user expired: %w", err)
 	}
@@ -306,7 +306,7 @@ func (s *Store) SetUserQuotaExhausted(ctx context.Context, id int64, exhausted b
 	if exhausted {
 		v = 1
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET quota_exhausted = ? WHERE id = ?`, v, id)
+	res, err := s.conn.ExecContext(ctx, `UPDATE users SET quota_exhausted = ? WHERE id = ?`, v, id)
 	if err != nil {
 		return fmt.Errorf("set user quota exhausted: %w", err)
 	}
@@ -322,7 +322,7 @@ func (s *Store) SetUserDisabled(ctx context.Context, id int64, disabled bool) er
 	if disabled {
 		v = 1
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET disabled = ? WHERE id = ?`, v, id)
+	res, err := s.conn.ExecContext(ctx, `UPDATE users SET disabled = ? WHERE id = ?`, v, id)
 	if err != nil {
 		return fmt.Errorf("set user disabled: %w", err)
 	}
@@ -355,7 +355,7 @@ func (s *Store) SetUserExpiry(ctx context.Context, id int64, expiresAt *time.Tim
 			clearQuota = 1
 		}
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE users SET expires_at = ?,
 			expired = CASE WHEN ? = 1 THEN 0 ELSE expired END,
 			quota_exhausted = CASE WHEN ? = 1 THEN 0 ELSE quota_exhausted END
@@ -391,7 +391,7 @@ func (s *Store) SetUserEffective(ctx context.Context, id int64, effectiveAt *tim
 		t := now.Unix()
 		started = &t
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE users SET effective_at = ?, started_at = ? WHERE id = ?`, eff, started, id)
 	if err != nil {
 		return fmt.Errorf("set user effective: %w", err)
@@ -414,7 +414,7 @@ type UserSubSettings struct {
 
 // SetUserSubSettings 更新用户级订阅设置。
 func (s *Store) SetUserSubSettings(ctx context.Context, id int64, settings UserSubSettings) error {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.conn.ExecContext(ctx,
 		`UPDATE users SET traffic_limit = ?, traffic_reset_day = ?, sub_title = ?, sub_announcement = ?, plan_name = ?, app_url = ? WHERE id = ?`,
 		settings.TrafficLimit, settings.ResetDay, settings.SubTitle, settings.SubAnnouncement, settings.PlanName, settings.AppURL, id)
 	if err != nil {
@@ -428,7 +428,7 @@ func (s *Store) SetUserSubSettings(ctx context.Context, id int64, settings UserS
 
 // SetUserSubToken 更换用户的订阅 token（§8）。
 func (s *Store) SetUserSubToken(ctx context.Context, id int64, token string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET sub_token = ? WHERE id = ?`, token, id)
+	res, err := s.conn.ExecContext(ctx, `UPDATE users SET sub_token = ? WHERE id = ?`, token, id)
 	if err != nil {
 		return fmt.Errorf("set user sub token: %w", err)
 	}
@@ -440,7 +440,7 @@ func (s *Store) SetUserSubToken(ctx context.Context, id int64, token string) err
 
 // UserNodeIDs 返回用户分配到的节点 id 列表（§16）。
 func (s *Store) UserNodeIDs(ctx context.Context, userID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT node_id FROM user_nodes WHERE user_id = ? ORDER BY node_id`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list user nodes: %w", err)
@@ -479,7 +479,7 @@ func (s *Store) SetUserNodes(ctx context.Context, userID int64, nodeIDs []int64)
 			added = append(added, id)
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -504,7 +504,7 @@ func (s *Store) SetUserNodes(ctx context.Context, userID int64, nodeIDs []int64)
 // 或尚未生效（effective_at 在未来，§9）的用户不下发：恢复时由相应标记的解除路径
 // 扇出 add_user 补回。
 func (s *Store) NodeUserUUIDs(ctx context.Context, nodeID int64, now time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT u.uuid FROM user_nodes un JOIN users u ON u.id = un.user_id
 		 WHERE un.node_id = ? AND u.expired = 0 AND u.disabled = 0 AND u.quota_exhausted = 0
 		   AND (u.effective_at IS NULL OR u.effective_at <= ?) ORDER BY u.id`,

@@ -98,6 +98,8 @@ func (s *Server) activeUserBySubToken(w http.ResponseWriter, r *http.Request) (*
 }
 
 func (s *Server) HandleSubVisibility(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	user, ok := s.activeUserBySubToken(w, r)
 	if !ok {
@@ -112,6 +114,8 @@ func (s *Server) HandleSubVisibility(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) HandleSubUpdateVisibility(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	user, ok := s.activeUserBySubToken(w, r)
 	if !ok {
@@ -133,6 +137,8 @@ func (s *Server) HandleSubUpdateVisibility(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) HandleSubPublicationJobs(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	user, ok := s.activeUserBySubToken(w, r)
 	if !ok {

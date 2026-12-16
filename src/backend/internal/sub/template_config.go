@@ -329,6 +329,8 @@ func selectTemplatePolicyGroups(policy portablePolicy, templateID, categoriesJSO
 
 // HandleSubTemplateConfig 处理 GET /api/sub/{token}/template-config（仅凭 token 鉴权）。
 func (s *Server) HandleSubTemplateConfig(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	user, ok := s.userBySubToken(w, r)
 	if !ok {
@@ -362,6 +364,8 @@ func writeSubError(w http.ResponseWriter, status int, message string) {
 // 用户在订阅页保存自己的模板配置（写入用户级，优先于面板级与默认级），
 // 保存后立即排队重生成订阅快照。面板侧各级配置不受影响。
 func (s *Server) HandleSubUpdateTemplateConfig(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	user, ok := s.activeUserBySubToken(w, r)
 	if !ok {
@@ -414,6 +418,8 @@ func (s *Server) HandleSubUpdateTemplateConfig(w http.ResponseWriter, r *http.Re
 // 用户清除自己的用户级配置（清除与修改只发生在订阅页，面板侧只读），
 // 回落到面板级 → 默认级；清除后立即重生成订阅快照。
 func (s *Server) HandleSubResetTemplateConfig(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	user, ok := s.activeUserBySubToken(w, r)
 	if !ok {

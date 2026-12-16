@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +69,19 @@ CREATE TABLE IF NOT EXISTS runtime_state (
 
 const runMarkerKey = "active_run"
 
+// operationTimestampLayout 使用定宽纳秒 RFC3339：ts 列按字符串排序/trim，变宽
+// RFC3339Nano 会因尾部零省略导致字典序与时间序不一致（.48823Z > .488239Z）。
+const operationTimestampLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
+// OperationStore 异步批量写盘参数：有界队列 + 批量事务 + 低频 trim。
+const (
+	operationQueueLimit    = 4096
+	operationBatchSize     = 256
+	operationCoalesceDelay = 2 * time.Millisecond
+	operationTrimEvery     = 128
+	operationTrimInterval  = 5 * time.Second
+)
+
 type OperationEntry struct {
 	ID        int64
 	EventID   string
@@ -111,14 +125,28 @@ type OperationStore struct {
 	db *sql.DB
 
 	mu         sync.Mutex
+	cond       *sync.Cond
 	maxEntries int
+	queue      []OperationEntry
+	enqueued   uint64
+	applied    uint64
+	closed     bool
+	closeOnce  sync.Once
+	closeErr   error
+	done       chan struct{}
+
+	// dbMu 串行化所有数据库写入（批量刷盘与 Clear/StartRun/StopRun 等直写路径）。
+	dbMu             sync.Mutex
+	recordsSinceTrim int
+	lastTrim         time.Time
 }
 
 func OpenOperationStore(path string, maxEntries int) (*OperationStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create operation log directory: %w", err)
 	}
-	dsn := path + "?_pragma=busy_timeout(2000)"
+	// WAL + synchronous=NORMAL：异步批量刷盘下避免每次事务 fsync 停顿。
+	dsn := path + "?_pragma=busy_timeout(2000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open operation log: %w", err)
@@ -128,16 +156,35 @@ func OpenOperationStore(path string, maxEntries int) (*OperationStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("init operation log: %w", err)
 	}
-	s := &OperationStore{db: db, maxEntries: normalizeOperationLimit(maxEntries)}
-	if err := s.trim(context.Background()); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		log.Printf("logging: enable operation log WAL failed: %v", err)
+	}
+	s := &OperationStore{
+		db: db, maxEntries: normalizeOperationLimit(maxEntries),
+		done: make(chan struct{}), lastTrim: time.Now(),
+	}
+	s.cond = sync.NewCond(&s.mu)
+	if err := trimOperation(context.Background(), db, s.maxEntries); err != nil {
 		db.Close()
 		return nil, err
 	}
+	go s.writerLoop()
 	return s, nil
 }
 
 func (s *OperationStore) Close() error {
-	return s.db.Close()
+	s.closeOnce.Do(func() {
+		s.flush(context.Background(), true)
+		s.mu.Lock()
+		s.closed = true
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		<-s.done
+		s.dbMu.Lock()
+		s.closeErr = s.db.Close()
+		s.dbMu.Unlock()
+	})
+	return s.closeErr
 }
 
 func (s *OperationStore) Record(ctx context.Context, event OperationEvent) error {
@@ -162,22 +209,149 @@ func (s *OperationStore) Record(ctx context.Context, event OperationEvent) error
 	if entry.Severity == "" {
 		entry.Severity = SeverityInfo
 	}
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	for len(s.queue) >= operationQueueLimit && !s.closed {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		s.cond.Wait()
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("operation log is closed")
+	}
+	s.queue = append(s.queue, entry)
+	s.enqueued++
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	return nil
+}
+
+// writerLoop 在单独协程消费队列：累积短时间突发请求后批量写入单个事务。
+func (s *OperationStore) writerLoop() {
+	defer close(s.done)
+	for {
+		s.mu.Lock()
+		for len(s.queue) == 0 && !s.closed {
+			s.cond.Wait()
+		}
+		if len(s.queue) == 0 && s.closed {
+			s.mu.Unlock()
+			return
+		}
+		batch := s.queue
+		s.queue = nil
+		closed := s.closed
+		s.cond.Broadcast()
+		s.mu.Unlock()
+
+		if !closed && len(batch) < operationBatchSize {
+			time.Sleep(operationCoalesceDelay)
+			s.mu.Lock()
+			if len(s.queue) > 0 {
+				batch = append(batch, s.queue...)
+				s.queue = nil
+				s.cond.Broadcast()
+			}
+			s.mu.Unlock()
+		}
+		if err := s.writeBatch(&batch, false); err != nil {
+			log.Printf("logging: flush operation log batch: %v", err)
+		}
+		s.mu.Lock()
+		s.applied += uint64(len(batch))
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	}
+}
+
+func (s *OperationStore) writeBatch(entries *[]OperationEntry, forceTrim bool) error {
+	if entries == nil || len(*entries) == 0 {
+		if forceTrim {
+			return s.trimNow(context.Background())
+		}
+		return nil
+	}
+	s.mu.Lock()
+	maxEntries := s.maxEntries
+	s.mu.Unlock()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin operation log write: %w", err)
+		return fmt.Errorf("begin operation log batch: %w", err)
 	}
 	defer tx.Rollback()
-	if err := insertOperation(ctx, tx, entry); err != nil {
-		return err
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO operation_log (
+			event_id, ts, severity, category, action, server_id, node_id,
+			detail, operator, ip, request_id, trace_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return fmt.Errorf("prepare operation log insert: %w", err)
 	}
-	if err := trimOperation(ctx, tx, s.maxEntries); err != nil {
-		return err
+	for _, entry := range *entries {
+		if _, err := stmt.ExecContext(ctx, entry.EventID, entry.Timestamp.UTC().Format(operationTimestampLayout),
+			entry.Severity, entry.Category, entry.Action, entry.ServerID, entry.NodeID,
+			entry.Detail, entry.Operator, entry.IP, entry.RequestID, entry.TraceID); err != nil {
+			stmt.Close()
+			return fmt.Errorf("insert operation log: %w", err)
+		}
+	}
+	stmt.Close()
+	s.recordsSinceTrim += len(*entries)
+	trim := forceTrim || s.recordsSinceTrim >= operationTrimEvery || time.Since(s.lastTrim) >= operationTrimInterval
+	if trim {
+		if err := trimOperation(ctx, tx, maxEntries); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit operation log write: %w", err)
+		return fmt.Errorf("commit operation log batch: %w", err)
+	}
+	if trim {
+		s.recordsSinceTrim = 0
+		s.lastTrim = time.Now()
+	}
+	return nil
+}
+
+func (s *OperationStore) trimNow(ctx context.Context) error {
+	maxEntries := s.MaxEntries()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	if err := trimOperation(ctx, s.db, maxEntries); err != nil {
+		return err
+	}
+	return nil
+}
+
+// flush 等待调用时刻之前入队的全部记录落盘；forceTrim 额外执行一次保留条数裁剪
+// （供 List/Close 等需要读一致的路径使用，避免高频 Record 逐条 trim）。
+func (s *OperationStore) flush(ctx context.Context, forceTrim bool) error {
+	s.mu.Lock()
+	target := s.enqueued
+	s.mu.Unlock()
+	for {
+		s.mu.Lock()
+		applied := s.applied
+		closed := s.closed
+		s.mu.Unlock()
+		if applied >= target || closed {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if forceTrim {
+		return s.trimNow(ctx)
 	}
 	return nil
 }
@@ -188,6 +362,9 @@ func (s *OperationStore) List(ctx context.Context, filter OperationFilter, limit
 	}
 	if offset < 0 {
 		offset = 0
+	}
+	if err := s.flush(ctx, true); err != nil {
+		return nil, 0, err
 	}
 	where, args := operationWhere(filter)
 	var total int
@@ -245,8 +422,11 @@ func (s *OperationStore) Clear(ctx context.Context, actor OperationEvent) error 
 		RequestID: actor.RequestID,
 		TraceID:   actor.TraceID,
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.flush(ctx, false); err != nil {
+		return err
+	}
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin clearing operation log: %w", err)
@@ -263,9 +443,12 @@ func (s *OperationStore) Clear(ctx context.Context, actor OperationEvent) error 
 
 func (s *OperationStore) SetMaxEntries(ctx context.Context, maxEntries int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.maxEntries = normalizeOperationLimit(maxEntries)
-	return trimOperation(ctx, s.db, s.maxEntries)
+	s.mu.Unlock()
+	if err := s.flush(ctx, false); err != nil {
+		return err
+	}
+	return s.trimNow(ctx)
 }
 
 func (s *OperationStore) MaxEntries() int {
@@ -275,8 +458,12 @@ func (s *OperationStore) MaxEntries() int {
 }
 
 func (s *OperationStore) StartRun(ctx context.Context, version string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.flush(ctx, false); err != nil {
+		return err
+	}
+	maxEntries := s.MaxEntries()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin panel start log: %w", err)
@@ -318,15 +505,19 @@ func (s *OperationStore) StartRun(ctx context.Context, version string) error {
 	}); err != nil {
 		return err
 	}
-	if err := trimOperation(ctx, tx, s.maxEntries); err != nil {
+	if err := trimOperation(ctx, tx, maxEntries); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func (s *OperationStore) StopRun(ctx context.Context, reason string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.flush(ctx, false); err != nil {
+		return err
+	}
+	maxEntries := s.MaxEntries()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin panel stop log: %w", err)
@@ -346,7 +537,7 @@ func (s *OperationStore) StopRun(ctx context.Context, reason string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_state WHERE key = ?`, runMarkerKey); err != nil {
 		return fmt.Errorf("clear panel run marker: %w", err)
 	}
-	if err := trimOperation(ctx, tx, s.maxEntries); err != nil {
+	if err := trimOperation(ctx, tx, maxEntries); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -360,19 +551,13 @@ func insertOperation(ctx context.Context, exec interface {
 			event_id, ts, severity, category, action, server_id, node_id,
 			detail, operator, ip, request_id, trace_id
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.EventID, entry.Timestamp.Format(time.RFC3339Nano), entry.Severity,
+		entry.EventID, entry.Timestamp.UTC().Format(operationTimestampLayout), entry.Severity,
 		entry.Category, entry.Action, entry.ServerID, entry.NodeID, entry.Detail,
 		entry.Operator, entry.IP, entry.RequestID, entry.TraceID)
 	if err != nil {
 		return fmt.Errorf("insert operation log: %w", err)
 	}
 	return nil
-}
-
-func (s *OperationStore) trim(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return trimOperation(ctx, s.db, s.maxEntries)
 }
 
 func trimOperation(ctx context.Context, exec interface {

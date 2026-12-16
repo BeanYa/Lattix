@@ -30,7 +30,7 @@ type ServerLatencyRow struct {
 // SaveServerLatencyProbes 覆盖写有向对最新值并插入历史（latency.report 驱动）。
 // 仅保存已知服务器对（外键校验失败的样本跳过，不阻断整轮）。
 func (s *Store) SaveServerLatencyProbes(ctx context.Context, fromServer int64, samples []ServerLatencySample, measuredAt time.Time) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin server latency: %w", err)
 	}
@@ -60,7 +60,7 @@ func (s *Store) SaveServerLatencyProbes(ctx context.Context, fromServer int64, s
 // Agent 离线或拓扑变更后未再刷新的服务器对不再计入链路延迟）。
 func (s *Store) FreshServerLatencyProbes(ctx context.Context, maxAge time.Duration) ([]ServerLatencyRow, error) {
 	cutoff := time.Now().UTC().Add(-maxAge)
-	rows, err := s.db.QueryContext(ctx, `SELECT from_server, to_server, kind, port, latency_ms, measured_at
+	rows, err := s.conn.QueryContext(ctx, `SELECT from_server, to_server, kind, port, latency_ms, measured_at
 		FROM server_latency_probes WHERE measured_at >= ? ORDER BY from_server, to_server, kind, port`, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("fresh server latency: %w", err)
@@ -80,7 +80,7 @@ func (s *Store) FreshServerLatencyProbes(ctx context.Context, maxAge time.Durati
 // DeleteExpiredServerLatencyHistory 清理保留窗口外的历史（后台小时任务）。
 func (s *Store) DeleteExpiredServerLatencyHistory(ctx context.Context, retention time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-retention)
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`DELETE FROM server_latency_history WHERE measured_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired server latency history: %w", err)
@@ -128,7 +128,7 @@ func (s *Store) PublishedLatencyEdges(ctx context.Context) ([]ServerLatencyEdge,
 	// 仅展开仍在跑的已发布链路：invalid（如服务器删除后级联失效）、exchange_failed（类型转换失败）
 	// 与 deleted 链的 published_revision_id 作为历史保留，但其快照不再是生效拓扑——继续展开会
 	// 把失效链路当作测速目标（与订阅目录 catalogChain 口径一致）。
-	rows, err := s.db.QueryContext(ctx, `SELECT c.id, r.snapshot FROM chains c
+	rows, err := s.conn.QueryContext(ctx, `SELECT c.id, r.snapshot FROM chains c
 		JOIN chain_revisions r ON r.id=c.published_revision_id
 		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?) AND c.published_revision_id != 0
 		ORDER BY c.id`, ChainStatusInvalid, ChainStatusDeleted, ChainStatusExchangeFailed)

@@ -20,7 +20,7 @@ type TrafficHistoryRow struct {
 // ArchiveUserTraffic 将指定用户在所有节点上的当期流量归档到 traffic_history 并清零。
 // periodEnd 为归档周期的结束时间（即新周期起始）。在单个事务内完成。
 func (s *Store) ArchiveUserTraffic(ctx context.Context, userUUID string, periodEnd time.Time) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -51,7 +51,7 @@ func (s *Store) ListUserTrafficHistory(ctx context.Context, userUUID string, lim
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT id, node_id, user_uuid, up, down, period_start, period_end
 		 FROM traffic_history WHERE user_uuid = ? ORDER BY period_start DESC LIMIT ?`,
 		userUUID, limit)
@@ -75,7 +75,7 @@ func (s *Store) PruneTrafficHistory(ctx context.Context, userUUID string, keep i
 	if keep <= 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`DELETE FROM traffic_history WHERE user_uuid = ? AND id NOT IN (
 			SELECT id FROM traffic_history WHERE user_uuid = ? ORDER BY period_start DESC LIMIT ?
 		)`, userUUID, userUUID, keep)
@@ -120,7 +120,7 @@ func (s *Store) UsersDueForTrafficReset(ctx context.Context, now time.Time) ([]U
 // the latest reset boundary.
 func (s *Store) userNeedsReset(ctx context.Context, userUUID string, boundary time.Time) (bool, error) {
 	var periodStart string
-	err := s.db.QueryRowContext(ctx,
+	err := s.conn.QueryRowContext(ctx,
 		`SELECT period_start FROM traffic WHERE user_uuid = ? AND node_id = 0`, userUUID).
 		Scan(&periodStart)
 	if err != nil {

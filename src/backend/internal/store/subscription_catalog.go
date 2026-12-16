@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 	"time"
 )
@@ -26,7 +25,7 @@ const catalogChainAssignments = `
 	WHERE ` + catalogChain
 
 func (s *Store) catalogChainAssignments(ctx context.Context, predicate string, args ...any) ([]UserChainAssignment, error) {
-	rows, err := s.db.QueryContext(ctx, catalogChainAssignments+predicate+` ORDER BY c.id, u.id`, args...)
+	rows, err := s.conn.QueryContext(ctx, catalogChainAssignments+predicate+` ORDER BY c.id, u.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +61,7 @@ func (s *Store) CatalogEndpointAssignments(ctx context.Context, endpointID int64
 }
 
 func (s *Store) CatalogServiceEndpointUsers(ctx context.Context, endpointID int64, now time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT u.uuid FROM users u
+	rows, err := s.conn.QueryContext(ctx, `SELECT u.uuid FROM users u
 		WHERE `+activeCatalogUser+`
 		AND EXISTS (SELECT 1 FROM chains c WHERE `+catalogChain+` AND (
 			(c.service_endpoint_id=? AND c.endpoint_id=0)
@@ -99,19 +98,19 @@ const catalogNodePredicate = catalogChain + `
 // CatalogUserNodeIDs includes standalone assignments and ordinary chain exits.
 // Shared ingress and service endpoints use their own credential reconciliation.
 func (s *Store) CatalogUserNodeIDs(ctx context.Context, userID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT n.id FROM nodes n
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT n.id FROM nodes n
 		WHERE EXISTS (SELECT 1 FROM user_nodes a WHERE a.node_id=n.id AND a.user_id=?)
 		OR EXISTS (SELECT 1 FROM chains c WHERE `+catalogNodePredicate+`) ORDER BY n.id`, userID)
 }
 
 func (s *Store) PublishedCatalogNodeIDsForServer(ctx context.Context, serverID int64) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT n.id FROM nodes n WHERE n.server_id=? AND n.status=?
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT n.id FROM nodes n WHERE n.server_id=? AND n.status=?
 		AND EXISTS (SELECT 1 FROM chains c WHERE c.published_revision_id<>0 AND `+catalogNodePredicate+`)
 		ORDER BY n.id`, serverID, NodeStatusActive)
 }
 
 func (s *Store) CatalogNodeUserUUIDs(ctx context.Context, nodeID int64, now time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT u.uuid FROM users u
+	rows, err := s.conn.QueryContext(ctx, `SELECT u.uuid FROM users u
 		WHERE `+activeCatalogUser+`
 		AND EXISTS (SELECT 1 FROM nodes n WHERE n.id=? AND (
 			EXISTS (SELECT 1 FROM user_nodes a WHERE a.node_id=n.id AND a.user_id=u.id)
@@ -133,7 +132,7 @@ func (s *Store) CatalogNodeUserUUIDs(ctx context.Context, nodeID int64, now time
 }
 
 func (s *Store) CatalogUserIDs(ctx context.Context) ([]int64, error) {
-	return querySubscriptionUserIDs(ctx, s.db, `SELECT id FROM users ORDER BY id`)
+	return querySubscriptionUserIDs(ctx, s.conn, `SELECT id FROM users ORDER BY id`)
 }
 
 // External sources are available to every user. Legacy attachment modes retain
@@ -168,7 +167,7 @@ func (s *Store) CatalogExternalSubscriptions(ctx context.Context, userID int64) 
 
 // Freeze the credentials and traffic modes already assigned by legacy groups.
 // Catalog availability thereafter depends only on the resource itself.
-func migrateSubscriptionCatalogAccess(tx *sql.Tx) error {
+func migrateSubscriptionCatalogAccess(tx sqlTx) error {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS subscription_group_credentials (
 		user_id INTEGER NOT NULL REFERENCES users(id),
 		chain_id INTEGER NOT NULL REFERENCES chains(id),

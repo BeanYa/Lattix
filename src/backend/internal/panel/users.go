@@ -353,27 +353,190 @@ func (s *Server) validateSubscriptionProfileTemplates(ctx context.Context, profi
 	return s.st.ValidateSubscriptionProfileTemplates(ctx, profile)
 }
 
+// userListBatch 是 /api/user/list 一次性批量加载的只读数据集，循环内纯内存组装 DTO。
+type userListBatch struct {
+	base                 string
+	nodeIDs              map[int64][]int64
+	assignments          map[int64][]store.UserChainAssignment
+	effectiveAssignments map[int64][]store.UserChainAssignment
+	hidden               map[int64]map[string]bool
+	profiles             map[int64]store.SubscriptionProfile
+	profilesOK           bool
+	statuses             map[int64]store.SubscriptionSnapshotStatus
+	statusesErr          error
+	externalSources      []store.ExternalSubscription
+	externalModes        map[int64]map[int64]string
+	externalOK           bool
+	traffic              map[string]store.TrafficTotals
+	online               map[string]int
+}
+
+// toUserDTOBatch 与 toUserDTO 输出保持 100% 一致，但不执行任何逐用户 SQL。
+func (s *Server) toUserDTOBatch(u store.User, b *userListBatch) userDTO {
+	nodeIDs := b.nodeIDs[u.ID]
+	if nodeIDs == nil {
+		nodeIDs = []int64{}
+	}
+	dto := userDTO{
+		ID:                u.ID,
+		Name:              u.Name,
+		UUID:              u.UUID,
+		SubToken:          u.SubToken,
+		SubURL:            fmt.Sprintf("%s/sub/%s", b.base, u.SubToken),
+		SubLinksURL:       fmt.Sprintf("%s/sub/%s?format=links", b.base, u.SubToken),
+		NodeIDs:           nodeIDs,
+		ExpiresAt:         u.ExpiresAt,
+		Expired:           u.Expired,
+		Disabled:          u.Disabled,
+		EffectiveAt:       u.EffectiveAt,
+		IsTrial:           u.IsTrial,
+		QuotaExhausted:    u.QuotaExhausted,
+		TrafficLimit:      u.TrafficLimit,
+		TrafficResetDay:   u.TrafficResetDay,
+		SubTitle:          u.SubTitle,
+		SubAnnouncement:   u.SubAnnouncement,
+		PlanName:          u.PlanName,
+		AppURL:            u.AppURL,
+		CreatedAt:         u.CreatedAt,
+		OnlineConnections: b.online[u.UUID],
+	}
+	for _, assignment := range b.assignments[u.ID] {
+		dto.ChainIDs = append(dto.ChainIDs, assignment.ChainID)
+		dto.ChainAssignments = append(dto.ChainAssignments, userChainAssignmentDTO{
+			ID: assignment.ID, ChainID: assignment.ChainID, EndpointID: assignment.EndpointID,
+			AccessUUID: assignment.AccessUUID,
+		})
+	}
+	hidden := b.hidden[u.ID]
+	for _, assignment := range b.effectiveAssignments[u.ID] {
+		if !hidden[fmt.Sprintf("chain:%d", assignment.ChainID)] {
+			dto.EffectiveChainIDs = append(dto.EffectiveChainIDs, assignment.ChainID)
+		}
+	}
+	if dto.ChainIDs == nil {
+		dto.ChainIDs = []int64{}
+	}
+	if dto.EffectiveChainIDs == nil {
+		dto.EffectiveChainIDs = []int64{}
+	}
+	if dto.ChainAssignments == nil {
+		dto.ChainAssignments = []userChainAssignmentDTO{}
+	}
+	if b.profilesOK {
+		if profile, ok := b.profiles[u.ID]; ok {
+			dto.Routing = subscriptionProfileToDTO(profile)
+		}
+	}
+	if b.statusesErr != nil {
+		dto.SubscriptionSnapshot = store.SubscriptionSnapshotStatus{
+			Status: store.SubscriptionGenerationError,
+			Error:  fmt.Sprintf("读取订阅快照状态失败：%v", b.statusesErr),
+		}
+	} else if snapshot, ok := b.statuses[u.ID]; ok {
+		dto.SubscriptionSnapshot = snapshot
+	} else {
+		dto.SubscriptionSnapshot = store.SubscriptionSnapshotStatus{
+			Status: store.SubscriptionGenerationError,
+			Error:  "读取订阅快照状态失败：snapshot status missing",
+		}
+	}
+	if b.externalOK && len(b.externalSources) > 0 {
+		modes := b.externalModes[u.ID]
+		attached := make([]store.UserExternalSubscriptionJoined, 0, len(b.externalSources))
+		for _, source := range b.externalSources {
+			mode := modes[source.ID]
+			if mode == "" {
+				mode = store.ExtSubModeNodes
+			}
+			attached = append(attached, store.UserExternalSubscriptionJoined{
+				UserID: u.ID, SubscriptionID: source.ID, Mode: mode,
+				Name: source.Name, Upload: source.Upload, Download: source.Download,
+				Total: source.Total, Expire: source.Expire, NodeCount: source.NodeCount,
+			})
+		}
+		dto.ExternalSubscriptions = make([]userExternalSubscriptionDTO, 0, len(attached))
+		panelTraffic := b.traffic[u.UUID]
+		var panelExpire *int64
+		if u.ExpiresAt != nil {
+			v := u.ExpiresAt.Unix()
+			panelExpire = &v
+		}
+		for _, sub := range attached {
+			if hidden[fmt.Sprintf("external:%d", sub.SubscriptionID)] {
+				continue
+			}
+			var remaining *int64
+			if sub.Total > 0 {
+				v := sub.Total - sub.Upload - sub.Download
+				if v < 0 {
+					v = 0
+				}
+				remaining = &v
+			}
+			dto.ExternalSubscriptions = append(dto.ExternalSubscriptions, userExternalSubscriptionDTO{
+				SubscriptionID: sub.SubscriptionID, Name: sub.Name, Mode: sub.Mode,
+				Upload: sub.Upload, Download: sub.Download, Total: sub.Total,
+				Expire: sub.Expire, Remaining: remaining, NodeCount: sub.NodeCount,
+			})
+		}
+		merged := extsub.MergeUserTraffic(time.Now(), extsub.Traffic{
+			Upload: panelTraffic.Up, Download: panelTraffic.Down,
+			Total: u.TrafficLimit, Expire: panelExpire,
+		}, attached)
+		dto.MergedTraffic = &mergedTrafficDTO{
+			Upload: merged.Upload, Download: merged.Download,
+			Total: merged.Total, Expire: merged.Expire,
+		}
+	}
+	if dto.ExternalSubscriptions == nil {
+		dto.ExternalSubscriptions = []userExternalSubscriptionDTO{}
+	}
+	return dto
+}
+
 // handleListUsers 处理 GET /api/users。
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := s.st.ListUsers(r.Context())
+	ctx := r.Context()
+	users, err := s.st.ListUsers(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	traffic, err := s.st.TrafficByUser(r.Context())
+	traffic, err := s.st.TrafficByUser(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	nodeIDs, err := s.st.UserNodeIDsMap(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	b := &userListBatch{
+		base: s.panelBase(r), nodeIDs: nodeIDs, traffic: traffic,
+	}
+	b.assignments, _ = s.st.UserChainAssignmentsAll(ctx)
+	b.effectiveAssignments, _ = s.st.CatalogUserChainAssignmentsAll(ctx)
+	b.hidden, _ = s.st.UserHiddenSubscriptionItemsAll(ctx)
+	userIDs := make([]int64, len(users))
+	userUUIDs := make([]string, len(users))
+	for i, u := range users {
+		userIDs[i] = u.ID
+		userUUIDs[i] = u.UUID
+	}
+	if profiles, profileErr := s.st.UserSubscriptionProfilesByUserIDs(ctx, userIDs); profileErr == nil {
+		b.profiles, b.profilesOK = profiles, true
+	}
+	b.statuses, b.statusesErr = s.st.SubscriptionSnapshotStatuses(ctx, userIDs)
+	sources, sourcesErr := s.st.ListExternalSubscriptions(ctx)
+	modes, modesErr := s.st.UserExternalSubscriptionModes(ctx)
+	if sourcesErr == nil && modesErr == nil {
+		b.externalSources, b.externalModes, b.externalOK = sources, modes, true
+	}
+	b.online = s.OnlineUsers().ConnectionsByUsers(userUUIDs, time.Now().UTC())
 	out := make([]userDTO, 0, len(users))
 	for _, u := range users {
-		nodeIDs, err := s.st.UserNodeIDs(r.Context(), u.ID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		dto := s.toUserDTO(r, u, nodeIDs)
-		dto.OnlineConnections = s.OnlineUsers().ConnectionsByUser(u.UUID, time.Now().UTC())
+		dto := s.toUserDTOBatch(u, b)
 		if t, ok := traffic[u.UUID]; ok {
 			dto.Traffic = &trafficDTO{Up: t.Up, Down: t.Down}
 		}

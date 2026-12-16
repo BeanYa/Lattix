@@ -181,7 +181,7 @@ type CatalogProbeRow struct {
 
 // SaveServerCatalogProbes 覆盖写目录目标最新值并插入历史（latency.report 驱动）。
 func (s *Store) SaveServerCatalogProbes(ctx context.Context, fromServer int64, samples []CatalogProbeSample, measuredAt time.Time) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin catalog probe: %w", err)
 	}
@@ -211,7 +211,7 @@ func (s *Store) SaveServerCatalogProbes(ctx context.Context, fromServer int64, s
 // agent 离线或区域切换后未再刷新的样本不再展示）。
 func (s *Store) FreshServerCatalogProbes(ctx context.Context, maxAge time.Duration) ([]CatalogProbeRow, error) {
 	cutoff := time.Now().UTC().Add(-maxAge)
-	rows, err := s.db.QueryContext(ctx, `SELECT from_server, target_key, kind, latency_ms, measured_at
+	rows, err := s.conn.QueryContext(ctx, `SELECT from_server, target_key, kind, latency_ms, measured_at
 		FROM server_catalog_probes WHERE measured_at >= ? ORDER BY from_server, target_key, kind`, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("fresh catalog probes: %w", err)
@@ -249,7 +249,7 @@ func (row CatalogProbeLossRow) LossPercent() *float64 {
 // （失败/超时样本占全部样本的比例，与 server_latency 的失败样本约定一致）。
 func (s *Store) CatalogProbeLossStats(ctx context.Context, window time.Duration) ([]CatalogProbeLossRow, error) {
 	cutoff := time.Now().UTC().Add(-window)
-	rows, err := s.db.QueryContext(ctx, `SELECT from_server, target_key,
+	rows, err := s.conn.QueryContext(ctx, `SELECT from_server, target_key,
 			COUNT(*) AS samples,
 			SUM(CASE WHEN latency_ms IS NULL THEN 1 ELSE 0 END) AS failed
 		FROM server_catalog_probe_history WHERE measured_at >= ?
@@ -282,7 +282,7 @@ type CatalogProbeSampleRow struct {
 // 供服务器卡片三网测速色块条展示多次测速结果。
 func (s *Store) RecentServerCatalogProbeSamples(ctx context.Context, window time.Duration, limit int) ([]CatalogProbeSampleRow, error) {
 	cutoff := time.Now().UTC().Add(-window)
-	rows, err := s.db.QueryContext(ctx, `SELECT from_server, target_key, latency_ms, measured_at FROM (
+	rows, err := s.conn.QueryContext(ctx, `SELECT from_server, target_key, latency_ms, measured_at FROM (
 			SELECT from_server, target_key, latency_ms, measured_at,
 				ROW_NUMBER() OVER (PARTITION BY from_server, target_key ORDER BY measured_at DESC) AS rn
 			FROM server_catalog_probe_history WHERE measured_at >= ?
@@ -306,7 +306,7 @@ func (s *Store) RecentServerCatalogProbeSamples(ctx context.Context, window time
 // 与服务器间延迟历史同窗口）。
 func (s *Store) DeleteExpiredServerCatalogProbeHistory(ctx context.Context, retention time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-retention)
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`DELETE FROM server_catalog_probe_history WHERE measured_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired catalog probe history: %w", err)

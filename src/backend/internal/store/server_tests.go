@@ -90,7 +90,7 @@ func (s *Store) enqueueServerTest(
 	if !source.Valid() {
 		source = ServerTestSourceManual
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -174,7 +174,7 @@ func (s *Store) ServerTestByServerID(ctx context.Context, serverID int64) (*Serv
 	var status, source, categoriesJSON, hashesJSON string
 	var resultJSON sql.NullString
 	var acceptedAt, startedAt, completedAt sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT server_id, task_id, generation, request_id, source, status,
+	err := s.conn.QueryRowContext(ctx, `SELECT server_id, task_id, generation, request_id, source, status,
 		categories, catalog_version, catalog_hashes, result_json, result_sha256,
 		error_code, error_message, agent_version, created_at, accepted_at, started_at,
 		completed_at, updated_at FROM server_test_tasks WHERE server_id = ?`, serverID).Scan(
@@ -301,7 +301,7 @@ func (s *Store) UpdateServerTestState(ctx context.Context, serverID int64, taskI
 	for _, from := range fromSet {
 		args = append(args, from)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE server_test_tasks SET status = ?, updated_at = CURRENT_TIMESTAMP`+timestampColumn+
+	result, err := s.conn.ExecContext(ctx, `UPDATE server_test_tasks SET status = ?, updated_at = CURRENT_TIMESTAMP`+timestampColumn+
 		` WHERE server_id = ? AND task_id = ? AND generation = ? AND status IN (`+placeholders+`)`,
 		args...)
 	if err != nil {
@@ -319,7 +319,7 @@ func (s *Store) FailServerTestCommand(ctx context.Context, serverID int64, taskI
 	for _, from := range fromSet {
 		args = append(args, from)
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE server_test_tasks SET status = ?, error_code = ?,
+	_, err := s.conn.ExecContext(ctx, `UPDATE server_test_tasks SET status = ?, error_code = ?,
 		error_message = ?, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
 		WHERE server_id = ? AND task_id = ? AND generation = ? AND status IN (`+placeholders+`)`,
 		args...)
@@ -338,7 +338,7 @@ func (s *Store) SaveServerTestResultChunk(ctx context.Context, serverID int64, p
 	if !shared.ValidMessageID(payload.TaskID) || payload.Generation < 1 || payload.Index < 0 || len(payload.Data) > 256<<10 {
 		return "", errors.New("invalid server test result chunk")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -428,7 +428,7 @@ func (s *Store) SaveServerTestResultChunk(ctx context.Context, serverID int64, p
 	return ServerTestChunkComplete, tx.Commit()
 }
 
-func finalizeServerTestResult(ctx context.Context, tx *sql.Tx, serverID int64, taskID string, generation int64) error {
+func finalizeServerTestResult(ctx context.Context, tx sqlTx, serverID int64, taskID string, generation int64) error {
 	rows, err := tx.QueryContext(ctx, `SELECT chunk_index, manifest, data FROM server_test_result_chunks
 		WHERE server_id = ? AND task_id = ? AND generation = ? ORDER BY chunk_index`, serverID, taskID, generation)
 	if err != nil {

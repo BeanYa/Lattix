@@ -81,7 +81,7 @@ func (s *Store) CreateExternalSubscription(ctx context.Context, sub ExternalSubs
 	if sub.AutoUpdate {
 		autoUpdate = 1
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO external_subscriptions
+	res, err := s.conn.ExecContext(ctx, `INSERT INTO external_subscriptions
 		(name, url, user_agent, skip_cert_verify, auto_update, update_interval_hours, format,
 		upload, download, total)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -105,7 +105,7 @@ func (s *Store) UpdateExternalSubscription(ctx context.Context, sub ExternalSubs
 	if sub.AutoUpdate {
 		autoUpdate = 1
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE external_subscriptions SET
+	res, err := s.conn.ExecContext(ctx, `UPDATE external_subscriptions SET
 		name = ?, url = ?, user_agent = ?, skip_cert_verify = ?, auto_update = ?,
 		update_interval_hours = ?, format = ?, node_count = ?, upload = ?, download = ?,
 		total = ?, expire = ?, last_sync_at = ?, last_attempt_at = ?, last_error = ?,
@@ -128,7 +128,7 @@ func (s *Store) UpdateExternalSubscription(ctx context.Context, sub ExternalSubs
 }
 
 func (s *Store) DeleteExternalSubscription(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete external subscription: %w", err)
 	}
@@ -157,7 +157,7 @@ func (s *Store) DeleteExternalSubscription(ctx context.Context, id int64) error 
 }
 
 func (s *Store) ListExternalSubscriptions(ctx context.Context) ([]ExternalSubscription, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+externalSubscriptionColumns+`
+	rows, err := s.conn.QueryContext(ctx, `SELECT `+externalSubscriptionColumns+`
 		FROM external_subscriptions ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list external subscriptions: %w", err)
@@ -175,7 +175,7 @@ func (s *Store) ListExternalSubscriptions(ctx context.Context) ([]ExternalSubscr
 }
 
 func (s *Store) ExternalSubscriptionByID(ctx context.Context, id int64) (ExternalSubscription, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+externalSubscriptionColumns+`
+	row := s.conn.QueryRowContext(ctx, `SELECT `+externalSubscriptionColumns+`
 		FROM external_subscriptions WHERE id = ?`, id)
 	sub, err := scanExternalSubscription(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -188,7 +188,7 @@ func (s *Store) ExternalSubscriptionByID(ctx context.Context, id int64) (Externa
 }
 
 func (s *Store) ExternalSubscriptionByURL(ctx context.Context, url string) (ExternalSubscription, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+externalSubscriptionColumns+`
+	row := s.conn.QueryRowContext(ctx, `SELECT `+externalSubscriptionColumns+`
 		FROM external_subscriptions WHERE url = ?`, url)
 	sub, err := scanExternalSubscription(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -201,7 +201,7 @@ func (s *Store) ExternalSubscriptionByURL(ctx context.Context, url string) (Exte
 }
 
 func (s *Store) ReplaceExternalChains(ctx context.Context, subID int64, chains []ExternalChain) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin replace external chains: %w", err)
 	}
@@ -244,7 +244,7 @@ func (s *Store) ReplaceExternalChains(ctx context.Context, subID int64, chains [
 }
 
 func (s *Store) ListExternalChains(ctx context.Context, subID int64) ([]ExternalChain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, subscription_id, name, protocol,
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, subscription_id, name, protocol,
 		server, port, config, config_sha256, created_at
 		FROM external_chains WHERE subscription_id = ? ORDER BY id`, subID)
 	if err != nil {

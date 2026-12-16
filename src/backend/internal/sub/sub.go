@@ -4,7 +4,6 @@ package sub
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -61,6 +60,10 @@ type Server struct {
 	linkData    *linkStatusData
 	linkDirty   bool
 	linkBuildMu sync.Mutex
+
+	// 已发布订阅文件 BLOB 的有界 LRU 与规则产物内容哈希缓存（热请求免读 SQLite BLOB）。
+	publishedFiles     publishedFileCache
+	ruleArtifactsCache ruleArtifactsCache
 }
 
 // SetObserver 注入旁路观察注册表（panel 初始化时调用；可多次调用，最后者生效）。
@@ -421,6 +424,8 @@ type clashConfig struct {
 // 客户端无法再经旧链接更新订阅，浏览器仍可打开状态页查看；停用（disabled）维持
 // 既有语义：订阅照常返回但节点为空。
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	user, err := s.st.UserBySubToken(r.Context(), r.PathValue("token"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -457,7 +462,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "subscription snapshot refresh failed; please retry\n", http.StatusServiceUnavailable)
 		return
 	}
-	file, err := s.st.PublishedSubscriptionFile(r.Context(), user.ID, format)
+	file, etag, err := s.loadPublishedSubscriptionFile(r.Context(), user.ID, format)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			w.Header().Set("Retry-After", "30")
@@ -470,14 +475,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", file.ContentType)
 	w.Header().Set("X-Lattix-Subscription-Revision", strconv.FormatInt(file.Revision, 10))
 	w.Header().Set("Last-Modified", file.GeneratedAt.UTC().Format(http.TimeFormat))
-	sum := sha256.Sum256(file.Content)
-	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	w.Header().Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	_, _ = w.Write(file.Content)
+}
+
+// etagMatches 解析 If-None-Match（支持 "*"、逗号分隔与弱比较 W/"..."）。
+func etagMatches(header, etag string) bool {
+	if header == "" || etag == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		if candidate == "*" {
+			return true
+		}
+		candidate = strings.TrimPrefix(candidate, "W/")
+		if candidate == etag {
+			return true
+		}
+	}
+	return false
 }
 
 // ServeRuleHTTP serves an immutable, client-native rule artifact pinned by its
 // source hash. Access is scoped by the same subscription token as the config.
 func (s *Server) ServeRuleHTTP(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	user, err := s.st.UserBySubToken(r.Context(), r.PathValue("token"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -696,10 +727,19 @@ func (s *Server) chainSubscriptionItem(ctx context.Context, chain store.Chain, a
 	if len(assignments) > 0 {
 		assignment = assignments[0]
 	}
-	chainID := chain.ID
-	revision, err := s.st.PublishedChainRevision(ctx, chainID)
+	revision, err := s.st.PublishedChainRevision(ctx, chain.ID)
 	if err != nil {
 		return nil, err
+	}
+	return s.chainSubscriptionItemWithRevision(ctx, chain, allowed, assignment, revision)
+}
+
+// chainSubscriptionItemWithRevision 复用已加载的修订快照（避免同一链重复解析）。
+func (s *Server) chainSubscriptionItemWithRevision(ctx context.Context, chain store.Chain, allowed map[int64]bool,
+	assignment store.UserChainAssignment, revision *store.ChainRevision) (*proxyItem, error) {
+	chainID := chain.ID
+	if revision == nil {
+		return nil, fmt.Errorf("链 %d 已发布修订缺失", chainID)
 	}
 	snapshot := revision.Snapshot
 	if len(snapshot.Hops) < 1 {

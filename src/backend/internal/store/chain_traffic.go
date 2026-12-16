@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -41,26 +41,143 @@ type ChainTrafficBucket struct {
 
 // externalExitOwner 是链路已发布修订中的外部直链出口（服务器 + 末位跳）。
 // 外部节点没有 Agent，其流量只能由入口 access 计数归属，写入出口服务器的
-// traffic_stats 与外部出口跳的 chain_traffic（见 attributeExternalExit）。
+// traffic_stats 与外部出口跳的 chain_traffic（见 ApplyTrafficSnapshot 内存聚合）。
 type externalExitOwner struct {
 	serverID int64
 	hopID    int64
 }
 
-// externalExitOwners 在单次遥测事务内缓存 chain_id → 外部出口，避免同一链路的
-// 多个 access 计数重复读取/解析修订快照。
-type externalExitOwners map[int64]externalExitOwner
+// chainTrafficMeta 是已发布链在一帧遥测内的只读映射元数据：链、已发布修订、
+// 末位出口跳、倍率与是否共享入口。计数器循环只做内存 map 查表，不再逐计数
+// 扫描 chains 全表并反序列化快照（旧路径 O(K×H×S)）。
+type chainTrafficMeta struct {
+	chainID     int64
+	revisionID  int64
+	exitHopID   int64
+	multiplier  int
+	sharedEntry bool
+}
 
-func (c externalExitOwners) lookup(tx *sql.Tx, chainID, revisionID int64) (externalExitOwner, error) {
-	if owner, ok := c[chainID]; ok {
-		return owner, nil
-	}
-	owner, err := publishedExternalExit(tx, chainID, revisionID)
+type publishedChainCatalog struct {
+	byServiceNode   map[[2]int64]chainTrafficMeta // {serverID, nodeID}
+	byHop           map[[2]int64]chainTrafficMeta // {serverID, hopID}
+	externalByChain map[int64]externalExitOwner
+}
+
+type accessChainOwner struct {
+	userUUID   string
+	chainID    int64
+	revisionID int64
+	multiplier int
+}
+
+type chainAccessMeta struct {
+	revisionID int64
+	multiplier int
+}
+
+// loadPublishedChainCatalog 在写事务开始前一次性加载所有未删除链的已发布修订，
+// 把快照解析一次并构建 node/hop/外部出口映射表。
+func (s *Store) loadPublishedChainCatalog(ctx context.Context) (*publishedChainCatalog, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT c.id, c.service_node_id, c.published_revision_id,
+		c.traffic_multiplier_milli, r.snapshot FROM chains c
+		JOIN chain_revisions r ON r.id=c.published_revision_id
+		WHERE c.deleted_at IS NULL ORDER BY c.id`)
 	if err != nil {
-		return externalExitOwner{}, err
+		return nil, err
 	}
-	c[chainID] = owner
-	return owner, nil
+	defer rows.Close()
+	catalog := &publishedChainCatalog{
+		byServiceNode:   make(map[[2]int64]chainTrafficMeta),
+		byHop:           make(map[[2]int64]chainTrafficMeta),
+		externalByChain: make(map[int64]externalExitOwner),
+	}
+	for rows.Next() {
+		var id, serviceNodeID, publishedID int64
+		var milli int
+		var raw string
+		if err := rows.Scan(&id, &serviceNodeID, &publishedID, &milli, &raw); err != nil {
+			return nil, err
+		}
+		var snapshot ChainRevisionSnapshot
+		if err := json.Unmarshal([]byte(raw), &snapshot); err != nil || len(snapshot.Hops) == 0 {
+			continue
+		}
+		exit := snapshot.Hops[len(snapshot.Hops)-1]
+		meta := chainTrafficMeta{
+			chainID: id, revisionID: publishedID, exitHopID: exit.HopID,
+			multiplier: milli, sharedEntry: snapshot.EndpointID != 0,
+		}
+		if serviceNodeID != 0 && snapshot.ServiceNodeID == serviceNodeID {
+			key := [2]int64{snapshot.ServiceServerID, serviceNodeID}
+			if _, exists := catalog.byServiceNode[key]; !exists {
+				catalog.byServiceNode[key] = meta
+			}
+		}
+		for _, hop := range snapshot.Hops {
+			key := [2]int64{hop.ServerID, hop.HopID}
+			if _, exists := catalog.byHop[key]; !exists {
+				catalog.byHop[key] = meta
+			}
+		}
+		if snapshot.ServiceExternal != nil {
+			catalog.externalByChain[id] = externalExitOwner{serverID: exit.ServerID, hopID: exit.HopID}
+		}
+	}
+	return catalog, rows.Err()
+}
+
+// loadFrameAccessOwners 在写事务前批量加载本服务器共享端点上的用户分配与链访问元数据，
+// 使一帧内多用户 access/group 计数不再在事务内逐条 JOIN 查询。
+func (s *Store) loadFrameAccessOwners(ctx context.Context, serverID int64, needAccess, needGroup bool) (map[int64]accessChainOwner, map[int64]chainAccessMeta, error) {
+	owners := make(map[int64]accessChainOwner)
+	groupChains := make(map[int64]chainAccessMeta)
+	if needAccess {
+		rows, err := s.conn.QueryContext(ctx, `SELECT a.id, u.uuid, c.id, c.published_revision_id, c.traffic_multiplier_milli
+			FROM user_chain_assignments a JOIN users u ON u.id=a.user_id
+			JOIN chains c ON c.id=a.chain_id JOIN shared_endpoints e ON e.id=c.endpoint_id
+			WHERE e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`, serverID)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var assignmentID int64
+			var owner accessChainOwner
+			if err := rows.Scan(&assignmentID, &owner.userUUID, &owner.chainID, &owner.revisionID, &owner.multiplier); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			owners[assignmentID] = owner
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		rows.Close()
+	}
+	if needAccess || needGroup {
+		rows, err := s.conn.QueryContext(ctx, `SELECT c.id, c.published_revision_id, c.traffic_multiplier_milli
+			FROM chains c JOIN shared_endpoints e ON e.id=c.endpoint_id
+			WHERE e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`, serverID)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var chainID int64
+			var meta chainAccessMeta
+			if err := rows.Scan(&chainID, &meta.revisionID, &meta.multiplier); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			groupChains[chainID] = meta
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		rows.Close()
+	}
+	return owners, groupChains, nil
 }
 
 func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instanceID string, counters []TrafficCounterSnapshot, sampledAt time.Time) error {
@@ -70,13 +187,120 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 	timezone, location := s.trafficLocation(ctx)
 	usageDate := sampledAt.In(location).Format("2006-01-02")
 	bucketTS := sampledAt.UTC().Truncate(time.Minute).Unix()
-	tx, err := s.db.BeginTx(ctx, nil)
+
+	needAccess, needGroup := false, false
+	for _, counter := range counters {
+		if counter.User == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(counter.User, "access:"):
+			needAccess = true
+		case strings.HasPrefix(counter.User, "group:"):
+			needGroup = true
+		}
+	}
+	catalog, err := s.loadPublishedChainCatalog(ctx)
+	if err != nil {
+		return err
+	}
+	accessOwners, groupChains, err := s.loadFrameAccessOwners(ctx, serverID, needAccess, needGroup)
+	if err != nil {
+		return err
+	}
+
+	type trafficTotalKey struct {
+		nodeID int64
+		user   string
+	}
+	type statKey struct {
+		serverID int64
+		dimType  string
+		dimID    string
+	}
+	type chainHopKey struct {
+		chainID int64
+		hopID   int64
+	}
+	type chainDailyKey struct {
+		chainID    int64
+		hopID      int64
+		revisionID int64
+	}
+	type chainDailyValue struct {
+		rawUp         int64
+		rawDown       int64
+		effectiveUp   int64
+		effectiveDown int64
+		multiplier    int
+	}
+	type cursorState struct {
+		instanceID string
+		up         int64
+		down       int64
+	}
+
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// 外部直链出口归属在同一事务内按链缓存（仅 access 计数需要）。
-	externalExits := externalExitOwners{}
+
+	cursors := make(map[string]cursorState)
+	cursorRows, err := tx.QueryContext(ctx, `SELECT counter_key, instance_id, up, down FROM traffic_cursors WHERE server_id=?`, serverID)
+	if err != nil {
+		return fmt.Errorf("read traffic cursors: %w", err)
+	}
+	for cursorRows.Next() {
+		var key, instance string
+		var up, down int64
+		if err := cursorRows.Scan(&key, &instance, &up, &down); err != nil {
+			cursorRows.Close()
+			return err
+		}
+		cursors[key] = cursorState{instanceID: instance, up: up, down: down}
+	}
+	if err := cursorRows.Err(); err != nil {
+		cursorRows.Close()
+		return err
+	}
+	cursorRows.Close()
+
+	trafficTotals := make(map[trafficTotalKey]TrafficTotals)
+	statsTotals := make(map[statKey]TrafficTotals)
+	endpointTotals := make(map[int64]TrafficTotals)
+	chainDaily := make(map[chainDailyKey]chainDailyValue)
+	chainRaws := make(map[chainHopKey]TrafficTotals)
+	touchedCursors := make(map[string]struct{})
+
+	addTraffic := func(nodeID int64, user string, up, down int64) {
+		key := trafficTotalKey{nodeID: nodeID, user: user}
+		current := trafficTotals[key]
+		current.Up += up
+		current.Down += down
+		trafficTotals[key] = current
+	}
+	addStat := func(targetServer int64, dimType, dimID string, up, down int64) {
+		key := statKey{serverID: targetServer, dimType: dimType, dimID: dimID}
+		current := statsTotals[key]
+		current.Up += up
+		current.Down += down
+		statsTotals[key] = current
+	}
+	addChain := func(chainID, hopID, revisionID int64, multiplier int, up, down int64) {
+		hopKey := chainHopKey{chainID: chainID, hopID: hopID}
+		current := chainRaws[hopKey]
+		current.Up += up
+		current.Down += down
+		chainRaws[hopKey] = current
+		dailyKey := chainDailyKey{chainID: chainID, hopID: hopID, revisionID: revisionID}
+		daily := chainDaily[dailyKey]
+		daily.rawUp += up
+		daily.rawDown += down
+		daily.multiplier = multiplier
+		chainDaily[dailyKey] = daily
+	}
+
 	for _, counter := range counters {
 		if counter.Up < 0 || counter.Down < 0 {
 			continue
@@ -85,10 +309,17 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 		if key == "" {
 			continue
 		}
-		up, down, err := trafficDelta(tx, serverID, key, instanceID, counter.Up, counter.Down)
-		if err != nil {
-			return err
+		up, down := counter.Up, counter.Down
+		if previous, ok := cursors[key]; ok && previous.instanceID == instanceID {
+			if counter.Up >= previous.up {
+				up = counter.Up - previous.up
+			}
+			if counter.Down >= previous.down {
+				down = counter.Down - previous.down
+			}
 		}
+		cursors[key] = cursorState{instanceID: instanceID, up: counter.Up, down: counter.Down}
+		touchedCursors[key] = struct{}{}
 		if up == 0 && down == 0 {
 			continue
 		}
@@ -96,88 +327,277 @@ func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instan
 			if strings.HasPrefix(counter.User, "tunnel:") {
 				continue
 			}
-			userUUID, chainID, revisionID, multiplier, access, err := accessTrafficOwner(tx, serverID, counter.User)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !access {
-				userUUID = counter.User
-			}
-			if err := addTrafficTx(tx, 0, userUUID, up, down); err != nil {
-				return err
-			}
-			if err := s.addTrafficStatTx(tx, serverID, bucketTS, usageDate, "user", userUUID, up, down); err != nil {
-				return err
-			}
-			if access {
-				if err := addChainTrafficTx(tx, chainID, 0, revisionID, multiplier, up, down, usageDate, timezone); err != nil {
-					return err
+			userUUID := counter.User
+			chainID, revisionID, multiplier := int64(0), int64(0), 0
+			access := false
+			switch {
+			case strings.HasPrefix(counter.User, "group:"):
+				rest := strings.TrimPrefix(counter.User, "group:")
+				idx := strings.LastIndex(rest, ":")
+				if idx <= 0 {
+					continue
 				}
-				// 入口 access 计数是链路权威总量；终点为外部直链时，同一份增量
-				// 归属到外部出口（服务器统计 + 外部出口跳），入口/中间跳的既有
-				// 统计不变。
-				if err := s.attributeExternalExit(tx, externalExits, chainID, revisionID,
-					bucketTS, usageDate, timezone, multiplier, up, down); err != nil {
-					return err
+				parsedChainID, parseErr := strconv.ParseInt(rest[idx+1:], 10, 64)
+				if parseErr != nil || parsedChainID <= 0 {
+					continue
+				}
+				meta, ok := groupChains[parsedChainID]
+				if !ok {
+					continue
+				}
+				userUUID = rest[:idx]
+				chainID = parsedChainID
+				revisionID = meta.revisionID
+				multiplier = meta.multiplier
+				access = true
+			case strings.HasPrefix(counter.User, "access:"):
+				assignmentID, parseErr := strconv.ParseInt(strings.TrimPrefix(counter.User, "access:"), 10, 64)
+				if parseErr != nil || assignmentID <= 0 {
+					continue
+				}
+				owner, ok := accessOwners[assignmentID]
+				if !ok {
+					continue
+				}
+				userUUID = owner.userUUID
+				chainID = owner.chainID
+				revisionID = owner.revisionID
+				multiplier = owner.multiplier
+				access = true
+			}
+			addTraffic(0, userUUID, up, down)
+			addStat(serverID, "user", userUUID, up, down)
+			if access {
+				addChain(chainID, 0, revisionID, multiplier, up, down)
+				if owner, ok := catalog.externalByChain[chainID]; ok && owner.serverID != 0 {
+					addStat(owner.serverID, trafficStatDimExternal, strconv.FormatInt(chainID, 10), up, down)
+					if owner.hopID != 0 {
+						addChain(chainID, owner.hopID, revisionID, multiplier, up, down)
+					}
 				}
 			}
 			continue
 		}
 		if counter.EndpointID != 0 {
-			if err := s.addTrafficStatTx(tx, serverID, bucketTS, usageDate, "endpoint", strconv.FormatInt(counter.EndpointID, 10), up, down); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`INSERT INTO endpoint_traffic_totals (endpoint_id, up, down, updated_at)
-				VALUES (?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(endpoint_id) DO UPDATE SET
-				up=up+excluded.up, down=down+excluded.down, updated_at=excluded.updated_at`,
-				counter.EndpointID, up, down); err != nil {
-				return err
-			}
+			addStat(serverID, "endpoint", strconv.FormatInt(counter.EndpointID, 10), up, down)
+			current := endpointTotals[counter.EndpointID]
+			current.Up += up
+			current.Down += down
+			endpointTotals[counter.EndpointID] = current
 			continue
 		}
 		if counter.NodeID != 0 {
-			if err := addTrafficTx(tx, counter.NodeID, "", up, down); err != nil {
-				return err
+			addTraffic(counter.NodeID, "", up, down)
+			addStat(serverID, "node", strconv.FormatInt(counter.NodeID, 10), up, down)
+			meta, ok := catalog.byServiceNode[[2]int64{serverID, counter.NodeID}]
+			if !ok {
+				continue
 			}
-			if err := s.addTrafficStatTx(tx, serverID, bucketTS, usageDate, "node", strconv.FormatInt(counter.NodeID, 10), up, down); err != nil {
-				return err
+			if !meta.sharedEntry {
+				addChain(meta.chainID, 0, meta.revisionID, meta.multiplier, up, down)
 			}
-			chainID, exitHopID, revisionID, multiplier, sharedEntry, err := publishedChainForCounter(tx, serverID, counter.NodeID, 0)
-			if err != nil {
-				if err == sql.ErrNoRows {
-					continue
-				}
-				return err
-			}
-			if !sharedEntry {
-				if err := addChainTrafficTx(tx, chainID, 0, revisionID, multiplier, up, down, usageDate, timezone); err != nil {
-					return err
-				}
-			}
-			if exitHopID != 0 {
-				if err := addChainTrafficTx(tx, chainID, exitHopID, revisionID, multiplier, up, down, usageDate, timezone); err != nil {
-					return err
-				}
+			if meta.exitHopID != 0 {
+				addChain(meta.chainID, meta.exitHopID, meta.revisionID, meta.multiplier, up, down)
 			}
 			continue
 		}
-		chainID, _, revisionID, multiplier, _, err := publishedChainForCounter(tx, serverID, 0, counter.HopID)
-		if err != nil {
-			if err == sql.ErrNoRows {
+		if counter.HopID != 0 {
+			meta, ok := catalog.byHop[[2]int64{serverID, counter.HopID}]
+			if !ok {
 				continue
 			}
+			addStat(serverID, "chain_hop", strconv.FormatInt(counter.HopID, 10), up, down)
+			addChain(meta.chainID, counter.HopID, meta.revisionID, meta.multiplier, up, down)
+		}
+	}
+
+	// 链路倍率折算依赖 chain_traffic_totals 的既有余数：事务内一次性加载全部余数，
+	// 按 (chain,hop,revision) 聚合后应用一次 multiplyTraffic，再批量 upsert。
+	remainders := make(map[chainHopKey][2]int64)
+	if len(chainDaily) > 0 {
+		remRows, err := tx.QueryContext(ctx, `SELECT chain_id, hop_id, remainder_up, remainder_down FROM chain_traffic_totals`)
+		if err != nil {
+			return fmt.Errorf("read chain traffic remainders: %w", err)
+		}
+		for remRows.Next() {
+			var chainID, hopID, remainderUp, remainderDown int64
+			if err := remRows.Scan(&chainID, &hopID, &remainderUp, &remainderDown); err != nil {
+				remRows.Close()
+				return err
+			}
+			remainders[chainHopKey{chainID: chainID, hopID: hopID}] = [2]int64{remainderUp, remainderDown}
+		}
+		if err := remRows.Err(); err != nil {
+			remRows.Close()
 			return err
 		}
-		if err := s.addTrafficStatTx(tx, serverID, bucketTS, usageDate, "chain_hop", strconv.FormatInt(counter.HopID, 10), up, down); err != nil {
+		remRows.Close()
+	}
+	dailyKeys := make([]chainDailyKey, 0, len(chainDaily))
+	for key := range chainDaily {
+		dailyKeys = append(dailyKeys, key)
+	}
+	sort.Slice(dailyKeys, func(i, j int) bool {
+		if dailyKeys[i].chainID != dailyKeys[j].chainID {
+			return dailyKeys[i].chainID < dailyKeys[j].chainID
+		}
+		if dailyKeys[i].hopID != dailyKeys[j].hopID {
+			return dailyKeys[i].hopID < dailyKeys[j].hopID
+		}
+		return dailyKeys[i].revisionID < dailyKeys[j].revisionID
+	})
+	type chainTotalValue struct {
+		rawUp         int64
+		rawDown       int64
+		effectiveUp   int64
+		effectiveDown int64
+		remainderUp   int64
+		remainderDown int64
+	}
+	chainTotals := make(map[chainHopKey]chainTotalValue)
+	for _, key := range dailyKeys {
+		value := chainDaily[key]
+		hopKey := chainHopKey{chainID: key.chainID, hopID: key.hopID}
+		remainder := remainders[hopKey]
+		effectiveUp, nextRemainderUp := multiplyTraffic(value.rawUp, value.multiplier, remainder[0])
+		effectiveDown, nextRemainderDown := multiplyTraffic(value.rawDown, value.multiplier, remainder[1])
+		remainders[hopKey] = [2]int64{nextRemainderUp, nextRemainderDown}
+		value.effectiveUp, value.effectiveDown = effectiveUp, effectiveDown
+		chainDaily[key] = value
+		total := chainTotals[hopKey]
+		total.rawUp += value.rawUp
+		total.rawDown += value.rawDown
+		total.effectiveUp += effectiveUp
+		total.effectiveDown += effectiveDown
+		total.remainderUp = nextRemainderUp
+		total.remainderDown = nextRemainderDown
+		chainTotals[hopKey] = total
+	}
+
+	var stmts []*sql.Stmt
+	defer func() {
+		for _, stmt := range stmts {
+			_ = stmt.Close()
+		}
+	}()
+	prepare := func(query string) (*sql.Stmt, error) {
+		stmt, err := tx.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		stmts = append(stmts, stmt)
+		return stmt, nil
+	}
+
+	if len(touchedCursors) > 0 {
+		stmt, err := prepare(`INSERT INTO traffic_cursors (server_id, counter_key, instance_id, up, down, updated_at)
+			VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(server_id, counter_key) DO UPDATE SET instance_id=excluded.instance_id,
+			up=excluded.up, down=excluded.down, updated_at=excluded.updated_at`)
+		if err != nil {
 			return err
 		}
-		if err := addChainTrafficTx(tx, chainID, counter.HopID, revisionID, multiplier, up, down, usageDate, timezone); err != nil {
+		for key := range touchedCursors {
+			state := cursors[key]
+			if _, err := stmt.ExecContext(ctx, serverID, key, state.instanceID, state.up, state.down); err != nil {
+				return fmt.Errorf("save traffic cursor: %w", err)
+			}
+		}
+	}
+	if len(trafficTotals) > 0 {
+		stmt, err := prepare(`INSERT INTO traffic (node_id, user_uuid, up, down, updated_at)
+			VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(node_id, user_uuid) DO UPDATE SET up=up+excluded.up, down=down+excluded.down,
+			updated_at=excluded.updated_at`)
+		if err != nil {
+			return err
+		}
+		for key, value := range trafficTotals {
+			if _, err := stmt.ExecContext(ctx, key.nodeID, key.user, value.Up, value.Down); err != nil {
+				return fmt.Errorf("save traffic total: %w", err)
+			}
+		}
+	}
+	if len(statsTotals) > 0 {
+		bucketStmt, err := prepare(`INSERT INTO traffic_stats_bucket (server_id, dim_type, dim_id, bucket_ts, up, down)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(server_id, dim_type, dim_id, bucket_ts) DO UPDATE SET
+			up=up+excluded.up, down=down+excluded.down`)
+		if err != nil {
+			return err
+		}
+		dailyStmt, err := prepare(`INSERT INTO traffic_stats_daily (server_id, dim_type, dim_id, usage_date, up, down)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(server_id, dim_type, dim_id, usage_date) DO UPDATE SET
+			up=up+excluded.up, down=down+excluded.down`)
+		if err != nil {
+			return err
+		}
+		for key, value := range statsTotals {
+			if _, err := bucketStmt.ExecContext(ctx, key.serverID, key.dimType, key.dimID, bucketTS, value.Up, value.Down); err != nil {
+				return fmt.Errorf("save traffic stats bucket: %w", err)
+			}
+			if _, err := dailyStmt.ExecContext(ctx, key.serverID, key.dimType, key.dimID, usageDate, value.Up, value.Down); err != nil {
+				return fmt.Errorf("save traffic stats daily: %w", err)
+			}
+		}
+	}
+	if len(endpointTotals) > 0 {
+		stmt, err := prepare(`INSERT INTO endpoint_traffic_totals (endpoint_id, up, down, updated_at)
+			VALUES (?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(endpoint_id) DO UPDATE SET
+			up=up+excluded.up, down=down+excluded.down, updated_at=excluded.updated_at`)
+		if err != nil {
+			return err
+		}
+		for endpointID, value := range endpointTotals {
+			if _, err := stmt.ExecContext(ctx, endpointID, value.Up, value.Down); err != nil {
+				return fmt.Errorf("save endpoint traffic total: %w", err)
+			}
+		}
+	}
+	if len(chainTotals) > 0 {
+		stmt, err := prepare(`INSERT INTO chain_traffic_totals
+			(chain_id, hop_id, raw_up, raw_down, effective_up, effective_down, remainder_up, remainder_down, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(chain_id, hop_id) DO UPDATE SET
+			raw_up=raw_up+excluded.raw_up, raw_down=raw_down+excluded.raw_down,
+			effective_up=effective_up+excluded.effective_up, effective_down=effective_down+excluded.effective_down,
+			remainder_up=excluded.remainder_up, remainder_down=excluded.remainder_down,
+			updated_at=excluded.updated_at`)
+		if err != nil {
+			return err
+		}
+		for key, value := range chainTotals {
+			if _, err := stmt.ExecContext(ctx, key.chainID, key.hopID, value.rawUp, value.rawDown,
+				value.effectiveUp, value.effectiveDown, value.remainderUp, value.remainderDown); err != nil {
+				return fmt.Errorf("save chain traffic total: %w", err)
+			}
+		}
+	}
+	if len(dailyKeys) > 0 {
+		stmt, err := prepare(`INSERT INTO chain_traffic_daily
+			(chain_id, hop_id, revision_id, usage_date, timezone, raw_up, raw_down, effective_up, effective_down)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chain_id, hop_id, revision_id, usage_date, timezone) DO UPDATE SET
+			raw_up=raw_up+excluded.raw_up, raw_down=raw_down+excluded.raw_down,
+			effective_up=effective_up+excluded.effective_up, effective_down=effective_down+excluded.effective_down`)
+		if err != nil {
+			return err
+		}
+		for _, key := range dailyKeys {
+			value := chainDaily[key]
+			if _, err := stmt.ExecContext(ctx, key.chainID, key.hopID, key.revisionID, usageDate, timezone,
+				value.rawUp, value.rawDown, value.effectiveUp, value.effectiveDown); err != nil {
+				return fmt.Errorf("save chain traffic daily: %w", err)
+			}
+		}
+	}
+	for _, stmt := range stmts {
+		if err := stmt.Close(); err != nil {
 			return err
 		}
 	}
+	stmts = nil
 	return tx.Commit()
 }
 
@@ -196,218 +616,12 @@ func trafficCounterKey(counter TrafficCounterSnapshot) string {
 	}
 }
 
-func trafficDelta(tx *sql.Tx, serverID int64, key, instanceID string, currentUp, currentDown int64) (int64, int64, error) {
-	var previousInstance string
-	var previousUp, previousDown int64
-	err := tx.QueryRow(`SELECT instance_id, up, down FROM traffic_cursors WHERE server_id = ? AND counter_key = ?`, serverID, key).
-		Scan(&previousInstance, &previousUp, &previousDown)
-	up, down := currentUp, currentDown
-	if err == nil && previousInstance == instanceID {
-		if currentUp >= previousUp {
-			up = currentUp - previousUp
-		}
-		if currentDown >= previousDown {
-			down = currentDown - previousDown
-		}
-	} else if err != nil && err != sql.ErrNoRows {
-		return 0, 0, fmt.Errorf("read traffic cursor: %w", err)
-	}
-	_, err = tx.Exec(`INSERT INTO traffic_cursors (server_id, counter_key, instance_id, up, down, updated_at)
-		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(server_id, counter_key) DO UPDATE SET instance_id=excluded.instance_id,
-		up=excluded.up, down=excluded.down, updated_at=excluded.updated_at`, serverID, key, instanceID, currentUp, currentDown)
-	return up, down, err
-}
-
-func addTrafficTx(tx *sql.Tx, nodeID int64, user string, up, down int64) error {
-	_, err := tx.Exec(`INSERT INTO traffic (node_id, user_uuid, up, down, updated_at)
-		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(node_id, user_uuid) DO UPDATE SET up=up+excluded.up, down=down+excluded.down,
-		updated_at=excluded.updated_at`, nodeID, user, up, down)
-	return err
-}
-
-func publishedChainForCounter(tx *sql.Tx, serverID, nodeID, hopID int64) (chainID, exitHopID, revisionID int64, multiplier int, sharedEntry bool, err error) {
-	query := `SELECT c.id, c.published_revision_id, c.traffic_multiplier_milli, r.snapshot FROM chains c
-		JOIN chain_revisions r ON r.id=c.published_revision_id
-		WHERE c.deleted_at IS NULL`
-	args := []any{}
-	if nodeID != 0 {
-		query += ` AND c.service_node_id=?`
-		args = append(args, nodeID)
-	}
-	query += ` ORDER BY c.id`
-	rows, err := tx.Query(query, args...)
-	if err != nil {
-		return 0, 0, 0, 0, false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var publishedID int64
-		var milli int
-		var raw string
-		if err := rows.Scan(&id, &publishedID, &milli, &raw); err != nil {
-			return 0, 0, 0, 0, false, err
-		}
-		var snapshot ChainRevisionSnapshot
-		if err := json.Unmarshal([]byte(raw), &snapshot); err != nil || len(snapshot.Hops) == 0 {
-			continue
-		}
-		exit := snapshot.Hops[len(snapshot.Hops)-1]
-		if nodeID != 0 && snapshot.ServiceNodeID == nodeID && snapshot.ServiceServerID == serverID {
-			return id, exit.HopID, publishedID, milli, snapshot.EndpointID != 0, nil
-		}
-		if hopID != 0 {
-			for _, hop := range snapshot.Hops {
-				if hop.HopID == hopID && hop.ServerID == serverID {
-					return id, exit.HopID, publishedID, milli, snapshot.EndpointID != 0, nil
-				}
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return 0, 0, 0, 0, false, err
-	}
-	return 0, 0, 0, 0, false, sql.ErrNoRows
-}
-
-func accessTrafficOwner(tx *sql.Tx, serverID int64, identity string) (userUUID string,
-	chainID, revisionID int64, multiplier int, access bool, err error) {
-	if strings.HasPrefix(identity, "group:") {
-		// 分组派生身份 group:<user_uuid>:<chain_id>（store.UserChainAssignment.Identity），
-		// 用户 UUID 内嵌于身份；仅校验链路归属本服务器即入账。
-		rest := strings.TrimPrefix(identity, "group:")
-		idx := strings.LastIndex(rest, ":")
-		if idx <= 0 {
-			return "", 0, 0, 0, false, sql.ErrNoRows
-		}
-		chainID, err = strconv.ParseInt(rest[idx+1:], 10, 64)
-		if err != nil || chainID <= 0 {
-			return "", 0, 0, 0, false, sql.ErrNoRows
-		}
-		err = tx.QueryRow(`SELECT c.published_revision_id, c.traffic_multiplier_milli
-			FROM chains c JOIN shared_endpoints e ON e.id=c.endpoint_id
-			WHERE c.id=? AND e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`,
-			chainID, serverID).Scan(&revisionID, &multiplier)
-		if err != nil {
-			return "", 0, 0, 0, false, err
-		}
-		return rest[:idx], chainID, revisionID, multiplier, true, nil
-	}
-	if !strings.HasPrefix(identity, "access:") {
-		return "", 0, 0, 0, false, nil
-	}
-	assignmentID, parseErr := strconv.ParseInt(strings.TrimPrefix(identity, "access:"), 10, 64)
-	if parseErr != nil || assignmentID <= 0 {
-		return "", 0, 0, 0, false, sql.ErrNoRows
-	}
-	err = tx.QueryRow(`SELECT u.uuid, c.id, c.published_revision_id, c.traffic_multiplier_milli
-		FROM user_chain_assignments a JOIN users u ON u.id=a.user_id
-		JOIN chains c ON c.id=a.chain_id JOIN shared_endpoints e ON e.id=c.endpoint_id
-		WHERE a.id=? AND e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`,
-		assignmentID, serverID).Scan(&userUUID, &chainID, &revisionID, &multiplier)
-	return userUUID, chainID, revisionID, multiplier, err == nil, err
-}
-
-// publishedExternalExit 读取链路已发布修订的外部直链出口（服务器 + 末位跳）；
-// 托管出口返回零值。快照缺失/损坏时跳过归属（与 publishedChainForCounter 一致），
-// 不让单条链的修订数据问题中断整帧遥测入账。
-func publishedExternalExit(tx *sql.Tx, chainID, revisionID int64) (externalExitOwner, error) {
-	var raw string
-	if err := tx.QueryRow(`SELECT snapshot FROM chain_revisions WHERE id=? AND chain_id=?`, revisionID, chainID).Scan(&raw); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return externalExitOwner{}, nil
-		}
-		return externalExitOwner{}, err
-	}
-	var snapshot ChainRevisionSnapshot
-	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
-		return externalExitOwner{}, nil
-	}
-	if snapshot.ServiceExternal == nil || len(snapshot.Hops) == 0 {
-		return externalExitOwner{}, nil
-	}
-	exit := snapshot.Hops[len(snapshot.Hops)-1]
-	return externalExitOwner{serverID: exit.ServerID, hopID: exit.HopID}, nil
-}
-
-// attributeExternalExit 把入口侧链路权威流量（access:* 计数）归属到外部直链出口：
-//   - traffic_stats（dim_type=external，dim_id=chain_id）记到外部服务器：外部节点
-//     没有 Agent，这是其服务器流量统计的唯一来源；记录原始字节，不乘链路倍率
-//     （与全部服务器实体维度口径一致）；
-//   - 外部出口跳的 chain_traffic 记同一份链路流量（与链路总量同倍率），链路详情
-//     逐跳流量、流量历史与重置因此覆盖外部出口；
-//   - 入口/中间跳的既有 node/hop 统计保持不变（各节点正常统计自己的消耗）。
-//
-// 托管出口不写额外行。cache 为单次遥测事务内的链路 → 外部出口缓存。
-func (s *Store) attributeExternalExit(tx *sql.Tx, cache externalExitOwners, chainID, revisionID, bucketTS int64,
-	usageDate, timezone string, multiplier int, up, down int64) error {
-	owner, err := cache.lookup(tx, chainID, revisionID)
-	if err != nil {
-		return err
-	}
-	if owner.serverID == 0 {
-		return nil
-	}
-	if err := s.addTrafficStatTx(tx, owner.serverID, bucketTS, usageDate, trafficStatDimExternal,
-		strconv.FormatInt(chainID, 10), up, down); err != nil {
-		return err
-	}
-	if owner.hopID == 0 {
-		return nil
-	}
-	return addChainTrafficTx(tx, chainID, owner.hopID, revisionID, multiplier, up, down, usageDate, timezone)
-}
-
-func addChainTrafficTx(tx *sql.Tx, chainID, hopID, revisionID int64, multiplier int, up, down int64, usageDate, timezone string) error {
-	var remainderUp, remainderDown int64
-	err := tx.QueryRow(`SELECT remainder_up, remainder_down FROM chain_traffic_totals WHERE chain_id=? AND hop_id=?`, chainID, hopID).
-		Scan(&remainderUp, &remainderDown)
-	if err != nil && err != sql.ErrNoRows {
-		return err
-	}
-	effectiveUp, nextRemainderUp := multiplyTraffic(up, multiplier, remainderUp)
-	effectiveDown, nextRemainderDown := multiplyTraffic(down, multiplier, remainderDown)
-	_, err = tx.Exec(`INSERT INTO chain_traffic_totals
-		(chain_id, hop_id, raw_up, raw_down, effective_up, effective_down, remainder_up, remainder_down, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(chain_id, hop_id) DO UPDATE SET
-		raw_up=raw_up+excluded.raw_up, raw_down=raw_down+excluded.raw_down,
-		effective_up=effective_up+excluded.effective_up, effective_down=effective_down+excluded.effective_down,
-		remainder_up=excluded.remainder_up, remainder_down=excluded.remainder_down,
-		updated_at=excluded.updated_at`, chainID, hopID, up, down, effectiveUp, effectiveDown, nextRemainderUp, nextRemainderDown)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(`INSERT INTO chain_traffic_daily
-		(chain_id, hop_id, revision_id, usage_date, timezone, raw_up, raw_down, effective_up, effective_down)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(chain_id, hop_id, revision_id, usage_date, timezone) DO UPDATE SET
-		raw_up=raw_up+excluded.raw_up, raw_down=raw_down+excluded.raw_down,
-		effective_up=effective_up+excluded.effective_up, effective_down=effective_down+excluded.effective_down`,
-		chainID, hopID, revisionID, usageDate, timezone, up, down, effectiveUp, effectiveDown)
-	return err
-}
-
 func multiplyTraffic(value int64, multiplier int, remainder int64) (int64, int64) {
 	whole := value / 1000
 	fraction := value % 1000
 	effective := whole*int64(multiplier) + (fraction*int64(multiplier)+remainder)/1000
 	nextRemainder := (fraction*int64(multiplier) + remainder) % 1000
 	return effective, nextRemainder
-}
-
-func (s *Store) trafficLocation(ctx context.Context) (string, *time.Location) {
-	name, _ := s.GetSetting(ctx, SettingTrafficTimezone)
-	if name == "" {
-		name = DefaultTrafficTimezone
-	}
-	location, err := time.LoadLocation(name)
-	if err != nil {
-		return DefaultTrafficTimezone, mustLocation(DefaultTrafficTimezone)
-	}
-	return name, location
 }
 
 func (s *Store) TrafficLocation(ctx context.Context) (string, *time.Location) {
@@ -423,7 +637,7 @@ func mustLocation(name string) *time.Location {
 }
 
 func (s *Store) ChainTrafficTotals(ctx context.Context, chainID int64) ([]ChainTraffic, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT t.chain_id, t.hop_id,
+	rows, err := s.conn.QueryContext(ctx, `SELECT t.chain_id, t.hop_id,
 		t.raw_up-COALESCE(b.raw_up,0), t.raw_down-COALESCE(b.raw_down,0),
 		t.effective_up-COALESCE(b.effective_up,0), t.effective_down-COALESCE(b.effective_down,0)
 		FROM chain_traffic_totals t LEFT JOIN chain_traffic_baselines b
@@ -444,7 +658,7 @@ func (s *Store) ChainTrafficTotals(ctx context.Context, chainID int64) ([]ChainT
 }
 
 func (s *Store) ResetChainTraffic(ctx context.Context, chainID int64) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO chain_traffic_baselines
+	_, err := s.conn.ExecContext(ctx, `INSERT INTO chain_traffic_baselines
 		(chain_id, hop_id, raw_up, raw_down, effective_up, effective_down, reset_at)
 		SELECT chain_id, hop_id, raw_up, raw_down, effective_up, effective_down, CURRENT_TIMESTAMP
 		FROM chain_traffic_totals WHERE chain_id=?
@@ -457,7 +671,7 @@ func (s *Store) SetChainTrafficMultiplier(ctx context.Context, chainID int64, mi
 	if milli < 1 || milli > 1_000_000 {
 		return fmt.Errorf("traffic multiplier must be between 0.001 and 1000.000")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -472,7 +686,7 @@ func (s *Store) SetChainTrafficMultiplier(ctx context.Context, chainID int64, mi
 }
 
 func (s *Store) ChainTrafficDaily(ctx context.Context, chainID, hopID int64, since string) ([]ChainTrafficBucket, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT usage_date, SUM(raw_up), SUM(raw_down),
+	rows, err := s.conn.QueryContext(ctx, `SELECT usage_date, SUM(raw_up), SUM(raw_down),
 		SUM(effective_up), SUM(effective_down) FROM chain_traffic_daily
 		WHERE chain_id=? AND hop_id=? AND usage_date>=? GROUP BY usage_date ORDER BY usage_date`, chainID, hopID, since)
 	if err != nil {
@@ -503,7 +717,7 @@ type ChainDailyTraffic struct {
 // ChainDailyTrafficByDate 返回指定日期（流量统计时区口径）的逐链逐跳流量桶，
 // hop_id=0 为链合计（入口用户口径），hop_id>0 为各跳转发口径（链路一览负载列）。
 func (s *Store) ChainDailyTrafficByDate(ctx context.Context, usageDate string) ([]ChainDailyTraffic, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT chain_id, hop_id, SUM(raw_up), SUM(raw_down),
+	rows, err := s.conn.QueryContext(ctx, `SELECT chain_id, hop_id, SUM(raw_up), SUM(raw_down),
 		SUM(effective_up), SUM(effective_down) FROM chain_traffic_daily
 		WHERE usage_date=? GROUP BY chain_id, hop_id ORDER BY chain_id, hop_id`, usageDate)
 	if err != nil {

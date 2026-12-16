@@ -78,10 +78,10 @@ func scanTemplate(row interface{ Scan(...any) error }) (OrchestrationTemplate, e
 	return t, err
 }
 func (s *Store) OrchestrationTemplate(ctx context.Context, id int64) (OrchestrationTemplate, error) {
-	return scanTemplate(s.db.QueryRowContext(ctx, templateSelect+" WHERE id=?", id))
+	return scanTemplate(s.conn.QueryRowContext(ctx, templateSelect+" WHERE id=?", id))
 }
 func (s *Store) OrchestrationTemplates(ctx context.Context) ([]OrchestrationTemplate, error) {
-	rows, err := s.db.QueryContext(ctx, templateSelect+" ORDER BY name,id")
+	rows, err := s.conn.QueryContext(ctx, templateSelect+" ORDER BY name,id")
 	if err != nil {
 		return nil, err
 	}
@@ -96,14 +96,14 @@ func (s *Store) OrchestrationTemplates(ctx context.Context) ([]OrchestrationTemp
 	}
 	return list, rows.Err()
 }
-func clearOrchestrationBindingTx(ctx context.Context, tx *sql.Tx, chainID int64, seq int) error {
+func clearOrchestrationBindingTx(ctx context.Context, tx sqlTx, chainID int64, seq int) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM orchestration_bindings WHERE chain_id=? AND seq=?`, chainID, seq); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM orchestration_sync WHERE chain_id=? AND seq=?`, chainID, seq)
 	return err
 }
-func writeHopGraphsTx(ctx context.Context, tx *sql.Tx, chainID int64, writes []HopGraphWrite) error {
+func writeHopGraphsTx(ctx context.Context, tx sqlTx, chainID int64, writes []HopGraphWrite) error {
 	for _, w := range writes {
 		g := w.Graph
 		if err := clearOrchestrationBindingTx(ctx, tx, chainID, g.Seq); err != nil {
@@ -130,7 +130,7 @@ func writeHopGraphsTx(ctx context.Context, tx *sql.Tx, chainID int64, writes []H
 	return nil
 }
 func (s *Store) loadOrchestrationBindings(ctx context.Context, chainID int64, graphs map[int]ChainHopGraph) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT g.seq,COALESCE(t.id,0),COALESCE(t.name,''),COALESCE(b.template_revision,0),COALESCE(b.overrides,'[]'),p.seq IS NOT NULL,COALESCE(p.target_revision,b.template_revision,0)
+	rows, err := s.conn.QueryContext(ctx, `SELECT g.seq,COALESCE(t.id,0),COALESCE(t.name,''),COALESCE(b.template_revision,0),COALESCE(b.overrides,'[]'),p.seq IS NOT NULL,COALESCE(p.target_revision,b.template_revision,0)
  FROM chain_hop_graphs g LEFT JOIN orchestration_bindings b USING(chain_id,seq)
  LEFT JOIN orchestration_templates t ON t.id=b.template_id LEFT JOIN orchestration_sync p USING(chain_id,seq) WHERE g.chain_id=?`, chainID)
 	if err != nil {
@@ -170,7 +170,7 @@ type TemplateUse struct {
 }
 
 func (s *Store) TemplateUses(ctx context.Context, id int64) ([]TemplateUse, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT b.chain_id,b.seq,b.overrides,p.base_address,p.base_port FROM orchestration_bindings b LEFT JOIN orchestration_sync p USING(chain_id,seq) WHERE b.template_id=? ORDER BY b.chain_id,b.seq`, id)
+	rows, err := s.conn.QueryContext(ctx, `SELECT b.chain_id,b.seq,b.overrides,p.base_address,p.base_port FROM orchestration_bindings b LEFT JOIN orchestration_sync p USING(chain_id,seq) WHERE b.template_id=? ORDER BY b.chain_id,b.seq`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +194,7 @@ func (s *Store) SaveOrchestrationTemplate(ctx context.Context, t OrchestrationTe
 	if err != nil {
 		return t, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return t, err
 	}
@@ -252,7 +252,7 @@ type TemplateDeleteExpectation struct {
 }
 
 func (s *Store) DeleteOrchestrationTemplate(ctx context.Context, id int64, expected TemplateDeleteExpectation) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}

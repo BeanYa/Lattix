@@ -19,7 +19,7 @@ func (s *Store) IdempotencyRecord(
 	operator, route, key string,
 ) (*IdempotencyRecord, error) {
 	var record IdempotencyRecord
-	err := s.db.QueryRowContext(ctx, `
+	err := s.conn.QueryRowContext(ctx, `
 		SELECT request_hash, response_json
 		FROM rpc_idempotency
 		WHERE operator = ? AND route = ? AND idempotency_key = ?`,
@@ -38,7 +38,7 @@ func (s *Store) ReserveIdempotencyRecord(
 	ctx context.Context,
 	operator, route, key, requestHash string,
 ) error {
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.conn.ExecContext(ctx, `
 			INSERT INTO rpc_idempotency (
 				operator, route, idempotency_key, request_hash, response_json
 			) VALUES (?, ?, ?, ?, ?)
@@ -62,7 +62,7 @@ func (s *Store) CompleteIdempotencyRecord(
 	ctx context.Context,
 	operator, route, key, requestHash, responseJSON string,
 ) error {
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.conn.ExecContext(ctx, `
 		UPDATE rpc_idempotency SET response_json = ?
 		WHERE operator = ? AND route = ? AND idempotency_key = ?
 			AND request_hash = ? AND response_json = ''`,
@@ -84,7 +84,7 @@ func (s *Store) DeleteIdempotencyReservation(
 	ctx context.Context,
 	operator, route, key, requestHash string,
 ) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM rpc_idempotency
+	_, err := s.conn.ExecContext(ctx, `DELETE FROM rpc_idempotency
 		WHERE operator = ? AND route = ? AND idempotency_key = ?
 			AND request_hash = ? AND response_json = ''`, operator, route, key, requestHash)
 	if err != nil {
@@ -94,7 +94,7 @@ func (s *Store) DeleteIdempotencyReservation(
 }
 
 func (s *Store) DeleteExpiredIdempotencyRecords(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.conn.ExecContext(ctx, `
 		DELETE FROM rpc_idempotency
 		WHERE created_at < datetime('now', '-24 hours')`)
 	if err != nil {

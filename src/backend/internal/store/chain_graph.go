@@ -83,7 +83,7 @@ func (s *Store) ReplaceChainHopGraph(ctx context.Context, chainID int64, seq int
 	if chainID <= 0 || seq < 0 {
 		return nil, fmt.Errorf("invalid graph target: chain %d seq %d", chainID, seq)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func (s *Store) ReplaceChainHopGraph(ctx context.Context, chainID int64, seq int
 	return s.ChainHopGraph(ctx, chainID, seq)
 }
 
-func replaceChainHopGraphTx(ctx context.Context, tx *sql.Tx, chainID int64, seq int, nodes []ChainHopGraphNode, edges []ChainHopGraphEdge) error {
+func replaceChainHopGraphTx(ctx context.Context, tx sqlTx, chainID int64, seq int, nodes []ChainHopGraphNode, edges []ChainHopGraphEdge) error {
 	if len(nodes) == 0 {
 		if err := deleteChainHopGraphTx(tx, chainID, seq); err != nil {
 			return err
@@ -161,7 +161,7 @@ func (s *Store) ChainHopGraph(ctx context.Context, chainID int64, seq int) (*Cha
 
 // ChainHopGraphs 读取一条链路的全部编排图（按 seq）。
 func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]ChainHopGraph, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, cooldown_sec, last_switch_at FROM chain_hop_graphs
+	rows, err := s.conn.QueryContext(ctx, `SELECT seq, cooldown_sec, last_switch_at FROM chain_hop_graphs
 		WHERE chain_id=? ORDER BY seq`, chainID)
 	if err != nil {
 		return nil, err
@@ -189,7 +189,7 @@ func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]Chai
 	if len(out) == 0 {
 		return out, nil
 	}
-	nodeRows, err := s.db.QueryContext(ctx, `SELECT id, seq, kind, server_id, address, listen_port,
+	nodeRows, err := s.conn.QueryContext(ctx, `SELECT id, seq, kind, server_id, address, listen_port,
 		trigger_subject, trigger_action, priority, is_root, ordinal
 		FROM chain_hop_graph_nodes WHERE chain_id=? ORDER BY seq, ordinal, id`, chainID)
 	if err != nil {
@@ -219,7 +219,7 @@ func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]Chai
 		return nil, err
 	}
 	nodeRows.Close()
-	edgeRows, err := s.db.QueryContext(ctx, `SELECT seq, from_node, to_node FROM chain_hop_graph_edges
+	edgeRows, err := s.conn.QueryContext(ctx, `SELECT seq, from_node, to_node FROM chain_hop_graph_edges
 		WHERE chain_id=? ORDER BY seq, id`, chainID)
 	if err != nil {
 		return nil, err
@@ -244,7 +244,7 @@ func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]Chai
 
 // DeleteChainHopGraph 删除一个跳位的编排图。
 func (s *Store) DeleteChainHopGraph(ctx context.Context, chainID int64, seq int) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
@@ -255,7 +255,7 @@ func (s *Store) DeleteChainHopGraph(ctx context.Context, chainID int64, seq int)
 	return tx.Commit()
 }
 
-func deleteChainHopGraphRowsTx(tx *sql.Tx, chainID int64, seq int) error {
+func deleteChainHopGraphRowsTx(tx sqlTx, chainID int64, seq int) error {
 	if _, err := tx.Exec(`DELETE FROM chain_hop_graph_edges WHERE chain_id=? AND seq=?`, chainID, seq); err != nil {
 		return fmt.Errorf("delete hop graph edges: %w", err)
 	}
@@ -265,7 +265,7 @@ func deleteChainHopGraphRowsTx(tx *sql.Tx, chainID int64, seq int) error {
 	return nil
 }
 
-func deleteChainHopGraphTx(tx *sql.Tx, chainID int64, seq int) error {
+func deleteChainHopGraphTx(tx sqlTx, chainID int64, seq int) error {
 	if err := clearOrchestrationBindingTx(context.Background(), tx, chainID, seq); err != nil {
 		return err
 	}
@@ -278,7 +278,7 @@ func deleteChainHopGraphTx(tx *sql.Tx, chainID int64, seq int) error {
 	return nil
 }
 
-func deleteChainHopGraphsForChainTx(tx *sql.Tx, chainID int64) error {
+func deleteChainHopGraphsForChainTx(tx sqlTx, chainID int64) error {
 	for _, table := range []string{"orchestration_bindings", "orchestration_sync"} {
 		if _, err := tx.Exec("DELETE FROM "+table+" WHERE chain_id=?", chainID); err != nil {
 			return err
@@ -298,7 +298,7 @@ func deleteChainHopGraphsForChainTx(tx *sql.Tx, chainID int64) error {
 
 // ClearChainHopGraphsForServer 清空引用指定服务器的整张跳位图（服务器删除）。
 func (s *Store) ClearChainHopGraphsForServer(ctx context.Context, serverID int64) ([]ChainHopGraphRef, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +313,7 @@ func (s *Store) ClearChainHopGraphsForServer(ctx context.Context, serverID int64
 	return refs, nil
 }
 
-func clearChainHopGraphsForServerTx(tx *sql.Tx, serverID int64) ([]ChainHopGraphRef, error) {
+func clearChainHopGraphsForServerTx(tx sqlTx, serverID int64) ([]ChainHopGraphRef, error) {
 	rows, err := tx.Query(`SELECT DISTINCT chain_id, seq FROM chain_hop_graph_nodes
 		WHERE kind='server' AND server_id=?`, serverID)
 	if err != nil {
@@ -355,7 +355,7 @@ func clearChainHopGraphsForServerTx(tx *sql.Tx, serverID int64) ([]ChainHopGraph
 // reconcileChainHopGraphsTx 在工作拓扑替换时协调编排图：
 // 根与新跳服务器不一致/跳被删除/跨跳复用 → 清图；根不变则保留并同步当前节点的地址/端口。
 // 仅对建链/编辑修订调用（切换修订必须保留图）。
-func reconcileChainHopGraphsTx(tx *sql.Tx, chainID int64, hops []ChainRevisionHop) error {
+func reconcileChainHopGraphsTx(tx sqlTx, chainID int64, hops []ChainRevisionHop) error {
 	primaries := make(map[int64]int, len(hops))
 	for seq, hop := range hops {
 		primaries[hop.ServerID] = seq
@@ -445,24 +445,24 @@ func reconcileChainHopGraphsTx(tx *sql.Tx, chainID int64, hops []ChainRevisionHo
 
 // TouchChainHopGraphSwitch 记录某跳最近一次自动切换时刻（冷却窗口）。
 func (s *Store) TouchChainHopGraphSwitch(ctx context.Context, chainID int64, seq int, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chain_hop_graphs SET last_switch_at=?, updated_at=CURRENT_TIMESTAMP
+	_, err := s.conn.ExecContext(ctx, `UPDATE chain_hop_graphs SET last_switch_at=?, updated_at=CURRENT_TIMESTAMP
 		WHERE chain_id=? AND seq=?`, at.UTC(), chainID, seq)
 	return err
 }
 
 // ResetChainHopGraphLastSwitch 清空某跳的切换冷却（测试/管理员重试用）。
 func (s *Store) ResetChainHopGraphLastSwitch(ctx context.Context, chainID int64, seq int) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chain_hop_graphs SET last_switch_at=NULL WHERE chain_id=? AND seq=?`, chainID, seq)
+	_, err := s.conn.ExecContext(ctx, `UPDATE chain_hop_graphs SET last_switch_at=NULL WHERE chain_id=? AND seq=?`, chainID, seq)
 	return err
 }
 
 // SetChainOrchestrationError 记录/清空某链的编排失败现场（worker failed）。
 func (s *Store) SetChainOrchestrationError(ctx context.Context, chainID int64, message string) error {
 	if message == "" {
-		_, err := s.db.ExecContext(ctx, `DELETE FROM chain_orchestration_states WHERE chain_id=?`, chainID)
+		_, err := s.conn.ExecContext(ctx, `DELETE FROM chain_orchestration_states WHERE chain_id=?`, chainID)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO chain_orchestration_states (chain_id, error, updated_at)
+	_, err := s.conn.ExecContext(ctx, `INSERT INTO chain_orchestration_states (chain_id, error, updated_at)
 		VALUES (?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(chain_id) DO UPDATE SET error=excluded.error, updated_at=CURRENT_TIMESTAMP`, chainID, message)
 	return err
@@ -471,7 +471,7 @@ func (s *Store) SetChainOrchestrationError(ctx context.Context, chainID int64, m
 // ChainOrchestrationError 读取某链的编排失败现场；空串表示正常。
 func (s *Store) ChainOrchestrationError(ctx context.Context, chainID int64) (string, error) {
 	var message string
-	err := s.db.QueryRowContext(ctx, `SELECT error FROM chain_orchestration_states WHERE chain_id=?`, chainID).Scan(&message)
+	err := s.conn.QueryRowContext(ctx, `SELECT error FROM chain_orchestration_states WHERE chain_id=?`, chainID).Scan(&message)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -480,7 +480,7 @@ func (s *Store) ChainOrchestrationError(ctx context.Context, chainID int64) (str
 
 // ChainIDsWithHopGraphs 返回所有含编排图的链（worker 只为这些链创建）。
 func (s *Store) ChainIDsWithHopGraphs(ctx context.Context) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT chain_id FROM chain_hop_graphs ORDER BY chain_id`)
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT chain_id FROM chain_hop_graphs ORDER BY chain_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +498,7 @@ func (s *Store) ChainIDsWithHopGraphs(ctx context.Context) ([]int64, error) {
 
 // ChainsWithWorkingHopOnServer 返回当前工作拓扑里用该服务器作跳的链（决定是否失效）。
 func (s *Store) ChainsWithWorkingHopOnServer(ctx context.Context, serverID int64) ([]Chain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT chain_id FROM chain_hops WHERE server_id=?`, serverID)
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT chain_id FROM chain_hops WHERE server_id=?`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -529,7 +529,7 @@ func (s *Store) ChainsWithWorkingHopOnServer(ctx context.Context, serverID int64
 
 // ChainsWithGraphNodeOnServer 返回编排图里引用该服务器的跳位（图节点，非工作跳）。
 func (s *Store) ChainsWithGraphNodeOnServer(ctx context.Context, serverID int64) ([]ChainHopGraphRef, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT chain_id, seq FROM chain_hop_graph_nodes
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT chain_id, seq FROM chain_hop_graph_nodes
 		WHERE kind='server' AND server_id=?`, serverID)
 	if err != nil {
 		return nil, err
@@ -555,7 +555,7 @@ func (s *Store) ChainsWithGraphNodeOnServer(ctx context.Context, serverID int64)
 	out := make([]ChainHopGraphRef, 0, len(targets))
 	for _, t := range targets {
 		var root sql.NullInt64
-		if err := s.db.QueryRowContext(ctx, `SELECT server_id FROM chain_hop_graph_nodes
+		if err := s.conn.QueryRowContext(ctx, `SELECT server_id FROM chain_hop_graph_nodes
 			WHERE chain_id=? AND seq=? AND is_root=1`, t.chainID, t.seq).Scan(&root); err != nil && err != sql.ErrNoRows {
 			return nil, err
 		}

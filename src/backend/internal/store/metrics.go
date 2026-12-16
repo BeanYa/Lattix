@@ -46,14 +46,9 @@ func metricArgs(serverID int64, m ServerMetrics) []any {
 
 // SaveServerMetrics 原子更新最新值并插入历史样本（telemetry 上报驱动）。
 func (s *Store) SaveServerMetrics(ctx context.Context, serverID int64, m ServerMetrics, latencyProbeActive bool) error {
-	loc := time.Local
-	if name, err := s.GetSetting(ctx, SettingTimezone); err == nil && name != "" {
-		if configured, loadErr := time.LoadLocation(name); loadErr == nil {
-			loc = configured
-		}
-	}
+	loc := s.TimezoneLocation(ctx)
 	usageDate := time.Now().In(loc).Format("2006-01-02")
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin server metrics: %w", err)
 	}
@@ -109,7 +104,7 @@ func (s *Store) SaveServerMetrics(ctx context.Context, serverID int64, m ServerM
 
 // ServerMetricsMap 返回 server_id → 主机指标（面板列表联查）。
 func (s *Store) ServerMetricsMap(ctx context.Context) (map[int64]ServerMetrics, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+metricColumns+`, updated_at FROM server_metrics`)
 	if err != nil {
 		return nil, fmt.Errorf("list server metrics: %w", err)
@@ -142,7 +137,7 @@ func scanServerMetrics(scanner metricScanner, m *ServerMetrics) error {
 // RecentServerMetricSamples 返回每台服务器最近 limit 个已接受的延迟探测包，按时间升序。
 // 生命周期暂停的包不占用趋势图名额；已接受但超时的 NULL 样本保留为连通性参考。
 func (s *Store) RecentServerMetricSamples(ctx context.Context, limit int) (map[int64][]ServerMetrics, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.conn.QueryContext(ctx, `
 		SELECT `+metricColumns+`, sampled_at
 		FROM (
 			SELECT `+metricColumns+`, sampled_at,
@@ -172,7 +167,7 @@ func (s *Store) RecentServerMetricSamples(ctx context.Context, limit int) (map[i
 // ServerMetricHistory 返回指定服务器最近 hours 小时的样本，按时间升序。
 func (s *Store) ServerMetricHistory(ctx context.Context, serverID int64, hours int) ([]ServerMetrics, error) {
 	since := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+metricColumns+`, sampled_at
 		 FROM server_metric_history
 		 WHERE server_id = ? AND sampled_at >= ?
@@ -194,7 +189,7 @@ func (s *Store) ServerMetricHistory(ctx context.Context, serverID int64, hours i
 
 func (s *Store) DeleteExpiredServerMetricHistory(ctx context.Context, retention time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-retention)
-	result, err := s.db.ExecContext(ctx,
+	result, err := s.conn.ExecContext(ctx,
 		`DELETE FROM server_metric_history WHERE sampled_at < ?`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired server metric history: %w", err)
@@ -205,7 +200,7 @@ func (s *Store) DeleteExpiredServerMetricHistory(ctx context.Context, retention 
 // AddTraffic 累加流量（telemetry 增量上报驱动，§13 仅统计）。
 // 节点维度 user_uuid 传空串，用户维度 node_id 传 0。
 func (s *Store) AddTraffic(ctx context.Context, nodeID int64, userUUID string, up, down int64) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.conn.ExecContext(ctx,
 		`INSERT INTO traffic (node_id, user_uuid, up, down, updated_at)
 		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT (node_id, user_uuid) DO UPDATE SET
@@ -223,7 +218,7 @@ type TrafficTotals struct {
 
 // TrafficByNode 返回 node_id → 节点流量合计（面板节点列表）。
 func (s *Store) TrafficByNode(ctx context.Context) (map[int64]TrafficTotals, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT node_id, up, down FROM traffic WHERE user_uuid = ''`)
 	if err != nil {
 		return nil, fmt.Errorf("traffic by node: %w", err)
@@ -243,7 +238,7 @@ func (s *Store) TrafficByNode(ctx context.Context) (map[int64]TrafficTotals, err
 
 // TrafficByUser 返回 user_uuid → 用户流量合计（面板用户列表）。
 func (s *Store) TrafficByUser(ctx context.Context) (map[string]TrafficTotals, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.conn.QueryContext(ctx,
 		`SELECT user_uuid, up, down FROM traffic WHERE node_id = 0`)
 	if err != nil {
 		return nil, fmt.Errorf("traffic by user: %w", err)
@@ -265,7 +260,7 @@ func (s *Store) TrafficByUser(ctx context.Context) (map[string]TrafficTotals, er
 // 无数据时返回零值（订阅 subscription-userinfo 头，§9）。
 func (s *Store) UserTraffic(ctx context.Context, userUUID string) (TrafficTotals, error) {
 	var t TrafficTotals
-	err := s.db.QueryRowContext(ctx,
+	err := s.conn.QueryRowContext(ctx,
 		`SELECT up, down FROM traffic WHERE node_id = 0 AND user_uuid = ?`, userUUID).
 		Scan(&t.Up, &t.Down)
 	if errors.Is(err, sql.ErrNoRows) {

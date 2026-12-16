@@ -27,7 +27,7 @@ func (s *Store) CreateServerInspectionRun(ctx context.Context, serverID int64, t
 	if serverID < 1 || taskID == "" {
 		return nil, errors.New("invalid server inspection run")
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO server_inspection_runs (server_id, task_id, status)
+	if _, err := s.conn.ExecContext(ctx, `INSERT INTO server_inspection_runs (server_id, task_id, status)
 		VALUES (?, ?, 'queued')`, serverID, taskID); err != nil {
 		return nil, fmt.Errorf("create server inspection run: %w", err)
 	}
@@ -51,7 +51,7 @@ func (s *Store) CompleteServerInspectionRun(
 	if serverID < 1 || taskID == "" || status == "" {
 		return errors.New("invalid server inspection completion")
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE server_inspection_runs SET status = ?,
+	result, err := s.conn.ExecContext(ctx, `UPDATE server_inspection_runs SET status = ?,
 		summary_json = ?, error_code = ?, error_message = ?,
 		completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
 		WHERE server_id = ? AND task_id = ? AND status IN ('queued','accepted','running')`,
@@ -72,7 +72,7 @@ func (s *Store) CompleteServerInspectionRun(
 // SupersedeServerInspectionRun closes a queued/running run whose task was
 // replaced or abandoned before a terminal result arrived.
 func (s *Store) SupersedeServerInspectionRun(ctx context.Context, serverID int64, taskID, reason string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE server_inspection_runs SET status = 'superseded',
+	_, err := s.conn.ExecContext(ctx, `UPDATE server_inspection_runs SET status = 'superseded',
 		error_code = 'superseded', error_message = ?, completed_at = CURRENT_TIMESTAMP,
 		updated_at = CURRENT_TIMESTAMP
 		WHERE server_id = ? AND task_id = ? AND status IN ('queued','accepted','running')`,
@@ -87,7 +87,7 @@ func (s *Store) ServerInspectionRunByTaskID(ctx context.Context, taskID string) 
 	if taskID == "" {
 		return nil, ErrNotFound
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
+	row := s.conn.QueryRowContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
 		error_code, error_message, started_at, completed_at, updated_at
 		FROM server_inspection_runs WHERE task_id = ?`, taskID)
 	return scanServerInspectionRun(row)
@@ -97,7 +97,7 @@ func (s *Store) ServerInspectionRunByTaskID(ctx context.Context, taskID string) 
 // for a server. The scheduler uses it for the weekly due check; the runtime
 // monitor uses the compact summary from the newest completed run.
 func (s *Store) LatestServerInspectionRun(ctx context.Context, serverID int64) (*ServerInspectionRun, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
+	row := s.conn.QueryRowContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
 		error_code, error_message, started_at, completed_at, updated_at
 		FROM server_inspection_runs WHERE server_id = ?
 		ORDER BY started_at DESC, id DESC LIMIT 1`, serverID)
@@ -107,7 +107,7 @@ func (s *Store) LatestServerInspectionRun(ctx context.Context, serverID int64) (
 // LatestCompletedServerInspectionRun returns the newest terminal run, which is
 // what the runtime monitor summary should display.
 func (s *Store) LatestCompletedServerInspectionRun(ctx context.Context, serverID int64) (*ServerInspectionRun, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
+	row := s.conn.QueryRowContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
 		error_code, error_message, started_at, completed_at, updated_at
 		FROM server_inspection_runs WHERE server_id = ?
 			AND status IN ('succeeded','completed_with_errors','failed')
@@ -119,7 +119,7 @@ func (s *Store) ListServerInspectionRuns(ctx context.Context, serverID int64, li
 	if limit < 1 || limit > 100 {
 		limit = 8
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
 		error_code, error_message, started_at, completed_at, updated_at
 		FROM server_inspection_runs WHERE server_id = ?
 		ORDER BY started_at DESC, id DESC LIMIT ?`, serverID, limit)
@@ -142,7 +142,7 @@ func (s *Store) ListServerInspectionRuns(ctx context.Context, serverID int64, li
 // scheduler reconciliation (the panel may have restarted after the result was
 // persisted but before the callback mirrored it).
 func (s *Store) PendingServerInspectionRuns(ctx context.Context) ([]ServerInspectionRun, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
+	rows, err := s.conn.QueryContext(ctx, `SELECT id, server_id, task_id, status, summary_json,
 		error_code, error_message, started_at, completed_at, updated_at
 		FROM server_inspection_runs WHERE status IN ('queued','accepted','running')
 		ORDER BY server_id, id`)
@@ -162,7 +162,7 @@ func (s *Store) PendingServerInspectionRuns(ctx context.Context) ([]ServerInspec
 }
 
 func (s *Store) pruneServerInspectionRuns(ctx context.Context, serverID int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM server_inspection_runs
+	_, err := s.conn.ExecContext(ctx, `DELETE FROM server_inspection_runs
 		WHERE server_id = ? AND id NOT IN (
 			SELECT id FROM server_inspection_runs WHERE server_id = ?
 			ORDER BY started_at DESC, id DESC LIMIT 26

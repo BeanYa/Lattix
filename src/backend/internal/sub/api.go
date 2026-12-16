@@ -49,6 +49,8 @@ func disableSharedCache(w http.ResponseWriter) {
 
 // HandleSubInfo 处理 GET /api/sub/{token}/info（仅凭 token 鉴权，无需登录）。
 func (s *Server) HandleSubInfo(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	token := r.PathValue("token")
 	user, err := s.st.UserBySubToken(r.Context(), token)
@@ -118,6 +120,8 @@ func (s *Server) HandleSubInfo(w http.ResponseWriter, r *http.Request) {
 
 // HandleSubClients 处理 GET /api/sub/{token}/clients（返回客户端导入列表）。
 func (s *Server) HandleSubClients(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	token := r.PathValue("token")
 	user, err := s.st.UserBySubToken(r.Context(), token)
@@ -163,6 +167,8 @@ func (s *Server) HandleSubClients(w http.ResponseWriter, r *http.Request) {
 // 路径上的匿名拓扑标签与既有测速结果（入口三网目录延迟 + 链路内部段延迟加总，
 // 读全局缓存），不返回服务器名称、地址或内部 ID。
 func (s *Server) HandleSubStatus(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	token := r.PathValue("token")
 	user, err := s.st.UserBySubToken(r.Context(), token)
@@ -265,11 +271,12 @@ func (s *Server) catalogLinkStatus(r *http.Request, user *store.User, data *link
 		if !available {
 			continue
 		}
-		if _, err := s.chainSubscriptionItem(ctx, chain, allowedNodes, assignment); err != nil {
-			continue
-		}
+		// 每条链只读取并反序列化一次已发布快照，供链条目构造与状态展示共用。
 		revision, err := s.st.PublishedChainRevision(ctx, chain.ID)
 		if err != nil || len(revision.Snapshot.Hops) == 0 {
+			continue
+		}
+		if _, err := s.chainSubscriptionItemWithRevision(ctx, chain, allowedNodes, assignment, revision); err != nil {
 			continue
 		}
 		chainNumber++
@@ -350,6 +357,8 @@ func float64Ptr(v float64) *float64 {
 
 // HandleSubHistory 处理 GET /api/sub/{token}/history（返回用户流量历史）。
 func (s *Server) HandleSubHistory(w http.ResponseWriter, r *http.Request) {
+	w, finishGzip := WithGzipResponse(w, r)
+	defer finishGzip()
 	disableSharedCache(w)
 	token := r.PathValue("token")
 	user, err := s.st.UserBySubToken(r.Context(), token)
