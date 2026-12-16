@@ -162,7 +162,7 @@ func TestRegenerateAllUsesSharedCatalogSnapshotConstantQueries(t *testing.T) {
 		t.Fatalf("rule compilations after 60-user batch = %d, want still 1 (memory+DB cache)", got)
 	}
 	// 规则产物已写入 DB 内容寻址缓存（三格式各一条）。
-	cached, err := st.SubscriptionRuleArtifacts(ctx, ruleSHA)
+	cached, err := st.SubscriptionRuleArtifacts(ctx, ruleSHA, subscriptionRenderVersion)
 	if err != nil || len(cached) != 3 {
 		t.Fatalf("rule artifact DB cache entries = %d, err %v, want 3", len(cached), err)
 	}
@@ -208,7 +208,7 @@ func TestRuleArtifactCacheSurvivesNewServerAndDeduplicatesContent(t *testing.T) 
 	if got := ruleArtifactCompileCount.Load(); got != 1 {
 		t.Fatalf("first publish compiles = %d, want 1", got)
 	}
-	cached, err := st.SubscriptionRuleArtifacts(ctx, ruleSHA)
+	cached, err := st.SubscriptionRuleArtifacts(ctx, ruleSHA, subscriptionRenderVersion)
 	if err != nil || len(cached) != 3 {
 		t.Fatalf("DB rule artifact cache = %d entries, err %v", len(cached), err)
 	}

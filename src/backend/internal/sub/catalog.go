@@ -11,23 +11,45 @@ import (
 // endpoints/rules/templates/settings 等目录数据。构造完成后不写入任何字段/map，
 // 因此并发只读访问无需加锁（-race 验证）。
 type catalogSnapshot struct {
-	data      *store.SubscriptionCatalog
-	nodesByID map[int64]store.Node
+	data        *store.SubscriptionCatalog
+	nodesByID   map[int64]store.Node
+	loadedEpoch uint64
 }
 
 func (s *Server) loadSubscriptionCatalog(ctx context.Context) (*catalogSnapshot, error) {
 	if s == nil || s.st == nil {
 		return &catalogSnapshot{data: &store.SubscriptionCatalog{}, nodesByID: map[int64]store.Node{}}, nil
 	}
-	data, err := s.st.LoadSubscriptionCatalog(ctx)
-	if err != nil {
-		return nil, err
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		epoch := s.catalogEpoch.Load()
+		data, err := s.st.LoadSubscriptionCatalog(ctx)
+		if err != nil {
+			return nil, err
+		}
+		nodesByID := make(map[int64]store.Node, len(data.Nodes))
+		for _, node := range data.Nodes {
+			nodesByID[node.ID] = node
+		}
+		snapshot := &catalogSnapshot{data: data, nodesByID: nodesByID, loadedEpoch: epoch}
+		// 加载期间若目录/入队代数已推进，重新读取，保证返回的共享快照不落后于最新变更。
+		if s.catalogEpoch.Load() == epoch {
+			return snapshot, nil
+		}
 	}
-	nodesByID := make(map[int64]store.Node, len(data.Nodes))
-	for _, node := range data.Nodes {
-		nodesByID[node.ID] = node
+}
+
+// freshCatalog 确保返回的目录快照不落后于当前 catalogEpoch 与调用方要求的最小
+// 代数（如 pending job 入队时的 epoch）；落后时必须重新加载最新目录，禁止用过期
+// 快照计算 sourceSHA 或走 allowSkip。
+func (s *Server) freshCatalog(ctx context.Context, catalog *catalogSnapshot, minEpoch uint64) (*catalogSnapshot, error) {
+	current := s.catalogEpoch.Load()
+	if catalog != nil && catalog.loadedEpoch >= current && catalog.loadedEpoch >= minEpoch {
+		return catalog, nil
 	}
-	return &catalogSnapshot{data: data, nodesByID: nodesByID}, nil
+	return s.loadSubscriptionCatalog(ctx)
 }
 
 func (c *catalogSnapshot) nodes() []store.Node {

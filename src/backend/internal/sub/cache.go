@@ -265,6 +265,10 @@ func (c *ruleArtifactsCache) put(entry *ruleArtifactsCacheEntry) {
 // 回归测试验证内存 + DB 两层缓存避免重复编译大规则集。
 var ruleArtifactCompileCount atomic.Int64
 
+// ruleArtifactPanicHook 仅测试用：非 nil 时在 leader 编译前调用以注入 panic 场景，
+// 验证 singleflight leader panic 会转为 error 而不会让等待者收到 (nil, nil)。
+var ruleArtifactPanicHook func(rule store.SubscriptionTemplateRule)
+
 type ruleArtifactFlight struct {
 	done  chan struct{}
 	entry *ruleArtifactsCacheEntry
@@ -303,6 +307,12 @@ func (g *ruleArtifactFlights) finish(key string, flight *ruleArtifactFlight, ent
 	g.mu.Unlock()
 }
 
+// ruleArtifactCacheKey 把渲染器版本纳入内存缓存与 singleflight 键：规则渲染语义
+// 升级（subscriptionRenderVersion 递增）后不会复用旧版本产物。
+func ruleArtifactCacheKey(sourceSHA string) string {
+	return subscriptionRenderVersion + ":" + sourceSHA
+}
+
 func ruleArtifactsEntryFromDB(key string, cached map[string]store.SubscriptionRuleArtifact) *ruleArtifactsCacheEntry {
 	mihomo, okMihomo := cached["mihomo"]
 	singbox, okSingbox := cached["singbox"]
@@ -316,7 +326,8 @@ func ruleArtifactsEntryFromDB(key string, cached map[string]store.SubscriptionRu
 }
 
 func (s *Server) loadRuleArtifactsEntry(ctx context.Context, rule store.SubscriptionTemplateRule) (entry *ruleArtifactsCacheEntry, err error) {
-	key := rule.ContentSHA256
+	sourceSHA := rule.ContentSHA256
+	key := ruleArtifactCacheKey(sourceSHA)
 	if entry = s.ruleArtifactsCache.get(key); entry != nil {
 		return entry, nil
 	}
@@ -326,13 +337,22 @@ func (s *Server) loadRuleArtifactsEntry(ctx context.Context, rule store.Subscrip
 		return flight.entry, flight.err
 	}
 	defer func() {
+		// leader panic 必须转为 error 并结束 flight，否则等待者会收到 (nil, nil)
+		// 并在后续解引用时触发二次 panic。
+		if recovered := recover(); recovered != nil {
+			entry = nil
+			err = fmt.Errorf("compile rule artifact %s panic: %v", rule.Name, recovered)
+		}
 		s.ruleArtifactsFlights.finish(key, flight, entry, err)
 	}()
 	if entry = s.ruleArtifactsCache.get(key); entry != nil {
 		return entry, nil
 	}
+	if ruleArtifactPanicHook != nil {
+		ruleArtifactPanicHook(rule)
+	}
 	if s.st != nil {
-		cached, dbErr := s.st.SubscriptionRuleArtifacts(ctx, key)
+		cached, dbErr := s.st.SubscriptionRuleArtifacts(ctx, sourceSHA, subscriptionRenderVersion)
 		if dbErr == nil {
 			if entry = ruleArtifactsEntryFromDB(key, cached); entry != nil {
 				s.ruleArtifactsCache.put(entry)
@@ -360,11 +380,11 @@ func (s *Server) loadRuleArtifactsEntry(ctx context.Context, rule store.Subscrip
 	s.ruleArtifactsCache.put(entry)
 	if s.st != nil {
 		artifacts := []store.SubscriptionRuleArtifact{
-			{SourceSHA256: key, Format: "mihomo", ContentType: "text/yaml; charset=utf-8", Content: mihomo},
-			{SourceSHA256: key, Format: "singbox", ContentType: "application/json; charset=utf-8", Content: singbox},
-			{SourceSHA256: key, Format: "quanx", ContentType: "text/plain; charset=utf-8", Content: quanx},
+			{SourceSHA256: sourceSHA, RenderVersion: subscriptionRenderVersion, Format: "mihomo", ContentType: "text/yaml; charset=utf-8", Content: mihomo},
+			{SourceSHA256: sourceSHA, RenderVersion: subscriptionRenderVersion, Format: "singbox", ContentType: "application/json; charset=utf-8", Content: singbox},
+			{SourceSHA256: sourceSHA, RenderVersion: subscriptionRenderVersion, Format: "quanx", ContentType: "text/plain; charset=utf-8", Content: quanx},
 		}
-		if saveErr := s.st.SaveSubscriptionRuleArtifacts(ctx, key, artifacts); saveErr != nil {
+		if saveErr := s.st.SaveSubscriptionRuleArtifacts(ctx, sourceSHA, subscriptionRenderVersion, artifacts); saveErr != nil {
 			log.Printf("subscription: save rule artifact cache %s: %v", key, saveErr)
 		}
 	}

@@ -366,11 +366,12 @@ func migrateSubscriptionContentAddressedStorage(tx sqlTx) error {
 		)`,
 		`CREATE TABLE IF NOT EXISTS subscription_rule_artifact_cache (
 			source_sha256  TEXT NOT NULL,
+			render_version TEXT NOT NULL DEFAULT '',
 			format         TEXT NOT NULL,
 			content_sha256 TEXT NOT NULL,
 			content_type   TEXT NOT NULL,
 			created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			PRIMARY KEY (source_sha256, format)
+			PRIMARY KEY (source_sha256, render_version, format)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_subscription_files_content_sha
 			ON subscription_files(content_sha256)`,

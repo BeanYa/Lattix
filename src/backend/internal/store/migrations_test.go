@@ -882,7 +882,7 @@ func TestOpenMigratesV40SubscriptionContentAddressedStorage(t *testing.T) {
 	assertColumns(t, st.db, "subscription_rule_files", "content_sha256")
 	assertColumns(t, st.db, "subscription_content_blobs", "sha256", "content", "size_bytes", "created_at")
 	assertColumns(t, st.db, "subscription_rule_artifact_cache",
-		"source_sha256", "format", "content_sha256", "content_type", "created_at")
+		"source_sha256", "render_version", "format", "content_sha256", "content_type", "created_at")
 	upgradedSchema := captureSubscriptionStorageSchema(t, st.db)
 	if upgradedSchema != freshSchema {
 		t.Fatalf("upgraded v41 schema differs from fresh v41 schema\nfresh:\n%s\nupgraded:\n%s", freshSchema, upgradedSchema)

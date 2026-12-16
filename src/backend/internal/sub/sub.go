@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lattix/backend/internal/extsub"
@@ -36,15 +37,18 @@ type Server struct {
 	// （防并发写同一用户快照），不同用户并行，节点 ACK 波及多用户时不再全局串行。
 	publishLocks [publishLockBuckets]sync.Mutex
 
-	queueMu   sync.Mutex
-	queued    map[int64]string
-	pending   map[int64]pendingPublication // 已取走但尚未发布的任务也保持版本和地址
-	queueSeq  uint64
-	queueWake chan struct{}
-	queueWG   sync.WaitGroup
-	startOnce sync.Once
-	baseMu    sync.RWMutex
-	lastBase  string
+	queueMu  sync.Mutex
+	queued   map[int64]string
+	pending  map[int64]pendingPublication // 已取走但尚未发布的任务也保持版本和地址
+	queueSeq uint64
+	// catalogEpoch 是目录/入队变更代数：每次 EnqueueUsers / 入队变更递增；批次共享的
+	// 只读目录快照记录加载时代数，worker 发布前发现代数落后必须重新加载最新快照。
+	catalogEpoch atomic.Uint64
+	queueWake    chan struct{}
+	queueWG      sync.WaitGroup
+	startOnce    sync.Once
+	baseMu       sync.RWMutex
+	lastBase     string
 
 	downloadMu      sync.Mutex
 	downloadTasks   map[string]*clientDownloadTask

@@ -2,6 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -244,12 +250,12 @@ func TestPruneOrphanSubscriptionBlobsAndRuleArtifactCache(t *testing.T) {
 	}
 	// 未被任何快照/模板规则引用的规则编译缓存条目在 GC 时一并淘汰。
 	orphanArtifact := []byte("orphan-rule-artifact")
-	if err := st.SaveSubscriptionRuleArtifacts(ctx, "orphan-source-sha", []SubscriptionRuleArtifact{{
+	if err := st.SaveSubscriptionRuleArtifacts(ctx, "orphan-source-sha", "v-test", []SubscriptionRuleArtifact{{
 		Format: "mihomo", ContentType: "text/yaml", Content: orphanArtifact,
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if cached, err := st.SubscriptionRuleArtifacts(ctx, "orphan-source-sha"); err != nil || len(cached) != 1 ||
+	if cached, err := st.SubscriptionRuleArtifacts(ctx, "orphan-source-sha", "v-test"); err != nil || len(cached) != 1 ||
 		string(cached["mihomo"].Content) != string(orphanArtifact) {
 		t.Fatalf("rule artifact cache read = %+v, err %v", cached, err)
 	}
@@ -262,7 +268,7 @@ func TestPruneOrphanSubscriptionBlobsAndRuleArtifactCache(t *testing.T) {
 	}}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SaveSubscriptionRuleArtifacts(ctx, "kept-source-sha", []SubscriptionRuleArtifact{{
+	if err := st.SaveSubscriptionRuleArtifacts(ctx, "kept-source-sha", "v-test", []SubscriptionRuleArtifact{{
 		Format: "mihomo", ContentType: "text/yaml", Content: []byte("kept-compiled"),
 	}}); err != nil {
 		t.Fatal(err)
@@ -281,10 +287,10 @@ func TestPruneOrphanSubscriptionBlobsAndRuleArtifactCache(t *testing.T) {
 	if count != 0 {
 		t.Fatal("orphan blob was not collected")
 	}
-	if cached, err := st.SubscriptionRuleArtifacts(ctx, "orphan-source-sha"); err != nil || len(cached) != 0 {
+	if cached, err := st.SubscriptionRuleArtifacts(ctx, "orphan-source-sha", "v-test"); err != nil || len(cached) != 0 {
 		t.Fatalf("orphan rule artifact cache not pruned: %+v, %v", cached, err)
 	}
-	if cached, err := st.SubscriptionRuleArtifacts(ctx, "kept-source-sha"); err != nil || len(cached) != 1 {
+	if cached, err := st.SubscriptionRuleArtifacts(ctx, "kept-source-sha", "v-test"); err != nil || len(cached) != 1 {
 		t.Fatalf("referenced rule artifact cache was collected: %+v, %v", cached, err)
 	}
 	// 有效快照内容在 GC 后仍可读取。
@@ -301,4 +307,140 @@ func countContentBlobs(t *testing.T, st *Store) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+func testSubscriptionSHA(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+// N1：目录快照的全部读取在单个只读事务内完成，并发模板+规则替换时不得读到
+// “新模板 + 旧规则”或“旧模板 + 新规则”的撕裂快照。
+func TestLoadSubscriptionCatalogAtomicSnapshotUnderConcurrentTemplateRefresh(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "catalog-tx.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	versions := []string{"alpha", "beta"}
+	hashes := map[string]string{}
+	for _, version := range versions {
+		hashes[version] = testSubscriptionSHA("name: " + version + "\n")
+	}
+	upsert := func(version string) error {
+		template := SubscriptionTemplate{
+			ID: "tx-template", Name: version, Kind: "portable", Origin: "local",
+			Content: "name: " + version + "\n", ContentSHA256: hashes[version],
+		}
+		ruleContent := "DOMAIN," + version + ".example\n"
+		rule := SubscriptionTemplateRule{
+			TemplateID: template.ID, TemplateSHA256: template.ContentSHA256, Name: "rule-" + version,
+			SourceURL: "https://raw.githubusercontent.com/example/rules/main/" + version + ".list",
+			Content:   []byte(ruleContent), ContentSHA256: testSubscriptionSHA(ruleContent),
+		}
+		return st.UpsertSubscriptionTemplateWithRules(ctx, template, []SubscriptionTemplateRule{rule}, true)
+	}
+	if err := upsert("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	errCh := make(chan error, 16)
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := upsert(versions[i%len(versions)]); err != nil {
+				errCh <- fmt.Errorf("upsert: %w", err)
+				return
+			}
+		}
+	}()
+	var readers sync.WaitGroup
+	for reader := 0; reader < 3; reader++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for i := 0; i < 25; i++ {
+				catalog, err := st.LoadSubscriptionCatalog(ctx)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				template, ok := catalog.Templates["tx-template"]
+				if !ok {
+					errCh <- errors.New("template missing from catalog snapshot")
+					return
+				}
+				version := ""
+				for _, candidate := range versions {
+					if template.ContentSHA256 == hashes[candidate] {
+						version = candidate
+					}
+				}
+				if version == "" {
+					errCh <- fmt.Errorf("unknown template sha %s", template.ContentSHA256)
+					return
+				}
+				rules := catalog.RulesForTemplate(template.ID, template.ContentSHA256)
+				if len(rules) != 1 || string(rules[0].Content) != "DOMAIN,"+version+".example\n" {
+					errCh <- fmt.Errorf("torn catalog snapshot: template=%s rules=%d content=%q",
+						version, len(rules), rulesContent(rules))
+					return
+				}
+			}
+		}()
+	}
+	readers.Wait()
+	close(stop)
+	writer.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func rulesContent(rules []SubscriptionTemplateRule) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	return string(rules[0].Content)
+}
+
+// N3：-pre 渲染器回调是 *Store 实例字段，不跨实例泄漏，并在 Close 时清空。
+func TestSubscriptionPreRendererIsPerStoreAndClearedOnClose(t *testing.T) {
+	ctx := context.Background()
+	st1, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st1.Close()
+	st2, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	st1.SetSubscriptionPreRenderer(func(ctx context.Context, userID int64, format string) (SubscriptionFile, error) {
+		return SubscriptionFile{Format: format + "-pre", Content: []byte("hook-pre")}, nil
+	})
+	file, err := st1.PublishedSubscriptionFile(ctx, 7, "clash-pre")
+	if err != nil || string(file.Content) != "hook-pre" {
+		t.Fatalf("store 1 renderer result = %q, err %v", file.Content, err)
+	}
+	if _, err := st2.PublishedSubscriptionFile(ctx, 7, "clash-pre"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("store 2 inherited store 1 renderer: err=%v, want ErrNotFound", err)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st1.preRenderer.get() != nil {
+		t.Fatal("pre renderer reference retained after Store.Close")
+	}
 }

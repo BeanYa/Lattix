@@ -22,6 +22,7 @@ const (
 
 type pendingPublication struct {
 	version uint64
+	epoch   uint64 // 入队时的 catalogEpoch：共享 catalog 落后于该代数时禁止复用
 	baseURL string
 	force   bool // 显式手动刷新：即使 sourceSHA 未变也强制生成新修订，禁止后台跳过
 }
@@ -70,6 +71,9 @@ func (s *Server) enqueueUsers(userIDs []int64, baseURL string, force bool) {
 	}
 	s.rememberBaseURL(baseURL)
 	baseURL = strings.TrimRight(baseURL, "/")
+	// 必须在写入 pending 之前推进 catalogEpoch：确保 worker 读到新 pending 版本时
+	// 一定能看到 epoch 已变化，从而丢弃过期的批次共享 catalog。
+	epoch := s.catalogEpoch.Add(1)
 	s.queueMu.Lock()
 	for _, userID := range userIDs {
 		if userID <= 0 {
@@ -80,7 +84,7 @@ func (s *Server) enqueueUsers(userIDs []int64, baseURL string, force bool) {
 		if existing := s.pending[userID]; existing.version != 0 && existing.force {
 			pendingForce = true
 		}
-		s.pending[userID] = pendingPublication{version: s.queueSeq, baseURL: baseURL, force: pendingForce}
+		s.pending[userID] = pendingPublication{version: s.queueSeq, epoch: epoch, baseURL: baseURL, force: pendingForce}
 		s.queued[userID] = baseURL
 	}
 	s.queueMu.Unlock()
@@ -315,6 +319,13 @@ func (s *Server) processNextSubscriptionJobLockedWithCatalog(ctx context.Context
 	defer cancel()
 	publishCtx, err = store.WithSubscriptionPublicationJob(publishCtx, job)
 	if err == nil {
+		// 共享目录快照若落后于入队后的最新代数，先重新加载最新目录再发布；加载失败
+		// 时传 nil 交由 publishUserLockedWithCatalog 走单用户加载并记录 generation error。
+		if fresh, refreshErr := s.freshCatalog(publishCtx, catalog, pending.epoch); refreshErr != nil {
+			catalog = nil
+		} else {
+			catalog = fresh
+		}
 		_, err = s.publishUserLockedWithCatalog(publishCtx, userID, baseURL, catalog)
 	}
 	if err == nil {
@@ -387,12 +398,22 @@ func (s *Server) publishPendingUserModeWithCatalog(ctx context.Context, userID i
 		if job.version == 0 {
 			return nil
 		}
+		// 拿到用户锁并读取当前 pending job 后校验共享 catalog 代数：落后于入队
+		// 代数时必须重新加载最新目录，绝不允许用旧 catalog 走 allowSkip 吞掉新变更。
+		fresh, err := s.freshCatalog(ctx, catalog, job.epoch)
+		if err != nil {
+			if s.observer != nil {
+				s.observer.NotifyUserPublished(userID, err)
+			}
+			return err
+		}
+		catalog = fresh
 		baseURL := job.baseURL
 		if baseURL == "" {
 			baseURL = s.currentBaseURL()
 		}
 		skipAllowed := allowSkip && !job.force
-		_, err := s.publishUserLockedModeWithCatalog(ctx, userID, baseURL, skipAllowed, catalog)
+		_, err = s.publishUserLockedModeWithCatalog(ctx, userID, baseURL, skipAllowed, catalog)
 		if err != nil {
 			if s.observer != nil {
 				s.observer.NotifyUserPublished(userID, err)
@@ -413,7 +434,7 @@ func (s *Server) publishPendingUserModeWithCatalog(ctx context.Context, userID i
 func (s *Server) pruneOrphanSubscriptionBlobs(ctx context.Context) {
 	pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if _, err := s.st.PruneOrphanSubscriptionBlobs(pruneCtx, 0); err != nil {
+	if _, err := s.st.PruneOrphanSubscriptionBlobs(pruneCtx, 0, subscriptionRenderVersion); err != nil {
 		log.Printf("subscription: prune orphan content blobs: %v", err)
 	}
 }

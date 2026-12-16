@@ -64,6 +64,7 @@ func (s *Server) UpdateSubscriptionVisibility(r *http.Request, user *store.User,
 		available[source.ID] = true
 	}
 	baseURL := s.base(r)
+	s.catalogEpoch.Add(1)
 	job, err := s.st.EnqueueSubscriptionVisibility(r.Context(), user.ID, hiddenIDs, available, baseURL)
 	if err == nil {
 		s.rememberBaseURL(baseURL)

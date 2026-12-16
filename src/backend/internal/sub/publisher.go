@@ -68,6 +68,14 @@ func (s *Server) publishUserLockedModeWithCatalog(ctx context.Context, userID in
 		if err != nil {
 			return s.publishFailure(ctx, userID, fmt.Errorf("读取订阅目录失败：%w", err))
 		}
+	} else if catalog.loadedEpoch < s.catalogEpoch.Load() {
+		// 调用方传入的共享快照已落后于最新目录/入队代数：重新加载，禁止基于旧目录
+		// 计算 sourceSHA 或发布（调用方持有用户发布锁）。
+		fresh, refreshErr := s.freshCatalog(ctx, catalog, 0)
+		if refreshErr != nil {
+			return s.publishFailure(ctx, userID, fmt.Errorf("读取订阅目录失败：%w", refreshErr))
+		}
+		catalog = fresh
 	}
 	bundle, err := s.buildUserBundle(ctx, userID, baseURL, catalog)
 	if err != nil {

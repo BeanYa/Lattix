@@ -162,39 +162,48 @@ func SubscriptionCatalogStats() (loads, queries int64) {
 }
 
 // LoadSubscriptionCatalog 以固定数量的批量查询加载订阅目录快照（与用户数无关）。
-// 加载完成后返回的数据结构严格只读，可被同批次所有并发 worker 共享。
+// 全部读取包裹在单个只读事务内：SQLite WAL 下读事务不阻塞写者，同时避免并发
+// 模板/规则刷新时读到“新模板 + 旧规则”的撕裂快照。加载完成后返回的数据结构
+// 严格只读，可被同批次所有并发 worker 共享。
 func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatalog, error) {
 	before := s.QueryCount()
 	fail := func(err error) (*SubscriptionCatalog, error) {
 		subscriptionCatalogQueries.Add(s.QueryCount() - before)
 		return nil, err
 	}
-	nodes, err := s.ListNodes(ctx)
+	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fail(err)
 	}
-	servers, err := s.ListServers(ctx)
-	if err != nil {
-		return fail(err)
-	}
-	chains, err := s.ListChains(ctx)
-	if err != nil {
-		return fail(err)
-	}
+	defer tx.Rollback()
 	catalog := &SubscriptionCatalog{
-		Nodes:          nodes,
-		Servers:        make(map[int64]Server, len(servers)),
-		Chains:         chains,
+		Servers:        map[int64]Server{},
 		ChainRevisions: map[int64]ChainRevision{},
 		Endpoints:      map[int64]SharedEndpoint{},
 		ExternalChains: map[int64][]ExternalChain{},
 		Templates:      map[string]SubscriptionTemplate{},
 		TemplateRules:  map[string][]SubscriptionTemplateRule{},
 	}
+
+	nodes, err := s.loadCatalogNodes(ctx, tx)
+	if err != nil {
+		return fail(err)
+	}
+	catalog.Nodes = nodes
+	servers, err := s.loadCatalogServers(ctx, tx)
+	if err != nil {
+		return fail(err)
+	}
 	for _, server := range servers {
 		catalog.Servers[server.ID] = server
 	}
-	revisionRows, err := s.conn.QueryContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
+	chains, err := s.loadCatalogChains(ctx, tx)
+	if err != nil {
+		return fail(err)
+	}
+	catalog.Chains = chains
+
+	revisionRows, err := tx.QueryContext(ctx, `SELECT r.id, r.chain_id, r.revision_no, r.status, r.forced,
 		r.snapshot, r.error, r.created_at, r.published_at FROM chain_revisions r
 		JOIN chains c ON c.published_revision_id = r.id WHERE c.deleted_at IS NULL`)
 	if err != nil {
@@ -215,7 +224,8 @@ func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatal
 	if err := revisionRows.Close(); err != nil {
 		return fail(err)
 	}
-	endpointRows, err := s.conn.QueryContext(ctx, `SELECT `+endpointCols+` FROM shared_endpoints ORDER BY id`)
+
+	endpointRows, err := tx.QueryContext(ctx, `SELECT `+endpointCols+` FROM shared_endpoints ORDER BY id`)
 	if err != nil {
 		return fail(err)
 	}
@@ -234,28 +244,19 @@ func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatal
 	if err := endpointRows.Close(); err != nil {
 		return fail(err)
 	}
-	externalSubscriptions, err := s.ListExternalSubscriptions(ctx)
-	if err != nil {
-		return fail(err)
-	}
-	catalog.ExternalSubscriptions = externalSubscriptions
-	externalRows, err := s.conn.QueryContext(ctx, `SELECT id, subscription_id, name, protocol,
-		server, port, config, config_sha256, created_at FROM external_chains ORDER BY subscription_id, id`)
+
+	externalRows, err := tx.QueryContext(ctx, `SELECT `+externalSubscriptionColumns+`
+		FROM external_subscriptions ORDER BY id`)
 	if err != nil {
 		return fail(err)
 	}
 	for externalRows.Next() {
-		var chain ExternalChain
-		var createdAt sql.NullTime
-		var config string
-		if scanErr := externalRows.Scan(&chain.ID, &chain.SubscriptionID, &chain.Name, &chain.Protocol,
-			&chain.Server, &chain.Port, &config, &chain.ConfigSHA256, &createdAt); scanErr != nil {
+		sub, scanErr := scanExternalSubscription(externalRows)
+		if scanErr != nil {
 			externalRows.Close()
 			return fail(scanErr)
 		}
-		chain.Config = json.RawMessage(config)
-		chain.CreatedAt = createdAt.Time
-		catalog.ExternalChains[chain.SubscriptionID] = append(catalog.ExternalChains[chain.SubscriptionID], chain)
+		catalog.ExternalSubscriptions = append(catalog.ExternalSubscriptions, sub)
 	}
 	if err := externalRows.Err(); err != nil {
 		externalRows.Close()
@@ -264,7 +265,33 @@ func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatal
 	if err := externalRows.Close(); err != nil {
 		return fail(err)
 	}
-	templateRows, err := s.conn.QueryContext(ctx, `SELECT id, name, kind, origin, source_url, content, content_sha256,
+	externalChainRows, err := tx.QueryContext(ctx, `SELECT id, subscription_id, name, protocol,
+		server, port, config, config_sha256, created_at FROM external_chains ORDER BY subscription_id, id`)
+	if err != nil {
+		return fail(err)
+	}
+	for externalChainRows.Next() {
+		var chain ExternalChain
+		var createdAt sql.NullTime
+		var config string
+		if scanErr := externalChainRows.Scan(&chain.ID, &chain.SubscriptionID, &chain.Name, &chain.Protocol,
+			&chain.Server, &chain.Port, &config, &chain.ConfigSHA256, &createdAt); scanErr != nil {
+			externalChainRows.Close()
+			return fail(scanErr)
+		}
+		chain.Config = json.RawMessage(config)
+		chain.CreatedAt = createdAt.Time
+		catalog.ExternalChains[chain.SubscriptionID] = append(catalog.ExternalChains[chain.SubscriptionID], chain)
+	}
+	if err := externalChainRows.Err(); err != nil {
+		externalChainRows.Close()
+		return fail(err)
+	}
+	if err := externalChainRows.Close(); err != nil {
+		return fail(err)
+	}
+
+	templateRows, err := tx.QueryContext(ctx, `SELECT id, name, kind, origin, source_url, content, content_sha256,
 		license, readonly, fetched_at, last_attempt_at, last_error, created_at, updated_at
 		FROM subscription_templates ORDER BY id`)
 	if err != nil {
@@ -285,7 +312,7 @@ func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatal
 	if err := templateRows.Close(); err != nil {
 		return fail(err)
 	}
-	ruleRows, err := s.conn.QueryContext(ctx, `SELECT template_id, template_sha256, name, source_url,
+	ruleRows, err := tx.QueryContext(ctx, `SELECT template_id, template_sha256, name, source_url,
 		content, content_sha256 FROM subscription_template_rules ORDER BY template_id, name`)
 	if err != nil {
 		return fail(err)
@@ -307,16 +334,40 @@ func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatal
 	if err := ruleRows.Close(); err != nil {
 		return fail(err)
 	}
-	defaultConfig, err := s.SubscriptionDefaultConfig(ctx)
+
+	settingRows, err := tx.QueryContext(ctx, `SELECT key, value FROM settings WHERE key IN (?, ?)`,
+		SettingSubDefaultConfig, SettingPanelShort)
 	if err != nil {
 		return fail(err)
 	}
-	catalog.DefaultConfig = defaultConfig
-	panelShort, err := s.GetSetting(ctx, SettingPanelShort)
-	if err != nil {
+	var defaultRaw, panelShortRaw string
+	for settingRows.Next() {
+		var key, value string
+		if scanErr := settingRows.Scan(&key, &value); scanErr != nil {
+			settingRows.Close()
+			return fail(scanErr)
+		}
+		switch key {
+		case SettingSubDefaultConfig:
+			defaultRaw = value
+		case SettingPanelShort:
+			panelShortRaw = value
+		}
+	}
+	if err := settingRows.Err(); err != nil {
+		settingRows.Close()
 		return fail(err)
 	}
-	catalog.PanelShort = EffectivePanelShort(panelShort)
+	if err := settingRows.Close(); err != nil {
+		return fail(err)
+	}
+	if defaultRaw != "" {
+		if err := json.Unmarshal([]byte(defaultRaw), &catalog.DefaultConfig); err != nil {
+			return fail(fmt.Errorf("parse sub default config: %w", err))
+		}
+	}
+	catalog.PanelShort = EffectivePanelShort(panelShortRaw)
+
 	catalog.ChainExitNodeIDs = map[int64]bool{}
 	for _, chain := range chains {
 		if chain.ServiceNodeID != 0 {
@@ -328,9 +379,65 @@ func (s *Store) LoadSubscriptionCatalog(ctx context.Context) (*SubscriptionCatal
 			catalog.ChainExitNodeIDs[revision.Snapshot.ServiceNodeID] = true
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return fail(err)
+	}
 	subscriptionCatalogLoads.Add(1)
-	subscriptionCatalogQueries.Add(s.QueryCount() - before)
+	// 10 条 SELECT 在只读事务内执行（*sql.Tx 不经过 countedDB），连同 BeginTx 显式计入统计。
+	const catalogSelectQueries = 10
+	subscriptionCatalogQueries.Add(s.QueryCount() - before + catalogSelectQueries)
 	return catalog, nil
+}
+
+func (s *Store) loadCatalogNodes(ctx context.Context, tx *sql.Tx) ([]Node, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+nodeCols+` FROM nodes n JOIN servers s ON s.id = n.server_id ORDER BY n.id`)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	defer rows.Close()
+	var out []Node
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan node: %w", err)
+		}
+		out = append(out, *n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) loadCatalogServers(ctx context.Context, tx *sql.Tx) ([]Server, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+serverCols+` FROM servers ORDER BY sort_order ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list servers: %w", err)
+	}
+	defer rows.Close()
+	var out []Server
+	for rows.Next() {
+		server, err := scanServer(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan server: %w", err)
+		}
+		out = append(out, *server)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) loadCatalogChains(ctx context.Context, tx *sql.Tx) ([]Chain, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+chainCols+` FROM chains WHERE deleted_at IS NULL ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("list chains: %w", err)
+	}
+	defer rows.Close()
+	out := []Chain{}
+	for rows.Next() {
+		chain, err := scanChain(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan chain: %w", err)
+		}
+		out = append(out, *chain)
+	}
+	return out, rows.Err()
 }
 
 // PublishedSubscriptionDetails 是当前已发布快照的渲染元数据（不含文件 BLOB）。
@@ -825,13 +932,21 @@ func pruneCandidateSubscriptionBlobsTx(ctx context.Context, tx sqlTx, candidates
 
 // PruneOrphanSubscriptionBlobs 安全垃圾回收：清理不再被任何订阅文件/规则文件/
 // 规则编译缓存引用的孤儿 blob；同时淘汰已无模板规则且无快照引用的规则编译缓存
-// 条目。minAge > 0 时只清理早于该时长的 blob（额外宽限期），minAge == 0 立即清理。
-func (s *Store) PruneOrphanSubscriptionBlobs(ctx context.Context, minAge time.Duration) (int64, error) {
+// 条目；传入 currentRenderVersion 时同时淘汰旧渲染版本的规则编译缓存（旧版本
+// 缓存永不再被当前进程使用，其 blob 仍被规则快照引用时由下面的 NOT EXISTS 保留）。
+// minAge > 0 时只清理早于该时长的 blob（额外宽限期），minAge == 0 立即清理。
+func (s *Store) PruneOrphanSubscriptionBlobs(ctx context.Context, minAge time.Duration, currentRenderVersion ...string) (int64, error) {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	if len(currentRenderVersion) > 0 && currentRenderVersion[0] != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_rule_artifact_cache
+			WHERE render_version != ?`, currentRenderVersion[0]); err != nil {
+			return 0, fmt.Errorf("prune stale render version rule artifact cache: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_rule_artifact_cache
 		WHERE NOT EXISTS (SELECT 1 FROM subscription_rule_files rf
 			WHERE rf.source_sha256 = subscription_rule_artifact_cache.source_sha256)
@@ -863,19 +978,21 @@ func (s *Store) PruneOrphanSubscriptionBlobs(ctx context.Context, minAge time.Du
 // SubscriptionRuleArtifact 是规则产物编译结果的内容寻址缓存条目。
 type SubscriptionRuleArtifact struct {
 	SourceSHA256  string
+	RenderVersion string
 	Format        string
 	ContentType   string
 	Content       []byte
 	ContentSHA256 string
 }
 
-// SubscriptionRuleArtifacts 读取某规则输入摘要的 DB 编译缓存（含三格式产物）。
-func (s *Store) SubscriptionRuleArtifacts(ctx context.Context, sourceSHA256 string) (map[string]SubscriptionRuleArtifact, error) {
-	rows, err := s.conn.QueryContext(ctx, `SELECT c.source_sha256, c.format, c.content_type,
+// SubscriptionRuleArtifacts 读取某规则输入摘要与渲染器版本的 DB 编译缓存
+// （含三格式产物）；不同 render_version 互不命中，避免规则渲染升级后复用陈旧产物。
+func (s *Store) SubscriptionRuleArtifacts(ctx context.Context, sourceSHA256, renderVersion string) (map[string]SubscriptionRuleArtifact, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT c.source_sha256, c.render_version, c.format, c.content_type,
 		c.content_sha256, b.content, b.size_bytes
 		FROM subscription_rule_artifact_cache c
 		LEFT JOIN subscription_content_blobs b ON b.sha256 = c.content_sha256
-		WHERE c.source_sha256 = ?`, sourceSHA256)
+		WHERE c.source_sha256 = ? AND c.render_version = ?`, sourceSHA256, renderVersion)
 	if err != nil {
 		return nil, fmt.Errorf("query subscription rule artifact cache: %w", err)
 	}
@@ -885,7 +1002,7 @@ func (s *Store) SubscriptionRuleArtifacts(ctx context.Context, sourceSHA256 stri
 		var artifact SubscriptionRuleArtifact
 		var content []byte
 		var size sql.NullInt64
-		if err := rows.Scan(&artifact.SourceSHA256, &artifact.Format, &artifact.ContentType,
+		if err := rows.Scan(&artifact.SourceSHA256, &artifact.RenderVersion, &artifact.Format, &artifact.ContentType,
 			&artifact.ContentSHA256, &content, &size); err != nil {
 			return nil, err
 		}
@@ -899,8 +1016,9 @@ func (s *Store) SubscriptionRuleArtifacts(ctx context.Context, sourceSHA256 stri
 	return out, rows.Err()
 }
 
-// SaveSubscriptionRuleArtifacts 把规则编译产物按输入摘要写入 DB 内容寻址缓存。
-func (s *Store) SaveSubscriptionRuleArtifacts(ctx context.Context, sourceSHA256 string, artifacts []SubscriptionRuleArtifact) error {
+// SaveSubscriptionRuleArtifacts 把规则编译产物按输入摘要与渲染器版本写入 DB
+// 内容寻址缓存。
+func (s *Store) SaveSubscriptionRuleArtifacts(ctx context.Context, sourceSHA256, renderVersion string, artifacts []SubscriptionRuleArtifact) error {
 	if len(artifacts) == 0 {
 		return nil
 	}
@@ -917,7 +1035,8 @@ func (s *Store) SaveSubscriptionRuleArtifacts(ctx context.Context, sourceSHA256 
 		}
 		var previous string
 		err = tx.QueryRowContext(ctx, `SELECT content_sha256 FROM subscription_rule_artifact_cache
-			WHERE source_sha256 = ? AND format = ?`, sourceSHA256, artifact.Format).Scan(&previous)
+			WHERE source_sha256 = ? AND render_version = ? AND format = ?`,
+			sourceSHA256, renderVersion, artifact.Format).Scan(&previous)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -925,13 +1044,13 @@ func (s *Store) SaveSubscriptionRuleArtifacts(ctx context.Context, sourceSHA256 
 			candidates = append(candidates, previous)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO subscription_rule_artifact_cache
-			(source_sha256, format, content_sha256, content_type, created_at)
-			VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-			ON CONFLICT(source_sha256, format) DO UPDATE SET
+			(source_sha256, render_version, format, content_sha256, content_type, created_at)
+			VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(source_sha256, render_version, format) DO UPDATE SET
 				content_sha256 = excluded.content_sha256,
 				content_type = excluded.content_type,
 				created_at = CURRENT_TIMESTAMP`,
-			sourceSHA256, artifact.Format, digest, artifact.ContentType); err != nil {
+			sourceSHA256, renderVersion, artifact.Format, digest, artifact.ContentType); err != nil {
 			return fmt.Errorf("save rule artifact cache: %w", err)
 		}
 	}
@@ -969,27 +1088,33 @@ func (s *Store) SubscriptionRuleFile(
 	return file, nil
 }
 
-// subscriptionPreRenderer 按 Store 实例注册 -pre 按需渲染回调（sub.New 注入）。
-var subscriptionPreRenderers sync.Map
+// subscriptionPreRenderer 按 Store 实例保存 -pre 按需渲染回调（sub.New 注入）；
+// 实例字段在 Store.Close() 时置空，避免包级 map 泄漏 *Store / *Server 引用。
+type subscriptionPreRenderer struct {
+	mu sync.RWMutex
+	fn func(ctx context.Context, userID int64, format string) (SubscriptionFile, error)
+}
+
+func (r *subscriptionPreRenderer) set(renderer func(ctx context.Context, userID int64, format string) (SubscriptionFile, error)) {
+	r.mu.Lock()
+	r.fn = renderer
+	r.mu.Unlock()
+}
+
+func (r *subscriptionPreRenderer) get() func(ctx context.Context, userID int64, format string) (SubscriptionFile, error) {
+	r.mu.RLock()
+	renderer := r.fn
+	r.mu.RUnlock()
+	return renderer
+}
+
+func (r *subscriptionPreRenderer) clear() { r.set(nil) }
 
 // SetSubscriptionPreRenderer 注册 -pre 订阅文件按需渲染器：当当前快照没有旧版
 // 落盘的 <format>-pre 行时，PublishedSubscriptionFile 回调渲染器实时生成，保持
-// 面板预览 API 与公共 -pre 路径的兼容。
+// 面板预览 API 与公共 -pre 路径的兼容。仅作用于当前 Store 实例。
 func (s *Store) SetSubscriptionPreRenderer(renderer func(ctx context.Context, userID int64, format string) (SubscriptionFile, error)) {
-	if renderer == nil {
-		subscriptionPreRenderers.Delete(s)
-		return
-	}
-	subscriptionPreRenderers.Store(s, renderer)
-}
-
-func (s *Store) subscriptionPreRenderer() func(ctx context.Context, userID int64, format string) (SubscriptionFile, error) {
-	value, ok := subscriptionPreRenderers.Load(s)
-	if !ok {
-		return nil
-	}
-	renderer, _ := value.(func(ctx context.Context, userID int64, format string) (SubscriptionFile, error))
-	return renderer
+	s.preRenderer.set(renderer)
 }
 
 func (s *Store) PublishedSubscriptionFile(ctx context.Context, userID int64, format string) (SubscriptionFile, error) {
@@ -1009,7 +1134,7 @@ func (s *Store) PublishedSubscriptionFile(ctx context.Context, userID int64, for
 		&contentSHA, &blobSHA, &warningsJSON, &file.GeneratedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		if base, ok := strings.CutSuffix(format, "-pre"); ok {
-			if renderer := s.subscriptionPreRenderer(); renderer != nil {
+			if renderer := s.preRenderer.get(); renderer != nil {
 				return renderer(ctx, userID, base)
 			}
 		}

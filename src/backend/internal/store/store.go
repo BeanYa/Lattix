@@ -409,11 +409,12 @@ CREATE TABLE IF NOT EXISTS subscription_rule_files (
 -- 新进程/新 Server 可直接从 DB 恢复，避免重复解析与渲染大规则集。
 CREATE TABLE IF NOT EXISTS subscription_rule_artifact_cache (
     source_sha256  TEXT NOT NULL,
+    render_version TEXT NOT NULL DEFAULT '',
     format         TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
     content_type   TEXT NOT NULL,
     created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (source_sha256, format)
+    PRIMARY KEY (source_sha256, render_version, format)
 );
 
 CREATE TABLE IF NOT EXISTS published_subscription_snapshots (
@@ -920,9 +921,10 @@ CREATE TABLE IF NOT EXISTS chain_orchestration_states (
 
 // Store 封装 SQLite 数据访问。
 type Store struct {
-	db     *sql.DB
-	conn   *countedDB
-	caches storeCaches
+	db          *sql.DB
+	conn        *countedDB
+	caches      storeCaches
+	preRenderer subscriptionPreRenderer
 }
 
 func (s *Store) Ping(ctx context.Context) error {
@@ -1130,6 +1132,7 @@ func sqliteFilePath(dsn string) (string, bool, error) {
 
 // Close 关闭底层数据库连接。
 func (s *Store) Close() error {
+	s.preRenderer.clear()
 	if s.conn != nil {
 		return s.conn.Close()
 	}
