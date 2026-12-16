@@ -84,6 +84,7 @@ export function setOnUnauthorized(fn: (() => void) | null) {
     fn
       ? () => {
           requester.setCSRFToken(null)
+          requester.clearETagCache()
           fn()
         }
       : null,
@@ -102,12 +103,14 @@ interface AuthSession {
 export const api = {
   login: async (username: string, password: string) => {
     const result = await requester.post<AuthSession>('/api/auth/login', { username, password })
+    requester.clearETagCache()
     requester.setCSRFToken(result.csrf_token)
     return result
   },
   logout: async () => {
     const result = await requester.post<void>('/api/auth/logout', {})
     requester.setCSRFToken(null)
+    requester.clearETagCache()
     return result
   },
   me: async () => {
@@ -120,7 +123,7 @@ export const api = {
     requester.get<DashboardStats>('/api/dashboard/get', undefined, options),
 
   servers: (options?: RequestOptions) =>
-    requester.get<Server[]>('/api/server/list', undefined, options),
+    requester.get<Server[]>('/api/server/list', undefined, { etag: true, ...options }),
   serverMetricSamples: (limit = 30) =>
     requester.get<ServerMetricSeries[]>(
       '/api/server/list-metric-samples',
@@ -305,7 +308,8 @@ export const api = {
       server_id: serverId,
       next_renewal_on: nextRenewalOn,
     }),
-  providers: () => requester.get<Provider[]>('/api/provider/list'),
+  providers: (options?: RequestOptions) =>
+    requester.get<Provider[]>('/api/provider/list', undefined, { etag: true, ...options }),
   createProvider: (name: string, websiteUrl: string) =>
     requester.post<Provider>('/api/provider/create', { name, website_url: websiteUrl }),
   updateProvider: (id: number, name: string, websiteUrl: string) =>
@@ -320,7 +324,7 @@ export const api = {
     requester.post<void>('/api/exchange-rate/delete-custom', { id }),
 
   chains: (options?: RequestOptions) =>
-    requester.get<Chain[]>('/api/chain/list', undefined, options),
+    requester.get<Chain[]>('/api/chain/list', undefined, { etag: true, ...options }),
   orchestrationTemplates: (options?: RequestOptions) =>
     requester.get<OrchestrationTemplate[]>(
       '/api/chain/orchestration-template/list',
@@ -362,7 +366,7 @@ export const api = {
     requester.postObserved<void>('/api/chain/delete', { chain_id: chainId }),
 
   nodes: (options?: RequestOptions) =>
-    requester.get<XrayNode[]>('/api/node/list', undefined, options),
+    requester.get<XrayNode[]>('/api/node/list', undefined, { etag: true, ...options }),
   createNode: (body: CreateNodeRequest) =>
     requester.postObserved<XrayNode>('/api/node/create', body),
   retryNode: (nodeId: number) =>
@@ -373,7 +377,7 @@ export const api = {
     requester.get<ChainShareLink>('/api/node/share-link', { node_id: nodeId, user_id: userId }),
 
   users: (options?: RequestOptions) =>
-    requester.get<SubUser[]>('/api/user/list', undefined, options),
+    requester.get<SubUser[]>('/api/user/list', undefined, { etag: true, ...options }),
   createUser: (
     name: string,
     expiresAt?: string | null,
@@ -430,9 +434,15 @@ export const api = {
       stage,
     }),
   subscriptionCategories: (options?: RequestOptions) =>
-    requester.get<SubscriptionRuleCategory[]>('/api/subscription/categories', undefined, options),
+    requester.get<SubscriptionRuleCategory[]>('/api/subscription/categories', undefined, {
+      etag: true,
+      ...options,
+    }),
   subscriptionTemplates: (options?: RequestOptions) =>
-    requester.get<SubscriptionTemplate[]>('/api/subscription/templates', undefined, options),
+    requester.get<SubscriptionTemplate[]>('/api/subscription/templates', undefined, {
+      etag: true,
+      ...options,
+    }),
   saveSubscriptionTemplate: (body: {
     id?: string
     name: string
@@ -497,9 +507,12 @@ export const api = {
   saveSubscriptionTemplateDefault: (input: SubscriptionDefaultConfig) =>
     requester.postObserved<SubscriptionDefaultConfig>('/api/subscription/template/default', input),
   externalSubscriptions: (options?: RequestOptions) =>
-    requester.get<ExternalSubscription[]>('/api/external-subscription/list', undefined, options),
+    requester.get<ExternalSubscription[]>('/api/external-subscription/list', undefined, {
+      etag: true,
+      ...options,
+    }),
   linkGroups: (options?: RequestOptions) =>
-    requester.get<LinkGroup[]>('/api/link-group/list', undefined, options),
+    requester.get<LinkGroup[]>('/api/link-group/list', undefined, { etag: true, ...options }),
   linkGroupCreate: (input: LinkGroupInput) =>
     requester.postObserved<{ id: number }>('/api/link-group/create', input),
   linkGroupUpdate: (input: LinkGroupInput) =>

@@ -58,6 +58,8 @@ export interface RequestOptions {
   display?: 'foreground' | 'silent'
   traceId?: string
   idempotencyKey?: string
+  /** 为 true 时对 GET 响应启用 ETag 条件请求缓存：自动附带 If-None-Match 并复用 304 缓存数据。 */
+  etag?: boolean
 }
 
 type LifecycleListener = (event: RequestLifecycleEvent) => void
@@ -72,17 +74,55 @@ export function newRequestId(): string {
   return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
 }
 
+interface ETagCacheEntry {
+  etag: string
+  data: unknown
+}
+
+const MAX_ETAG_CACHE_ENTRIES = 128
+
 export class Requester {
   private csrfToken = ''
   private unauthorizedHandler: (() => void) | null = null
   private readonly listeners = new Set<LifecycleListener>()
+  private readonly etagCache = new Map<string, ETagCacheEntry>()
 
   setCSRFToken(token: string | null) {
     this.csrfToken = token ?? ''
   }
 
+  /** 清空 ETag 条件缓存（登出/会话失效时调用，避免跨登录态复用旧数据）。 */
+  clearETagCache() {
+    this.etagCache.clear()
+  }
+
   setUnauthorizedHandler(handler: (() => void) | null) {
     this.unauthorizedHandler = handler
+  }
+
+  /** 主动通知未授权处理器（需鉴权通道如 SSE 探活发现会话失效时复用）。 */
+  notifyUnauthorized() {
+    this.unauthorizedHandler?.()
+  }
+
+  /**
+   * 轻量探活当前会话（GET /api/auth/me，不重试、5s 超时）：
+   * 区分会话失效（AUTH_REQUIRED / 401，并已通知未授权处理器）与临时网络/服务异常。
+   */
+  async probeSession(): Promise<'ok' | 'unauthorized' | 'unknown'> {
+    try {
+      await this.execute<unknown>(
+        'GET',
+        '/api/auth/me',
+        undefined,
+        { display: 'silent', timeoutMs: 5_000 },
+        1,
+      )
+      return 'ok'
+    } catch (error) {
+      if (error instanceof RequestError && isUnauthorizedError(error)) return 'unauthorized'
+      return 'unknown'
+    }
   }
 
   subscribe(listener: LifecycleListener): () => void {
@@ -200,7 +240,7 @@ export class Requester {
       if (contentType.includes('json')) {
         const envelope = await parseEnvelope<never>(response, requestId, traceId, signal)
         const error = businessError(envelope, response.status)
-        if (error.code === 'AUTH_REQUIRED') this.unauthorizedHandler?.()
+        if (isUnauthorizedError(error)) this.notifyUnauthorized()
         throw error
       }
       if (!response.ok) {
@@ -318,13 +358,33 @@ export class Requester {
           headers['Idempotency-Key'] = idempotencyKey
           if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken
         }
+        const etagEnabled = method === 'GET' && options?.etag === true
+        const cached = etagEnabled ? this.etagCache.get(path) : undefined
+        if (cached) headers['If-None-Match'] = cached.etag
         const response = await fetch(path, {
           method,
           credentials: 'include',
           headers,
           body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+          // 手动管理 ETag 条件请求，禁用浏览器隐式缓存以免 304 被浏览器合并吞掉。
+          cache: etagEnabled ? 'no-store' : undefined,
           signal,
         })
+        if (etagEnabled && response.status === 304) {
+          if (!cached) {
+            throw new RequestError({
+              kind: 'protocol',
+              code: 'HTTP_304',
+              message: '服务端返回了 304 但本地没有可复用的 ETag 缓存',
+              httpStatus: response.status,
+              requestId: response.headers.get('X-Request-ID') ?? requestId,
+              traceId: response.headers.get('X-Trace-ID') ?? traceId,
+            })
+          }
+          this.emit({ phase: 'finish', ...lifecycle })
+          cleanup()
+          return cached.data as T
+        }
         const envelope = await parseEnvelope<T>(response, requestId, traceId, signal)
         if (!response.ok) {
           throw new RequestError({
@@ -337,9 +397,11 @@ export class Requester {
           })
         }
         if (envelope.code !== 'OK' && envelope.code !== 'ACCEPTED') {
-          const error = businessError(envelope, response.status)
-          if (error.code === 'AUTH_REQUIRED') this.unauthorizedHandler?.()
-          throw error
+          throw businessError(envelope, response.status)
+        }
+        if (etagEnabled) {
+          const etag = response.headers.get('ETag')
+          if (etag) this.storeETag(path, etag, envelope.data)
         }
         this.emit({ phase: 'finish', ...lifecycle })
         cleanup()
@@ -347,8 +409,13 @@ export class Requester {
       } catch (error) {
         cleanup()
         lastError = normalizeError(error, requestId, traceId, abortSource())
+        if (isUnauthorizedError(lastError)) this.notifyUnauthorized()
         this.emit({ phase: 'finish', ...lifecycle, error: lastError })
-        if (attempt + 1 >= maxAttempts || lastError.kind !== 'transport') {
+        if (
+          attempt + 1 >= maxAttempts ||
+          lastError.kind !== 'transport' ||
+          isUnauthorizedError(lastError)
+        ) {
           throw lastError
         }
         const retryDelay = GET_RETRY_DELAYS_MS[Math.min(attempt, GET_RETRY_DELAYS_MS.length - 1)]
@@ -404,7 +471,7 @@ export class Requester {
       }
       if (envelope.code !== 'OK' && envelope.code !== 'ACCEPTED') {
         const error = businessError(envelope, response.status)
-        if (error.code === 'AUTH_REQUIRED') this.unauthorizedHandler?.()
+        if (isUnauthorizedError(error)) this.notifyUnauthorized()
         throw error
       }
       this.emit({ phase: 'finish', ...lifecycle })
@@ -416,6 +483,14 @@ export class Requester {
       this.emit({ phase: 'finish', ...lifecycle, error: lastError })
       throw lastError
     }
+  }
+
+  private storeETag(path: string, etag: string, data: unknown) {
+    if (!this.etagCache.has(path) && this.etagCache.size >= MAX_ETAG_CACHE_ENTRIES) {
+      const oldest = this.etagCache.keys().next().value
+      if (oldest !== undefined) this.etagCache.delete(oldest)
+    }
+    this.etagCache.set(path, { etag, data })
   }
 
   private emit(event: RequestLifecycleEvent) {
@@ -542,6 +617,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isProtocolCode(value: unknown): value is `HTTP_${number}` {
   return typeof value === 'string' && /^HTTP_[1-5]\d{2}$/.test(value)
+}
+
+function isUnauthorizedError(error: RequestError): boolean {
+  return error.code === 'AUTH_REQUIRED' || error.code === 'HTTP_401' || error.httpStatus === 401
 }
 
 function isMessageId(value: unknown): value is string {

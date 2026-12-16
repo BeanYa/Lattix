@@ -31,6 +31,8 @@ type rpcRouteOptions struct {
 	SafeBodyFields []string
 	BodyLimit      int64
 	SameOrigin     bool
+	ETag           bool // 高频只读列表：基于响应 data 计算弱 ETag 并支持 If-None-Match → 304
+	Stream         bool // 流式响应（SSE）：跳过 gzip 缓冲包装，保证实时 flush
 }
 
 func (s *Server) registerRPC(
@@ -47,6 +49,11 @@ func (s *Server) registerRPC(
 	s.debugRoutes[pattern] = options.Debug
 
 	wrapped := handler
+	if method == http.MethodPost {
+		if topics := eventTopicsForWritePath(path); len(topics) > 0 {
+			wrapped = s.broadcastWriteSuccess(topics, wrapped)
+		}
+	}
 	if options.Idempotent {
 		wrapped = s.requireIdempotency(pattern, wrapped)
 	}
@@ -68,9 +75,15 @@ func (s *Server) registerRPC(
 	} else {
 		wrapped = validateRPCQuery(options.AllowedQuery, wrapped)
 	}
+	if options.ETag {
+		wrapped = s.withETag(wrapped)
+	}
 	// 轻量 gzip 响应压缩：仅对 /api JSON/文本 >2KB 且 Accept-Encoding 含 gzip 生效；
 	// 跳过 WebSocket Upgrade 与已压缩/二进制响应（logging rpc 接口由包装器转发）。
-	wrapped = sub.GzipMiddleware(wrapped).ServeHTTP
+	// 流式 SSE 路由必须绕过 gzip 缓冲，否则事件会被压缩包装器积压无法实时 flush。
+	if !options.Stream {
+		wrapped = sub.GzipMiddleware(wrapped).ServeHTTP
+	}
 	mux.HandleFunc(pattern, wrapped)
 	// 同一路径可能注册多个方法（如 GET/POST /api/setting/sub）：裸路径 405 回退只注册一次。
 	if s.methodFallbacks == nil {
@@ -360,4 +373,197 @@ func (w *rpcCapture) flushTo(target http.ResponseWriter) {
 	}
 	target.WriteHeader(status)
 	_, _ = target.Write(w.body.Bytes())
+}
+
+// broadcastWriteSuccess 在写 RPC 成功（OK/ACCEPTED）返回时统一递增资源域版本并异步广播；
+// 通过包装 ResponseWriter 观察 writeRPC 的 SetRPCOutcome，错误/业务失败不触发。
+func (s *Server) broadcastWriteSuccess(topics []string, next http.HandlerFunc) http.HandlerFunc {
+	copied := append([]string(nil), topics...)
+	return func(w http.ResponseWriter, r *http.Request) {
+		writer := &eventOutcomeWriter{
+			ResponseWriter: w,
+			onSuccess:      func() { s.publishResourceChange(copied...) },
+		}
+		next(writer, r)
+	}
+}
+
+type eventOutcomeWriter struct {
+	http.ResponseWriter
+	onSuccess func()
+	published bool
+}
+
+func (w *eventOutcomeWriter) SetRPCOutcome(code, safeMessage string) {
+	if !w.published && (code == shared.CodeOK || code == shared.CodeAccepted) {
+		w.published = true
+		w.onSuccess()
+	}
+	if target, ok := w.ResponseWriter.(rpcResponseWriter); ok {
+		target.SetRPCOutcome(code, safeMessage)
+	}
+}
+
+func (w *eventOutcomeWriter) RPCIDs() (string, string) {
+	if target, ok := w.ResponseWriter.(rpcResponseWriter); ok {
+		return target.RPCIDs()
+	}
+	return "", ""
+}
+
+func (w *eventOutcomeWriter) ObserveID() string {
+	if target, ok := w.ResponseWriter.(rpcResponseWriter); ok {
+		return target.ObserveID()
+	}
+	return ""
+}
+
+func (w *eventOutcomeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// withETag 是高频只读列表的轻量 ETag 中间件：缓冲响应体，基于 RPC data 字段计算弱 ETag
+// （忽略每次变化的 request_id/trace_id/observe_id），命中 If-None-Match 返回 304 空响应体。
+// 它位于 gzip 中间件内侧：gzip 压缩时按既有约定保持弱 ETag，304 不会被压缩包装器改写。
+func (s *Server) withETag(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			next(w, r)
+			return
+		}
+		buffered := &etagResponseWriter{target: w}
+		next(buffered, r)
+		status := buffered.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		etag, ok := computeRPCDataETag(buffered.body.Bytes())
+		if status != http.StatusOK || !ok {
+			buffered.flush(status)
+			return
+		}
+		header := w.Header()
+		header.Set("ETag", etag)
+		header.Set("Cache-Control", "private, no-cache")
+		addVaryHeader(header, "Accept-Encoding")
+		if etagMatches(r.Header.Values("If-None-Match"), etag) {
+			header.Del("Content-Type")
+			header.Del("Content-Length")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		buffered.flush(status)
+	}
+}
+
+type etagResponseWriter struct {
+	target      http.ResponseWriter
+	body        bytes.Buffer
+	status      int
+	wroteHeader bool
+}
+
+func (w *etagResponseWriter) Header() http.Header { return w.target.Header() }
+
+func (w *etagResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.status = status
+	w.wroteHeader = true
+}
+
+func (w *etagResponseWriter) Write(data []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.body.Write(data)
+}
+
+func (w *etagResponseWriter) flush(status int) {
+	w.target.WriteHeader(status)
+	if w.body.Len() > 0 && status != http.StatusNotModified && status != http.StatusNoContent {
+		_, _ = w.target.Write(w.body.Bytes())
+	}
+}
+
+func (w *etagResponseWriter) SetRPCOutcome(code, safeMessage string) {
+	if target, ok := w.target.(rpcResponseWriter); ok {
+		target.SetRPCOutcome(code, safeMessage)
+	}
+}
+
+func (w *etagResponseWriter) SetIdempotencyReplayed(replayed bool) {
+	if target, ok := w.target.(interface{ SetIdempotencyReplayed(bool) }); ok {
+		target.SetIdempotencyReplayed(replayed)
+	}
+}
+
+func (w *etagResponseWriter) RPCIDs() (string, string) {
+	if target, ok := w.target.(rpcResponseWriter); ok {
+		return target.RPCIDs()
+	}
+	return "", ""
+}
+
+func (w *etagResponseWriter) ObserveID() string {
+	if target, ok := w.target.(rpcResponseWriter); ok {
+		return target.ObserveID()
+	}
+	return ""
+}
+
+func (w *etagResponseWriter) Unwrap() http.ResponseWriter { return w.target }
+
+// computeRPCDataETag 计算 RPC 响应 data 的弱 ETag；非成功信封/无效 JSON 不生成。
+func computeRPCDataETag(body []byte) (string, bool) {
+	if len(body) == 0 {
+		return "", false
+	}
+	var envelope struct {
+		Code    string          `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Code != shared.CodeOK {
+		return "", false
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(envelope.Code))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(envelope.Message))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write(envelope.Data)
+	sum := hash.Sum(nil)
+	return `W/"` + hex.EncodeToString(sum[:16]) + `"`, true
+}
+
+func etagMatches(headerValues []string, etag string) bool {
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, raw := range headerValues {
+		for _, candidate := range strings.Split(raw, ",") {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				continue
+			}
+			if candidate == "*" {
+				return true
+			}
+			candidate = strings.TrimPrefix(candidate, "W/")
+			if candidate == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func addVaryHeader(header http.Header, token string) {
+	for _, value := range header.Values("Vary") {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	header.Add("Vary", token)
 }

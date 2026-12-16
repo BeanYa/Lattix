@@ -110,7 +110,7 @@ export default function Groups() {
     },
     [setGroups, setChains, setExtSubs],
   )
-  usePolling(load, request, 5000)
+  usePolling(load, request, 5000, { topics: ['groups', 'chains', 'users'] })
 
   const linkOptions = useMemo(() => buildLinkOptions(chains), [chains])
 
