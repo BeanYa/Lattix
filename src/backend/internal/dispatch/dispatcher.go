@@ -531,18 +531,45 @@ var commandSentTimeout = 2 * time.Minute
 // server-test.run（可能排在升级后）与 xray.rebuild 均不得按普通 2 分钟阈值误判重发。
 var longCommandSentTimeout = 20 * time.Minute
 
-var longCommandTypes = map[string]bool{
-	shared.TypeUpgradeXray:   true,
-	shared.TypeUpgradeAgent:  true,
-	shared.TypeServerTestRun: true,
-	shared.TypeRebuildXray:   true,
+var longCommandTypeList = []string{
+	shared.TypeUpgradeXray,
+	shared.TypeUpgradeAgent,
+	shared.TypeServerTestRun,
+	shared.TypeRebuildXray,
 }
+
+var longCommandTypes = func() map[string]bool {
+	types := make(map[string]bool, len(longCommandTypeList))
+	for _, typ := range longCommandTypeList {
+		types[typ] = true
+	}
+	return types
+}()
 
 func commandSentTimeoutFor(commandType string) time.Duration {
 	if longCommandTypes[commandType] {
 		return longCommandSentTimeout
 	}
 	return commandSentTimeout
+}
+
+// effectiveSentTimeout 返回命令在当前服务器队列状态下的有效 stale 超时：若同服务器
+// 存在 sent 的长耗时命令（串行队列执行中），其他普通命令有效超时至少提升为
+// longCommandSentTimeout，避免排队等待被 2 分钟阈值误判重发/死信。
+func (d *Dispatcher) effectiveSentTimeout(ctx context.Context, cmd *store.Command) time.Duration {
+	timeout := commandSentTimeoutFor(cmd.Type)
+	if longCommandTypes[cmd.Type] {
+		return timeout
+	}
+	hasLong, err := d.st.HasSentCommandOfTypes(ctx, cmd.ServerID, longCommandTypeList)
+	if err != nil {
+		log.Printf("dispatch: check sent long commands server %d: %v", cmd.ServerID, err)
+		return timeout
+	}
+	if hasLong && longCommandSentTimeout > timeout {
+		return longCommandSentTimeout
+	}
+	return timeout
 }
 
 // 响应落库（MarkCommandAcked / MarkCommandFailedWithError）SQLite BUSY 有界重试参数。
@@ -726,7 +753,7 @@ func (d *Dispatcher) recoverStaleSentCommand(ctx context.Context, serverID, comm
 	if err != nil || cmd.Status != store.CommandStatusSent {
 		return
 	}
-	if !commandDeliveryTimedOut(cmd, commandSentTimeoutFor(cmd.Type)) {
+	if !commandDeliveryTimedOut(cmd, d.effectiveSentTimeout(ctx, cmd)) {
 		return
 	}
 	if cmd.Attempts >= maxCommandAttempts {
@@ -755,12 +782,10 @@ func (d *Dispatcher) ReconcileStaleSentCommands(ctx context.Context) {
 			logRecoveredPanic("ReconcileStaleSentCommands", recovered)
 		}
 	}()
-	queryTimeout := commandSentTimeout
-	if longCommandSentTimeout < queryTimeout {
-		queryTimeout = longCommandSentTimeout
-	}
-	cutoff := time.Now().UTC().Add(-queryTimeout)
-	cmds, err := d.st.StaleSentCommands(ctx, cutoff, staleSentCommandBatchLimit)
+	now := time.Now().UTC()
+	normalCutoff := now.Add(-commandSentTimeout)
+	longCutoff := now.Add(-longCommandSentTimeout)
+	cmds, err := d.st.StaleSentCommandsByPolicy(ctx, normalCutoff, longCutoff, longCommandTypeList, staleSentCommandBatchLimit)
 	if err != nil {
 		log.Printf("dispatch: reconcile stale sent commands: %v", err)
 		return
@@ -768,9 +793,9 @@ func (d *Dispatcher) ReconcileStaleSentCommands(ctx context.Context) {
 	onlineServers := map[int64]bool{}
 	for i := range cmds {
 		cmd := cmds[i]
-		timeout := commandSentTimeoutFor(cmd.Type)
+		timeout := d.effectiveSentTimeout(ctx, &cmd)
 		if !commandDeliveryTimedOut(&cmd, timeout) {
-			continue // 已知长耗时命令仍在正常执行/排队窗口内，绝不误判重发
+			continue // 已知长耗时命令或同服务器长命令阻塞期间不得误判重发
 		}
 		if cmd.Attempts >= maxCommandAttempts {
 			d.deadLetterCommand(ctx, cmd.ServerID, cmd)
@@ -1079,6 +1104,9 @@ func (d *Dispatcher) deadLetterCommand(ctx context.Context, serverID int64, cmd 
 		Detail: d.commandDetail(ctx, cmd, 0, reason),
 	})
 	if task, err := d.st.RevisionTaskByCommandID(ctx, cmd.ID); err == nil && task.Phase == "rollback" {
+		if task.Action == "cleanup_endpoint" && cmd.Type == shared.TypeApplySharedEndpoint {
+			d.applyRollbackEndpointCommandOutcome(ctx, task, &cmd, shared.ApplyResultPayload{}, false, reason)
+		}
 		return // 回滚补偿命令死信只收敛回滚状态，不得触发当前拓扑失败状态机
 	}
 	if h, ok := commandHandlers[cmd.Type]; ok && h.deadLetter != nil {
@@ -1378,7 +1406,16 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 		log.Printf("dispatch: list shared endpoints for server %d: %v", serverID, err)
 		return
 	}
+	rollbackExcluded, exclErr := d.st.RollbackExclusiveEndpointIDs(ctx, serverID)
+	if exclErr != nil {
+		log.Printf("dispatch: rollback cleanup endpoints for server %d: %v", serverID, exclErr)
+		rollbackExcluded = map[int64]bool{}
+	}
 	for _, ep := range endpoints {
+		if rollbackExcluded[ep.ID] {
+			log.Printf("dispatch: reconcile shared endpoint %d on connect skipped: exclusive rollback cleanup endpoint", ep.ID)
+			continue
+		}
 		if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
 			log.Printf("dispatch: reconcile shared endpoint %d on connect skipped: pending apply command already queued/in-flight", ep.ID)
 			continue
@@ -1420,7 +1457,16 @@ func (d *Dispatcher) ReconcileStaleEndpoints(ctx context.Context) {
 			log.Printf("dispatch: reconcile stale endpoints server %d: %v", srv.ID, err)
 			continue
 		}
+		rollbackExcluded, exclErr := d.st.RollbackExclusiveEndpointIDs(ctx, srv.ID)
+		if exclErr != nil {
+			log.Printf("dispatch: rollback cleanup endpoints for server %d: %v", srv.ID, exclErr)
+			rollbackExcluded = map[int64]bool{}
+		}
 		for _, ep := range endpoints {
+			if rollbackExcluded[ep.ID] {
+				log.Printf("dispatch: reconcile stale endpoint %d skipped: exclusive rollback cleanup endpoint", ep.ID)
+				continue
+			}
 			if d.pendingEndpointApplyExists(ctx, srv.ID, ep.ID) {
 				// 单飞去重：该端点已有待执行/在途 apply_shared_endpoint 命令，
 				// 60s 自愈不得重复入队造成命令风暴。
@@ -1942,12 +1988,37 @@ func (d *Dispatcher) finishCommandResponse(serverID int64, requestID string) {
 // 命令自行维护任务状态；其余先通用记账（revision task 结果 + 操作日志），再按命令类型
 // 注册的 handler 处理，未注册的走 payload 通用分支（hop → 链编排，endpoint → 端点状态机，
 // node → 节点状态机）。
+// applyRollbackEndpointCommandOutcome 将 rollback cleanup_endpoint 的 apply_shared_endpoint
+// 回执写入端点状态机（共享端点移除失败 revision 路由后恢复 active/failed）。
+func (d *Dispatcher) applyRollbackEndpointCommandOutcome(ctx context.Context, task *store.ChainRevisionTask, cmd *store.Command, p shared.ApplyResultPayload, success bool, errorMessage string) {
+	if task == nil || task.Action != "cleanup_endpoint" || cmd == nil || cmd.Type != shared.TypeApplySharedEndpoint {
+		return
+	}
+	endpointID := p.EndpointID
+	if endpointID == 0 {
+		var payload shared.ApplySharedEndpointPayload
+		if json.Unmarshal(cmd.Data, &payload) == nil {
+			endpointID = payload.EndpointID
+		}
+	}
+	if endpointID == 0 {
+		return
+	}
+	if _, _, err := d.efsm.ApplyResult(ctx, endpointID, cmd.ID, p.RealizedConfig, success, errorMessage); err != nil {
+		log.Printf("dispatch: rollback cleanup endpoint %d apply result: %v", endpointID, err)
+	}
+}
+
 func (d *Dispatcher) applyCommandOutcome(serverID int64, cmd *store.Command, p shared.ApplyResultPayload,
 	env shared.Envelope, success bool, errorMessage string) {
 	ctx := d.baseCtx()
 	// LKG 回滚补偿命令（phase=rollback）：只同步回滚任务结果与审计日志，绝不触碰
-	// 当前失败/重试拓扑的 chain_hops / node / endpoint 状态机。
+	// 当前失败/重试拓扑的 chain_hops / node / endpoint 状态机；共享端点 cleanup_endpoint
+	// 的 apply_shared_endpoint 回执仍需更新端点状态（active/failed）。
 	if task, err := d.st.RevisionTaskByCommandID(ctx, cmd.ID); err == nil && task.Phase == "rollback" {
+		if task.Action == "cleanup_endpoint" && cmd.Type == shared.TypeApplySharedEndpoint {
+			d.applyRollbackEndpointCommandOutcome(ctx, task, cmd, p, success, errorMessage)
+		}
 		d.syncRevisionTaskResult(ctx, cmd.ID)
 		d.recordCommandOutcome(ctx, serverID, cmd, p, env, success, errorMessage)
 		return

@@ -741,8 +741,13 @@ func (s *Store) SharedEndpointsByServer(ctx context.Context, serverID int64) ([]
 	return endpoints, rows.Err()
 }
 
-// NonActiveEndpointsByServer 返回指定服务器上状态非 active 的共享端点（自愈补发用）。
+// NonActiveEndpointsByServer 返回指定服务器上状态非 active 且不属于回滚清理独占集合的
+// 共享端点（自愈补发用）：避免已回滚清理的失败 revision 新端点被 60s/重连自愈复活。
 func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) ([]SharedEndpoint, error) {
+	excluded, err := s.RollbackExclusiveEndpointIDs(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.conn.QueryContext(ctx,
 		`SELECT `+endpointCols+` FROM shared_endpoints WHERE server_id=? AND status<>?`, serverID, EndpointStatusActive)
 	if err != nil {
@@ -754,6 +759,9 @@ func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) 
 		ep, err := scanEndpoint(rows)
 		if err != nil {
 			return nil, err
+		}
+		if excluded[ep.ID] {
+			continue
 		}
 		endpoints = append(endpoints, *ep)
 	}
@@ -826,6 +834,7 @@ func (s *Store) SharedEndpointReferencedByOthers(ctx context.Context, endpointID
 			)
 			OR EXISTS (
 				SELECT 1 FROM chain_revisions r WHERE r.id = c.desired_revision_id AND r.id <> ?
+				AND NOT EXISTS (SELECT 1 FROM chain_revision_rollbacks rb WHERE rb.revision_id = r.id)
 				AND (json_extract(r.snapshot, '$.endpoint_id') = ? OR json_extract(r.snapshot, '$.service_endpoint_id') = ?)
 			)
 		)`, endpointID, endpointID, endpointID, endpointID, excludeRevisionID, endpointID, endpointID).Scan(&refs)
@@ -833,6 +842,51 @@ func (s *Store) SharedEndpointReferencedByOthers(ctx context.Context, endpointID
 		return false, err
 	}
 	return refs > 0, nil
+}
+
+// RollbackExclusiveEndpointIDs 返回该服务器上属于失败 revision 回滚清理集合、且无其他
+// 已发布/活跃链引用的端点 ID 集合：60s 端点自愈与重连自愈必须排除它们，防止把已回滚
+// 清理（remove_shared_endpoint）的端点重新 ReconcileSharedEndpoint 复活监听；新编辑/Retry
+// 删除回滚状态后端点自动恢复参与部署。
+func (s *Store) RollbackExclusiveEndpointIDs(ctx context.Context, serverID int64) (map[int64]bool, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT CAST(je.value AS INTEGER), rb.revision_id
+		FROM chain_revision_rollbacks rb, json_each(rb.cleanup_endpoint_ids) je
+		JOIN shared_endpoints ep ON ep.id = CAST(je.value AS INTEGER)
+		WHERE ep.server_id = ? AND CAST(je.value AS INTEGER) > 0`, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("query rollback cleanup endpoints: %w", err)
+	}
+	type pair struct{ endpointID, revisionID int64 }
+	var pairs []pair
+	for rows.Next() {
+		var item pair
+		if err := rows.Scan(&item.endpointID, &item.revisionID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pairs = append(pairs, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	excluded := map[int64]bool{}
+	checked := map[pair]bool{}
+	for _, item := range pairs {
+		if excluded[item.endpointID] || checked[item] {
+			continue
+		}
+		checked[item] = true
+		referenced, err := s.SharedEndpointReferencedByOthers(ctx, item.endpointID, item.revisionID)
+		if err != nil {
+			return nil, err
+		}
+		if !referenced {
+			excluded[item.endpointID] = true
+		}
+	}
+	return excluded, nil
 }
 
 func (s *Store) SharedEndpointIDsForAssignments(assignments ...[]UserChainAssignment) []int64 {

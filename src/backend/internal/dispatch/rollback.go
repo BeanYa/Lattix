@@ -49,6 +49,56 @@ type restoreCommandSpec struct {
 	Data json.RawMessage
 }
 
+// rollbackEffects 收集持 rollbackMu 期间仅入队、不立即投递的副作用（待 Flush 的服务器
+// 与待 reconcile 的端点），释放 rollbackMu 后统一执行，避免 Flush 中 deadLetter/oversized
+// 回调 failChain→回滚 触发不可重入锁自死锁。
+type rollbackEffects struct {
+	flushServers       map[int64]bool
+	reconcileEndpoints map[int64]bool
+}
+
+func newRollbackEffects() *rollbackEffects {
+	return &rollbackEffects{flushServers: map[int64]bool{}, reconcileEndpoints: map[int64]bool{}}
+}
+
+func (e *rollbackEffects) addFlush(serverID int64) {
+	if e != nil && serverID != 0 {
+		e.flushServers[serverID] = true
+	}
+}
+
+func (e *rollbackEffects) addReconcileEndpoint(endpointID int64) {
+	if e != nil && endpointID != 0 {
+		e.reconcileEndpoints[endpointID] = true
+	}
+}
+
+// applyRollbackEffects 在释放 rollbackMu 之后执行入队命令的投递与旧端点 reconcile：
+// 先 Flush 回滚补偿命令，再 reconcile 旧已发布端点路由。
+func (d *Dispatcher) applyRollbackEffects(ctx context.Context, effects *rollbackEffects) {
+	if effects == nil {
+		return
+	}
+	servers := make([]int64, 0, len(effects.flushServers))
+	for id := range effects.flushServers {
+		servers = append(servers, id)
+	}
+	sort.Slice(servers, func(i, j int) bool { return servers[i] < servers[j] })
+	for _, serverID := range servers {
+		d.Flush(ctx, serverID)
+	}
+	endpoints := make([]int64, 0, len(effects.reconcileEndpoints))
+	for id := range effects.reconcileEndpoints {
+		endpoints = append(endpoints, id)
+	}
+	sort.Slice(endpoints, func(i, j int) bool { return endpoints[i] < endpoints[j] })
+	for _, endpointID := range endpoints {
+		if err := d.ReconcileSharedEndpoint(ctx, endpointID); err != nil {
+			log.Printf("dispatch: rollback reconcile endpoint %d: %v", endpointID, err)
+		}
+	}
+}
+
 // revisionPieceRefs 从 revision 快照推导该 revision 的完整 piece 集合（含复用件，
 // 而非仅 ApplyKeys）：service/forward/portal/bridge 与 planner materialize 同源。
 func revisionPieceRefs(snapshot store.ChainRevisionSnapshot) map[string]pieceRef {
@@ -150,22 +200,33 @@ func (d *Dispatcher) appliedRevisionPieces(ctx context.Context, revision *store.
 
 // rollbackPublishedChain 是 failChain 的自动 LKG 回滚入口（幂等）。
 func (d *Dispatcher) rollbackPublishedChain(ctx context.Context, chainID int64, reason string) error {
+	effects := newRollbackEffects()
 	d.rollbackMu.Lock()
-	defer d.rollbackMu.Unlock()
 	chain, err := d.st.ChainByID(ctx, chainID)
+	if err == nil {
+		err = d.performLKGRegressionLocked(ctx, chain, reason, effects)
+	}
+	d.rollbackMu.Unlock()
 	if err != nil {
 		return err
 	}
-	return d.performLKGRegressionLocked(ctx, chain, reason)
+	d.applyRollbackEffects(ctx, effects)
+	return nil
 }
 
 func (d *Dispatcher) performLKGRegression(ctx context.Context, chain *store.Chain, reason string) error {
+	effects := newRollbackEffects()
 	d.rollbackMu.Lock()
-	defer d.rollbackMu.Unlock()
-	return d.performLKGRegressionLocked(ctx, chain, reason)
+	err := d.performLKGRegressionLocked(ctx, chain, reason, effects)
+	d.rollbackMu.Unlock()
+	if err != nil {
+		return err
+	}
+	d.applyRollbackEffects(ctx, effects)
+	return nil
 }
 
-func (d *Dispatcher) performLKGRegressionLocked(ctx context.Context, chain *store.Chain, reason string) error {
+func (d *Dispatcher) performLKGRegressionLocked(ctx context.Context, chain *store.Chain, reason string, effects *rollbackEffects) error {
 	if chain == nil || chain.PublishedRevisionID == 0 || chain.DesiredRevisionID == 0 ||
 		chain.DesiredRevisionID == chain.PublishedRevisionID {
 		return nil
@@ -188,7 +249,7 @@ func (d *Dispatcher) performLKGRegressionLocked(ctx context.Context, chain *stor
 	// 幂等：同一失败 revision 已记录回滚计划时只补齐未完成的补偿任务。
 	if existing, stateErr := d.st.ChainRollbackByRevision(ctx, desired.ID); stateErr == nil &&
 		existing.TargetRevisionID == published.ID {
-		return d.enqueuePendingRollbackTasks(ctx, desired, published.ID)
+		return d.enqueuePendingRollbackTasks(ctx, desired, published.ID, effects)
 	} else if stateErr != nil && !errors.Is(stateErr, store.ErrNotFound) {
 		return stateErr
 	}
@@ -309,23 +370,19 @@ func (d *Dispatcher) performLKGRegressionLocked(ctx context.Context, chain *stor
 		return err
 	}
 	// 共享入口 staged 路由回滚：失败 revision 已不参与 staged 集合（rollback 表排除），
-	// 按已发布快照重新 reconcile 旧入口/旧 hy2 出口端点，把路由恢复为 LKG。
+	// 旧入口/旧 hy2 出口端点的 reconcile 收集到释放锁后执行（避免持锁 Flush 死锁）。
 	if endpointID != 0 {
-		if err := d.ReconcileSharedEndpoint(ctx, endpointID); err != nil {
-			log.Printf("dispatch: chain %d rollback reconcile published endpoint %d: %v", chain.ID, endpointID, err)
-		}
+		effects.addReconcileEndpoint(endpointID)
 	}
 	if published.Snapshot.ServiceEndpointID != 0 && (serviceEndpointChanged || endpointTouched) &&
 		published.Snapshot.ServiceEndpointID != endpointID {
-		if err := d.ReconcileSharedEndpoint(ctx, published.Snapshot.ServiceEndpointID); err != nil {
-			log.Printf("dispatch: chain %d rollback reconcile published service endpoint %d: %v", chain.ID, published.Snapshot.ServiceEndpointID, err)
-		}
+		effects.addReconcileEndpoint(published.Snapshot.ServiceEndpointID)
 	}
 	reloaded, err := d.st.ChainRevisionByID(ctx, desired.ID)
 	if err != nil {
 		return err
 	}
-	if err := d.enqueuePendingRollbackTasks(ctx, reloaded, published.ID); err != nil {
+	if err := d.enqueuePendingRollbackTasks(ctx, reloaded, published.ID, effects); err != nil {
 		log.Printf("dispatch: chain %d rollback enqueue tasks: %v", chain.ID, err)
 	}
 	d.recordOperation(logging.OperationEvent{
@@ -351,7 +408,8 @@ func (d *Dispatcher) performLKGRegressionLocked(ctx context.Context, chain *stor
 }
 
 // enqueuePendingRollbackTasks 入队仍未创建的 rollback 补偿任务（pending 状态）。
-func (d *Dispatcher) enqueuePendingRollbackTasks(ctx context.Context, desired *store.ChainRevision, publishedRevisionID int64) error {
+// 调用方必须持有 rollbackMu；命令只入队不 Flush（副作用收集到 effects 释放锁后执行）。
+func (d *Dispatcher) enqueuePendingRollbackTasks(ctx context.Context, desired *store.ChainRevision, publishedRevisionID int64, effects *rollbackEffects) error {
 	if !d.rollbackWorkValid(ctx, desired.ID, publishedRevisionID) {
 		return nil
 	}
@@ -363,7 +421,7 @@ func (d *Dispatcher) enqueuePendingRollbackTasks(ctx context.Context, desired *s
 		if task.Phase != "rollback" || task.Status != store.RevisionTaskPending {
 			continue
 		}
-		if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task); err != nil {
+		if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task, effects); err != nil {
 			log.Printf("dispatch: revision %d enqueue rollback task %s: %v", desired.ID, task.TaskKey, err)
 		}
 	}
@@ -397,21 +455,15 @@ func (d *Dispatcher) rollbackWorkValid(ctx context.Context, failedRevisionID, pu
 	return true
 }
 
-func (d *Dispatcher) enqueueRollbackTask(ctx context.Context, failedRevisionID, publishedRevisionID int64, task store.ChainRevisionTask) error {
+func (d *Dispatcher) enqueueRollbackTask(ctx context.Context, failedRevisionID, publishedRevisionID int64, task store.ChainRevisionTask, effects *rollbackEffects) error {
 	if task.Status != store.RevisionTaskPending {
 		return nil
 	}
 	if !d.rollbackWorkValid(ctx, failedRevisionID, publishedRevisionID) {
 		return nil
 	}
-	switch task.Action {
-	case "cleanup_endpoint":
-		if err := d.cleanupFailedSharedEndpoint(ctx, task.HopID, failedRevisionID); err != nil {
-			_ = d.st.SetRevisionTaskResult(ctx, task.ID, false, err.Error())
-			return err
-		}
-		_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
-		return nil
+	if task.Action == "cleanup_endpoint" {
+		return d.enqueueEndpointCleanupTask(ctx, failedRevisionID, task, effects)
 	}
 	srv, err := d.st.ServerByID(ctx, task.ServerID)
 	if err != nil {
@@ -429,10 +481,10 @@ func (d *Dispatcher) enqueueRollbackTask(ctx context.Context, failedRevisionID, 
 	switch task.Action {
 	case "remove":
 		if task.Kind == RevisionPieceService {
-			_, err = d.enqueueRevisionTask(ctx, task.ServerID, shared.TypeRemoveNode,
+			_, err = d.queueRevisionTask(ctx, task.ServerID, shared.TypeRemoveNode,
 				shared.RemoveNodePayload{NodeID: task.HopID}, failedRevisionID, task.TaskKey)
 		} else {
-			_, err = d.enqueueRevisionTask(ctx, task.ServerID, shared.TypeRemoveChainHop,
+			_, err = d.queueRevisionTask(ctx, task.ServerID, shared.TypeRemoveChainHop,
 				shared.RemoveChainHopPayload{HopID: task.HopID, Kind: task.Kind}, failedRevisionID, task.TaskKey)
 		}
 	case "restore":
@@ -443,13 +495,76 @@ func (d *Dispatcher) enqueueRollbackTask(ctx context.Context, failedRevisionID, 
 			_ = d.st.SetRevisionTaskResult(ctx, task.ID, false, specErr.Error())
 			return specErr
 		}
-		_, err = d.enqueueRevisionTask(ctx, task.ServerID, spec.Type, spec.Data, failedRevisionID, task.TaskKey)
+		_, err = d.queueRevisionTask(ctx, task.ServerID, spec.Type, spec.Data, failedRevisionID, task.TaskKey)
 	default:
 		err = fmt.Errorf("unknown rollback action %q", task.Action)
 	}
 	if err != nil {
 		return err
 	}
+	effects.addFlush(task.ServerID)
+	return nil
+}
+
+// enqueueEndpointCleanupTask 处理失败 revision 新增端点的清理补偿任务（持 rollbackMu）：
+//   - 无其他引用：Active/Applying 端点同步收敛 DB 为 pending 清空 realized，入队
+//     remove_shared_endpoint 并关联 rollback task 等待真实回执（不提前 ack）；
+//   - 仍被其他发布链共享：仅 reconcile 移除失败 revision 的 staged 路由，入队
+//     apply_shared_endpoint 同样关联 rollback task 等待回执。
+func (d *Dispatcher) enqueueEndpointCleanupTask(ctx context.Context, failedRevisionID int64, task store.ChainRevisionTask, effects *rollbackEffects) error {
+	ep, err := d.st.SharedEndpointByID(ctx, task.HopID)
+	if errors.Is(err, store.ErrNotFound) {
+		_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	srv, err := d.st.ServerByID(ctx, ep.ServerID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
+			return nil
+		}
+		return err
+	}
+	if srv.IsExternal() {
+		_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
+		return nil
+	}
+	referencedByOthers, err := d.st.SharedEndpointReferencedByOthers(ctx, ep.ID, failedRevisionID)
+	if err != nil {
+		return err
+	}
+	if referencedByOthers {
+		_, server, payload, skip, err := d.prepareSharedEndpointPayload(ctx, ep.ID, 0, nil)
+		if err != nil {
+			return err
+		}
+		if skip {
+			_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
+			return nil
+		}
+		if err := d.efsm.Transition(ctx, ep.ID, store.EndpointStatusApplying, "回滚清理失败 revision 端点路由", nil); err != nil {
+			return err
+		}
+		if _, err := d.queueRevisionTask(ctx, server.ID, shared.TypeApplySharedEndpoint, payload, failedRevisionID, task.TaskKey); err != nil {
+			return err
+		}
+		effects.addFlush(server.ID)
+		return nil
+	}
+	// 无其他引用：Active/Applying 同步收敛 DB 状态，避免 DB Active 而 Agent 已 remove。
+	if ep.Status == store.EndpointStatusActive || ep.Status == store.EndpointStatusApplying {
+		if err := d.st.SetSharedEndpointPending(ctx, ep.ID); err != nil && !errors.Is(err, store.ErrStateTransition) {
+			return err
+		}
+	}
+	if _, err := d.queueRevisionTask(ctx, ep.ServerID, shared.TypeRemoveSharedEndpoint,
+		shared.RemoveSharedEndpointPayload{EndpointID: ep.ID}, failedRevisionID, task.TaskKey); err != nil {
+		return err
+	}
+	effects.addFlush(ep.ServerID)
 	return nil
 }
 
@@ -695,48 +810,6 @@ func (d *Dispatcher) buildSnapshotForwardSpec(ctx context.Context, published *st
 	return spec, nil
 }
 
-// cleanupFailedSharedEndpoint 处理失败 revision 新增的入口/hy2 端点：
-//   - 无其他链/修订引用：从 Agent 下线监听（remove_shared_endpoint）并清空 realized，
-//     保留 shared_endpoints 行供 RetryChain/再次编辑复用；
-//   - 仍被其他链共享：按已发布链 reconcile 移除失败 revision 的 staged 路由。
-func (d *Dispatcher) cleanupFailedSharedEndpoint(ctx context.Context, endpointID, failedRevisionID int64) error {
-	ep, err := d.st.SharedEndpointByID(ctx, endpointID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	srv, err := d.st.ServerByID(ctx, ep.ServerID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		return err
-	}
-	if srv.IsExternal() {
-		return nil
-	}
-	referencedByOthers, err := d.st.SharedEndpointReferencedByOthers(ctx, endpointID, failedRevisionID)
-	if err != nil {
-		return err
-	}
-	if referencedByOthers {
-		return d.ReconcileSharedEndpoint(ctx, endpointID)
-	}
-	// 无其他引用：下发 remove_shared_endpoint 下线监听。failed/active 状态保留
-	// status/error/last_apply_result_id（失败原因展示与并发回执校验依赖），其余状态
-	// 清空 realized 置 pending；下次 reconcile/retry 会重新置 applying 并部署。
-	if ep.Status != store.EndpointStatusFailed && ep.Status != store.EndpointStatusActive {
-		if err := d.st.SetSharedEndpointPending(ctx, endpointID); err != nil && !errors.Is(err, store.ErrStateTransition) {
-			return err
-		}
-	}
-	_, err = d.Enqueue(ctx, ep.ServerID, shared.TypeRemoveSharedEndpoint,
-		shared.RemoveSharedEndpointPayload{EndpointID: endpointID})
-	return err
-}
-
 // refreshRollbackStatus 根据 rollback 任务终态刷新失败 revision 快照上的回滚状态，
 // 并记录完成/失败事件（失败同时告警）。
 func (d *Dispatcher) refreshRollbackStatus(ctx context.Context, revisionID int64) {
@@ -820,10 +893,17 @@ func (d *Dispatcher) refreshRollbackStatus(ctx context.Context, revisionID int64
 	}
 }
 
+// rollbackEndpointCleanupMaxAttempts 是 cleanup_endpoint 任务失败后的最大重试次数上限
+// （按端点历史清理命令数估算，防止永久坏端点无限重试；超限保持 failed 并由 alert 告警）。
+var rollbackEndpointCleanupMaxAttempts = 10
+
 // ReconcileChainRollbacks 周期/启动自愈 LKG 回滚：
 //   - 已失败且已发布旧 revision 的链缺少 Rollback 状态（提交失败后崩溃窗口）→ 补做回滚；
 //   - 已有 Rollback 但补偿任务 pending/queued 悬空/终态结果未回写 → 收敛任务并刷新状态；
+//   - CleanupEndpointIDs 缺失清理任务补建，失败 remove/apply 清理任务有界重试；
 //   - 回滚目标端点未生效且无在途命令 → 重新 reconcile 旧端点路由。
+//
+// 持锁期间只做 DB 状态与命令入队（不 Flush/reconcile），释放锁后统一执行副作用。
 func (d *Dispatcher) ReconcileChainRollbacks(ctx context.Context) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -834,67 +914,118 @@ func (d *Dispatcher) ReconcileChainRollbacks(ctx context.Context) {
 		return
 	}
 	defer d.rollbackReconcileMu.Unlock()
-	// 与 failChain 回滚、RetryChain、ForcePublishRevision、EditChainTopology 共享
-	// rollbackMu：整个回滚自愈期间持锁，避免补偿任务与用户新编排交叉反转数据面。
-	d.rollbackMu.Lock()
-	defer d.rollbackMu.Unlock()
-	chains, err := d.st.ListChains(ctx)
-	if err != nil {
-		log.Printf("dispatch: reconcile chain rollbacks: list chains: %v", err)
-		return
-	}
-	for i := range chains {
-		chain := chains[i]
-		if chain.PublishedRevisionID == 0 || chain.DesiredRevisionID == 0 ||
-			(chain.Status != store.ChainStatusActiveFailed && chain.Status != store.ChainStatusFailed) {
-			continue
+	effects := newRollbackEffects()
+	err := func() error {
+		// 与 failChain 回滚、RetryChain、ForcePublishRevision、EditChainTopology 共享
+		// rollbackMu：整个回滚自愈状态/入队阶段持锁，避免补偿任务与新编排交叉反转数据面。
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		chains, err := d.st.ListChains(ctx)
+		if err != nil {
+			return fmt.Errorf("list chains: %w", err)
 		}
-		desired, err := d.st.DesiredChainRevision(ctx, chain.ID)
-		if err != nil || desired.ID == chain.PublishedRevisionID {
-			continue
-		}
-		state, stateErr := d.st.ChainRollbackByRevision(ctx, desired.ID)
-		if errors.Is(stateErr, store.ErrNotFound) {
-			// 崩溃窗口：链已置失败但尚未落地回滚计划，立即补做（幂等）。
-			if err := d.performLKGRegressionLocked(ctx, &chain, chain.Error); err != nil {
-				log.Printf("dispatch: recover rollback chain %d revision %d: %v", chain.ID, desired.ID, err)
-			}
-			continue
-		}
-		if stateErr != nil {
-			log.Printf("dispatch: load rollback state revision %d: %v", desired.ID, stateErr)
-			continue
-		}
-		d.reconcileRollbackTasks(ctx, desired, state.TargetRevisionID)
-		d.refreshRollbackStatus(ctx, desired.ID)
-		for _, endpointID := range []int64{state.EndpointID, state.ServiceEndpointID} {
-			if endpointID == 0 {
+		for i := range chains {
+			chain := chains[i]
+			if chain.PublishedRevisionID == 0 || chain.DesiredRevisionID == 0 ||
+				(chain.Status != store.ChainStatusActiveFailed && chain.Status != store.ChainStatusFailed) {
 				continue
 			}
-			if ep, err := d.st.SharedEndpointByID(ctx, endpointID); err == nil &&
-				ep.Status != store.EndpointStatusActive &&
-				!d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
-				if err := d.ReconcileSharedEndpoint(ctx, ep.ID); err != nil {
-					log.Printf("dispatch: reconcile rollback endpoint %d: %v", ep.ID, err)
+			desired, err := d.st.DesiredChainRevision(ctx, chain.ID)
+			if err != nil || desired.ID == chain.PublishedRevisionID {
+				continue
+			}
+			state, stateErr := d.st.ChainRollbackByRevision(ctx, desired.ID)
+			if errors.Is(stateErr, store.ErrNotFound) {
+				// 崩溃窗口：链已置失败但尚未落地回滚计划，立即补做（幂等）。
+				if err := d.performLKGRegressionLocked(ctx, &chain, chain.Error, effects); err != nil {
+					log.Printf("dispatch: recover rollback chain %d revision %d: %v", chain.ID, desired.ID, err)
+				}
+				continue
+			}
+			if stateErr != nil {
+				log.Printf("dispatch: load rollback state revision %d: %v", desired.ID, stateErr)
+				continue
+			}
+			d.reconcileRollbackTasks(ctx, desired, state, effects)
+			d.refreshRollbackStatus(ctx, desired.ID)
+			for _, endpointID := range []int64{state.EndpointID, state.ServiceEndpointID} {
+				if endpointID == 0 {
+					continue
+				}
+				if ep, err := d.st.SharedEndpointByID(ctx, endpointID); err == nil &&
+					ep.Status != store.EndpointStatusActive &&
+					!d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
+					effects.addReconcileEndpoint(ep.ID)
 				}
 			}
 		}
+		return nil
+	}()
+	if err != nil {
+		log.Printf("dispatch: reconcile chain rollbacks: %v", err)
 	}
+	d.applyRollbackEffects(ctx, effects)
 }
 
-func (d *Dispatcher) reconcileRollbackTasks(ctx context.Context, desired *store.ChainRevision, publishedRevisionID int64) {
+func hasRollbackCleanupTask(tasks []store.ChainRevisionTask, endpointID int64) bool {
+	for _, task := range tasks {
+		if task.Phase == "rollback" && task.Action == "cleanup_endpoint" && task.HopID == endpointID {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Dispatcher) cleanupEndpointRetryAllowed(ctx context.Context, endpointID int64) (bool, error) {
+	count, err := d.st.CountEndpointCleanupCommands(ctx, endpointID)
+	if err != nil {
+		return false, err
+	}
+	return count < rollbackEndpointCleanupMaxAttempts, nil
+}
+
+func (d *Dispatcher) reconcileRollbackTasks(ctx context.Context, desired *store.ChainRevision, state *store.ChainRollbackState, effects *rollbackEffects) {
 	tasks, err := d.st.RevisionTasks(ctx, desired.ID)
 	if err != nil {
 		log.Printf("dispatch: revision %d rollback tasks: %v", desired.ID, err)
 		return
 	}
+	// 兜底补建失败 revision 新增端点缺失的 rollback cleanup 任务（兼容旧状态/异常窗口）。
+	for _, endpointID := range state.CleanupEndpointIDs {
+		if endpointID <= 0 || hasRollbackCleanupTask(tasks, endpointID) {
+			continue
+		}
+		ep, epErr := d.st.SharedEndpointByID(ctx, endpointID)
+		if errors.Is(epErr, store.ErrNotFound) {
+			continue
+		}
+		if epErr != nil {
+			log.Printf("dispatch: revision %d cleanup endpoint %d: %v", desired.ID, endpointID, epErr)
+			continue
+		}
+		key := fmt.Sprintf("rollback/cleanup_endpoint/%d", endpointID)
+		taskID, addErr := d.st.AddRevisionTask(ctx, store.ChainRevisionTask{
+			RevisionID: desired.ID, TaskKey: key, Phase: "rollback", Action: "cleanup_endpoint",
+			Kind: "shared_endpoint", HopID: endpointID, ServerID: ep.ServerID,
+		})
+		if addErr != nil {
+			log.Printf("dispatch: revision %d add cleanup endpoint task %d: %v", desired.ID, endpointID, addErr)
+			continue
+		}
+		tasks = append(tasks, store.ChainRevisionTask{
+			ID: taskID, RevisionID: desired.ID, TaskKey: key, Phase: "rollback",
+			Action: "cleanup_endpoint", Kind: "shared_endpoint", HopID: endpointID,
+			ServerID: ep.ServerID, Status: store.RevisionTaskPending,
+		})
+	}
+	publishedRevisionID := state.TargetRevisionID
 	for _, task := range tasks {
 		if task.Phase != "rollback" {
 			continue
 		}
 		switch task.Status {
 		case store.RevisionTaskPending:
-			if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task); err != nil {
+			if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task, effects); err != nil {
 				log.Printf("dispatch: revision %d enqueue rollback task %s: %v", desired.ID, task.TaskKey, err)
 			}
 		case store.RevisionTaskQueued:
@@ -912,7 +1043,7 @@ func (d *Dispatcher) reconcileRollbackTasks(ctx context.Context, desired *store.
 				if reset {
 					task.Status = store.RevisionTaskPending
 					task.CommandID = 0
-					if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task); err != nil {
+					if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task, effects); err != nil {
 						log.Printf("dispatch: revision %d re-enqueue rollback task %s: %v", desired.ID, task.TaskKey, err)
 					}
 				}
@@ -921,6 +1052,30 @@ func (d *Dispatcher) reconcileRollbackTasks(ctx context.Context, desired *store.
 			switch cmd.Status {
 			case store.CommandStatusAcked, store.CommandStatusFailed, store.CommandStatusAbandoned:
 				d.syncRevisionTaskResult(ctx, cmd.ID)
+			}
+		case store.RevisionTaskFailed:
+			if task.Action != "cleanup_endpoint" {
+				continue
+			}
+			allowed, allowErr := d.cleanupEndpointRetryAllowed(ctx, task.HopID)
+			if allowErr != nil {
+				log.Printf("dispatch: cleanup endpoint retry check %d: %v", task.HopID, allowErr)
+				continue
+			}
+			if !allowed {
+				continue
+			}
+			reset, resetErr := d.st.ResetFailedRollbackTask(ctx, task.ID, task.CommandID)
+			if resetErr != nil {
+				log.Printf("dispatch: reset failed cleanup task %d: %v", task.ID, resetErr)
+				continue
+			}
+			if reset {
+				task.Status = store.RevisionTaskPending
+				task.CommandID = 0
+				if err := d.enqueueRollbackTask(ctx, desired.ID, publishedRevisionID, task, effects); err != nil {
+					log.Printf("dispatch: revision %d re-enqueue cleanup endpoint task %s: %v", desired.ID, task.TaskKey, err)
+				}
 			}
 		}
 	}

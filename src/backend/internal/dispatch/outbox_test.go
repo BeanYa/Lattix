@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -472,4 +473,155 @@ func TestPublishOutboxMaxAttemptsDeadLetter(t *testing.T) {
 	if gotCalls != 2 {
 		t.Fatalf("dead outbox handler called %d times, want 2", gotCalls)
 	}
+}
+
+// TestPublishOutboxCleanupOldWaitsForPendingApply 覆盖 R4：cleanup_old 遇到旧端点在途
+// apply 时不得提前标 done，而应退避重试；待旧命令终态后真正完成清理。
+func TestPublishOutboxCleanupOldWaitsForPendingApply(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "nat-old", Address: "nat.example.com", BootstrapToken: "tok",
+		MachineType:  store.MachineTypeNAT,
+		AllowedPorts: `[{"pub_start":20000,"pub_end":20009,"listen_start":30000,"listen_end":30009}]`,
+		CountryCode:  "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConfig := json.RawMessage(`{"protocol":"vless","port":40000,"template":{}}`)
+	oldEndpoint, _, err := st.EnsureSharedEndpoint(ctx, serverID, shared.ProtocolVLESS, 40000, "profile-old", oldConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingPayload, _ := json.Marshal(shared.ApplySharedEndpointPayload{EndpointID: oldEndpoint.ID})
+	pendingReq := shared.NewMessageID()
+	pendingID, err := st.EnqueueCommand(ctx, pendingReq, pendingReq, serverID, shared.TypeApplySharedEndpoint, pendingPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkCommandSent(ctx, pendingID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnqueuePublishOutbox(ctx, "test:cleanup-old", store.OutboxKindEndpointReconcile,
+		oldEndpoint.ID, map[string]any{"action": "cleanup_old"}); err != nil {
+		t.Fatal(err)
+	}
+	req := &fakeRequester{online: map[int64]bool{serverID: true}}
+	d := New(st, req, Options{}, Events{})
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := st.PublishOutboxPending(ctx, 10)
+	if err != nil || len(pending) != 1 || pending[0].Attempts != 1 || pending[0].LastError == "" {
+		t.Fatalf("cleanup_old must retry while old apply pending: %+v, %v", pending, err)
+	}
+	if _, err := st.SharedEndpointByID(ctx, oldEndpoint.ID); err != nil {
+		t.Fatalf("cleanup_old ran before pending apply finished: %v", err)
+	}
+	if removes, _ := st.CommandsByType(ctx, shared.TypeRemoveSharedEndpoint); len(removes) != 0 {
+		t.Fatalf("cleanup_old enqueued remove despite pending apply: %+v", removes)
+	}
+	if _, err := st.MarkCommandFailedWithError(ctx, pendingID, "old apply finished"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResetPublishOutboxBackoff(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SharedEndpointByID(ctx, oldEndpoint.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cleanup_old did not delete replaced endpoint: %v", err)
+	}
+	removes, err := st.CommandsByType(ctx, shared.TypeRemoveSharedEndpoint)
+	if err != nil || len(removes) != 1 {
+		t.Fatalf("cleanup_old remove commands = %+v, %v", removes, err)
+	}
+	var removePayload shared.RemoveSharedEndpointPayload
+	if err := json.Unmarshal(removes[0].Data, &removePayload); err != nil || removePayload.EndpointID != oldEndpoint.ID {
+		t.Fatalf("cleanup_old remove payload = %+v (%v)", removePayload, err)
+	}
+	if pending, err := st.PublishOutboxPending(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("cleanup_old outbox still pending: %+v, %v", pending, err)
+	}
+}
+
+// TestPublishOutboxReconcileRetriesWhenPendingPayloadStale 覆盖 R4：reconcile 仅在
+// 在途 apply 载荷确实覆盖期望状态时跳过；载荷过期则退避重试直至下发最新期望。
+func TestPublishOutboxReconcileRetriesWhenPendingPayloadStale(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "entry", Address: "entry.example.com", BootstrapToken: "tok",
+		MachineType: store.MachineTypeDirect, CountryCode: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := json.RawMessage(`{"protocol":"vless","port":443,"template":{}}`)
+	endpoint, _, err := st.EnsureSharedEndpoint(ctx, serverID, shared.ProtocolVLESS, 443, "profile", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalePayload, _ := json.Marshal(shared.ApplySharedEndpointPayload{
+		EndpointID: endpoint.ID, Config: shared.VirtualConfig{Protocol: shared.ProtocolVLESS, Template: json.RawMessage(`{}`)},
+	})
+	reqID := shared.NewMessageID()
+	staleID, err := st.EnqueueCommand(ctx, reqID, reqID, serverID, shared.TypeApplySharedEndpoint, stalePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkCommandSent(ctx, staleID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnqueuePublishOutbox(ctx, "test:reconcile-stale", store.OutboxKindEndpointReconcile,
+		endpoint.ID, map[string]any{"action": "reconcile"}); err != nil {
+		t.Fatal(err)
+	}
+	req := &fakeRequester{online: map[int64]bool{serverID: true}}
+	d := New(st, req, Options{}, Events{})
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := st.PublishOutboxPending(ctx, 10)
+	if err != nil || len(pending) != 1 || pending[0].Attempts != 1 || pending[0].LastError == "" {
+		t.Fatalf("reconcile with stale pending payload must retry: %+v, %v", pending, err)
+	}
+	if got := len(mustCommandsByType(t, st, shared.TypeApplySharedEndpoint)); got != 1 {
+		t.Fatalf("stale reconcile enqueued extra apply command: %d", got)
+	}
+	if _, err := st.MarkCommandFailedWithError(ctx, staleID, "stale apply terminal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResetPublishOutboxBackoff(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ProcessPublishOutboxOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	commands := mustCommandsByType(t, st, shared.TypeApplySharedEndpoint)
+	if len(commands) != 2 || commands[1].ID <= commands[0].ID {
+		t.Fatalf("reconcile did not enqueue fresh apply command: %+v", commands)
+	}
+	if pending, err := st.PublishOutboxPending(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("reconcile outbox still pending: %+v, %v", pending, err)
+	}
+}
+
+func mustCommandsByType(t *testing.T, st *store.Store, typ string) []store.Command {
+	t.Helper()
+	cmds, err := st.CommandsByType(context.Background(), typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cmds
 }

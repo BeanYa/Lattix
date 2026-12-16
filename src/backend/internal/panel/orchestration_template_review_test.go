@@ -415,7 +415,7 @@ func TestTemplateSyncRejectsSupersededEntryConfirmation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantStatus := store.EndpointStatusActive
+			wantStatus := store.EndpointStatusPending // untracked success is cleaned/converged by rollback
 			if failure != "" {
 				wantStatus = store.EndpointStatusFailed
 			}

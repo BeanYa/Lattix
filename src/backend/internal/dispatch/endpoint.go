@@ -28,28 +28,50 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 			d.Flush(ctx, flushServer)
 		}
 	}()
+	_, server, payload, skip, err := d.prepareSharedEndpointPayload(ctx, endpointID, revisionID, realizedPayload)
+	if err != nil || skip {
+		return err
+	}
+	if err := d.efsm.Transition(ctx, endpointID, store.EndpointStatusApplying, "下发端点部署命令", nil); err != nil {
+		return err
+	}
+	if revisionID == 0 {
+		_, err = d.enqueueCommand(ctx, server.ID, shared.TypeApplySharedEndpoint, payload)
+	} else {
+		_, err = d.queueRevisionTask(ctx, server.ID, shared.TypeApplySharedEndpoint, payload, revisionID, store.RevisionPieceEntry)
+	}
+	if err == nil {
+		flushServer = server.ID
+	}
+	return err
+}
+
+// prepareSharedEndpointPayload 构建共享端点完整期望状态文档（纯构建，不含状态
+// 迁移/命令入队/Flush），供正常 reconcile 与回滚端点清理复用。skip=true 表示无需
+// 下发（外部直链服务器或 realizedPayload 与当前期望完全一致）。
+func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointID, revisionID int64, realizedPayload json.RawMessage) (*store.SharedEndpoint, *store.Server, shared.ApplySharedEndpointPayload, bool, error) {
 	endpoint, err := d.st.SharedEndpointByID(ctx, endpointID)
 	if err != nil {
-		return err
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 	}
 	var config shared.VirtualConfig
 	if err := json.Unmarshal(endpoint.ConfigTemplate, &config); err != nil {
-		return fmt.Errorf("decode shared endpoint %d: %w", endpointID, err)
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, fmt.Errorf("decode shared endpoint %d: %w", endpointID, err)
+	}
+	server, err := d.st.ServerByID(ctx, endpoint.ServerID)
+	if err != nil {
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 	}
 	// hy2 出口共享监听（P4 §3.2）：无路由（出口即终点，freedom 出站）；
 	// clients = 入口终结链的 tunnel 身份 ∪ 端到端链的业务用户 UUID。
 	if endpoint.Protocol == shared.ProtocolHysteria2 {
 		chains, err := d.st.ChainsByServiceEndpoint(ctx, endpointID)
 		if err != nil {
-			return err
+			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 		}
 		payload := shared.ApplySharedEndpointPayload{EndpointID: endpointID, Config: config}
-		server, err := d.st.ServerByID(ctx, endpoint.ServerID)
-		if err != nil {
-			return err
-		}
 		if server.IsExternal() {
-			return nil
+			return endpoint, server, payload, true, nil
 		}
 		if server.MachineType == "nat" {
 			payload.PortCandidates = listenCandidatesOf(server)
@@ -77,7 +99,7 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 			}
 		}
 		if payload.Config, err = withEndpointListenFamily(payload.Config, listenFamily); err != nil {
-			return err
+			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 		}
 		for _, chain := range chains {
 			if chain.Status == store.ChainStatusInvalid || chain.Status == store.ChainStatusDeleted ||
@@ -91,24 +113,17 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 		}
 		uuids, err := d.st.CatalogServiceEndpointUsers(ctx, endpointID, time.Now())
 		if err != nil {
-			return err
+			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 		}
 		for _, uuid := range uuids {
 			payload.Clients = append(payload.Clients, shared.ClientCredential{ID: uuid, Email: uuid})
 		}
 		sort.Slice(payload.Clients, func(i, j int) bool { return payload.Clients[i].Email < payload.Clients[j].Email })
-		if err := d.efsm.Transition(ctx, endpointID, store.EndpointStatusApplying, "下发端点部署命令", nil); err != nil {
-			return err
-		}
-		_, err = d.enqueueCommand(ctx, endpoint.ServerID, shared.TypeApplySharedEndpoint, payload)
-		if err == nil {
-			flushServer = endpoint.ServerID
-		}
-		return err
+		return endpoint, server, payload, false, nil
 	}
 	staged, err := d.st.StagedEntryEndpointRevisions(ctx, endpointID)
 	if err != nil {
-		return err
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 	}
 	stagedIDs := make([]int64, 0, len(staged))
 	tracked := revisionID == 0
@@ -117,11 +132,11 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 		tracked = tracked || rev.ID == revisionID
 	}
 	if !tracked {
-		return fmt.Errorf("revision %d is no longer staged for entry endpoint %d", revisionID, endpointID)
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, fmt.Errorf("revision %d is no longer staged for entry endpoint %d", revisionID, endpointID)
 	}
 	assignments, err := d.st.CatalogEndpointAssignments(ctx, endpointID, time.Now(), stagedIDs...)
 	if err != nil {
-		return err
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 	}
 	assignmentsByChain := map[int64][]store.UserChainAssignment{}
 	for _, assignment := range assignments {
@@ -129,17 +144,13 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 	}
 	chains, err := d.st.ListChains(ctx)
 	if err != nil {
-		return err
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 	}
 	payload := shared.ApplySharedEndpointPayload{
 		EndpointID: endpointID, Config: config, DestCandidates: d.opts.DestCandidates,
 	}
-	server, err := d.st.ServerByID(ctx, endpoint.ServerID)
-	if err != nil {
-		return err
-	}
 	if server.IsExternal() {
-		return nil
+		return endpoint, server, payload, true, nil
 	}
 	if server.MachineType == "nat" {
 		payload.PortCandidates = listenCandidatesOf(server)
@@ -225,32 +236,18 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 	sort.Slice(payload.Clients, func(i, j int) bool { return payload.Clients[i].Email < payload.Clients[j].Email })
 	sort.Slice(payload.Routes, func(i, j int) bool { return payload.Routes[i].ChainID < payload.Routes[j].ChainID })
 	if payload.Config, err = withEndpointListenFamily(payload.Config, listenFamily); err != nil {
-		return err
+		return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 	}
 	if len(realizedPayload) > 0 {
 		current, err := json.Marshal(payload)
 		if err != nil {
-			return err
+			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 		}
 		if bytes.Equal(current, realizedPayload) {
-			return nil
+			return endpoint, server, payload, true, nil
 		}
 	}
-	// 建链即部署监听：即使 routes/clients 为空也下发 apply（端口 + Reality 密钥即刻生效）。
-	// 用户分配仅做增量用户添加，不再是部署前提。
-	// 端点状态机入口：pending/failed/applying/active → applying（重试/重部署/幂等自愈）。
-	if err := d.efsm.Transition(ctx, endpointID, store.EndpointStatusApplying, "下发端点部署命令", nil); err != nil {
-		return err
-	}
-	if revisionID == 0 {
-		_, err = d.enqueueCommand(ctx, endpoint.ServerID, shared.TypeApplySharedEndpoint, payload)
-	} else {
-		_, err = d.queueRevisionTask(ctx, endpoint.ServerID, shared.TypeApplySharedEndpoint, payload, revisionID, store.RevisionPieceEntry)
-	}
-	if err == nil {
-		flushServer = endpoint.ServerID
-	}
-	return err
+	return endpoint, server, payload, false, nil
 }
 
 // endpointHopAddressFamily 返回跳解析后的公网地址族（§9）：跳地址引用优先，引用

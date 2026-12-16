@@ -192,3 +192,85 @@ func TestStaleSentCommandsAndPendingEndpointApplyQuery(t *testing.T) {
 		t.Fatalf("terminal endpoint command still pending=%v err=%v", pending, err)
 	}
 }
+
+func TestStaleSentCommandsByPolicyServerWideLongAndStarvation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	longServer, err := st.CreateServer(ctx, ServerDraft{
+		Alias: "long", Address: "long.example.com", BootstrapToken: "tok-long",
+		MachineType: MachineTypeDirect, CountryCode: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortServer, err := st.CreateServer(ctx, ServerDraft{
+		Alias: "short", Address: "short.example.com", BootstrapToken: "tok-short",
+		MachineType: MachineTypeDirect, CountryCode: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqueueSent := func(serverID int64, typ string, data json.RawMessage, age time.Duration) int64 {
+		reqID := shared.NewMessageID()
+		id, err := st.EnqueueCommand(ctx, reqID, reqID, serverID, typ, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkCommandSent(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().UTC().Add(-age).Format(sqliteTimestampLayout)
+		if _, err := st.db.Exec(`UPDATE commands SET updated_at=? WHERE id=?`, old, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// 120 条未超时长命令排在旧 LIMIT 100 候选前，验证 SQL 过滤避免饥饿。
+	for i := 0; i < 120; i++ {
+		enqueueSent(longServer, shared.TypeUpgradeXray, json.RawMessage(`{}`), 4*time.Minute)
+	}
+	longID := enqueueSent(longServer, shared.TypeUpgradeXray, json.RawMessage(`{}`), 3*time.Minute)
+	normalLongServerID := enqueueSent(longServer, shared.TypeApplyNode, json.RawMessage(`{"node_id":0}`), 3*time.Minute)
+	normalShortServerID := enqueueSent(shortServer, shared.TypeApplyNode, json.RawMessage(`{"node_id":0}`), 3*time.Minute)
+	now := time.Now().UTC()
+	longTypes := []string{shared.TypeUpgradeXray, shared.TypeUpgradeAgent, shared.TypeServerTestRun, shared.TypeRebuildXray}
+	cmds, err := st.StaleSentCommandsByPolicy(ctx, now.Add(-2*time.Minute), now.Add(-20*time.Minute), longTypes, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmds) != 1 || cmds[0].ID != normalShortServerID {
+		t.Fatalf("policy stale commands = %+v, want only short-server normal command %d", cmds, normalShortServerID)
+	}
+	for _, cmd := range cmds {
+		if cmd.ID == longID || cmd.ID == normalLongServerID {
+			t.Fatalf("unexpected stale command on long-blocked server: %+v", cmd)
+		}
+	}
+	// 长命令本身超过 20 分钟长超时后才 stale；同服务器 3 分钟普通命令仍受 20 分钟提升保护。
+	oldLong := now.Add(-25 * time.Minute).Format(sqliteTimestampLayout)
+	if _, err := st.db.Exec(`UPDATE commands SET updated_at=? WHERE id=?`, oldLong, longID); err != nil {
+		t.Fatal(err)
+	}
+	cmds, err = st.StaleSentCommandsByPolicy(ctx, now.Add(-2*time.Minute), now.Add(-20*time.Minute), longTypes, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundLong, foundNormalLong, foundShort := false, false, false
+	for _, cmd := range cmds {
+		switch cmd.ID {
+		case longID:
+			foundLong = true
+		case normalLongServerID:
+			foundNormalLong = true
+		case normalShortServerID:
+			foundShort = true
+		}
+	}
+	if !foundLong || foundNormalLong || !foundShort {
+		t.Fatalf("stale policy long=%v normalLong=%v short=%v cmds=%+v", foundLong, foundNormalLong, foundShort, cmds)
+	}
+}

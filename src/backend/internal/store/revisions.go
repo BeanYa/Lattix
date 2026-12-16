@@ -1536,3 +1536,19 @@ func (s *Store) DeleteChainRollback(ctx context.Context, revisionID int64) error
 	_, err := s.conn.ExecContext(ctx, `DELETE FROM chain_revision_rollbacks WHERE revision_id=?`, revisionID)
 	return err
 }
+
+// ResetFailedRollbackTask 把失败的 rollback 任务（cleanup_endpoint 失败重试）复位为
+// pending 并解绑旧命令；CAS 校验 command_id，避免覆盖并发回执/重入队。
+func (s *Store) ResetFailedRollbackTask(ctx context.Context, taskID, commandID int64) (bool, error) {
+	result, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
+		updated_at=CURRENT_TIMESTAMP WHERE id=? AND phase='rollback' AND status=? AND command_id=?`,
+		RevisionTaskPending, taskID, RevisionTaskFailed, commandID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}

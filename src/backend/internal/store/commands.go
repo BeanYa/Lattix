@@ -355,3 +355,131 @@ func (s *Store) HasPendingApplySharedEndpoint(ctx context.Context, serverID, end
 	}
 	return exists, nil
 }
+
+// StaleSentCommandsByPolicy 按命令类型与服务器在途长命令策略返回真正超时的 sent 命令：
+//   - 长耗时命令类型仅当 updated_at < longCutoff 才视为 stale；
+//   - 普通命令在无在途长命令的服务器上按 normalCutoff 判定；若同服务器存在 sent 的
+//     长耗时命令（串行队列阻塞），有效超时提升为 max(normal, long)（对应更早的
+//     longBumpCutoff = min(normalCutoff, longCutoff)）；
+//   - SQL 层直接过滤未超时长命令，避免其占满 LIMIT 导致后续命令饥饿。
+func (s *Store) StaleSentCommandsByPolicy(ctx context.Context, normalCutoff, longCutoff time.Time, longTypes []string, limit int) ([]Command, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	if len(longTypes) == 0 {
+		return s.StaleSentCommands(ctx, normalCutoff, limit)
+	}
+	normalAt := normalCutoff.UTC().Format(sqliteTimestampLayout)
+	longAt := longCutoff.UTC().Format(sqliteTimestampLayout)
+	longBumpAt := normalAt
+	if longAt < longBumpAt {
+		longBumpAt = longAt
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(longTypes)), ",")
+	inLong := "(" + placeholders + ")"
+	args := []any{CommandStatusSent}
+	for _, typ := range longTypes {
+		args = append(args, typ)
+	}
+	args = append(args, longAt) // long commands expired
+	for _, typ := range longTypes {
+		args = append(args, typ)
+	}
+	args = append(args, normalAt, CommandStatusSent)
+	for _, typ := range longTypes {
+		args = append(args, typ)
+	}
+	for _, typ := range longTypes {
+		args = append(args, typ)
+	}
+	args = append(args, longBumpAt, CommandStatusSent)
+	for _, typ := range longTypes {
+		args = append(args, typ)
+	}
+	args = append(args, limit)
+	query := `SELECT id, request_id, trace_id, server_id, type, data, status, error, attempts, updated_at
+		FROM commands
+		WHERE status = ?
+		  AND (
+			(type IN ` + inLong + ` AND updated_at < ?)
+			OR (type NOT IN ` + inLong + ` AND updated_at < ?
+				AND NOT EXISTS (SELECT 1 FROM commands l WHERE l.server_id = commands.server_id
+					AND l.status = ? AND l.type IN ` + inLong + `))
+			OR (type NOT IN ` + inLong + ` AND updated_at < ?
+				AND EXISTS (SELECT 1 FROM commands l WHERE l.server_id = commands.server_id
+					AND l.status = ? AND l.type IN ` + inLong + `))
+		  )
+		ORDER BY updated_at, id LIMIT ?`
+	rows, err := s.conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query stale sent commands by policy: %w", err)
+	}
+	defer rows.Close()
+	var cmds []Command
+	for rows.Next() {
+		var c Command
+		var data string
+		if err := rows.Scan(&c.ID, &c.RequestID, &c.TraceID, &c.ServerID, &c.Type, &data,
+			&c.Status, &c.Error, &c.Attempts, &c.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan stale sent command by policy: %w", err)
+		}
+		c.Data = json.RawMessage(data)
+		cmds = append(cmds, c)
+	}
+	return cmds, rows.Err()
+}
+
+// HasSentCommandOfTypes 报告服务器是否存在指定类型且仍为 sent 的在途命令
+// （用于同服务器串行队列中被长耗时命令阻塞的普通命令超时提升）。
+func (s *Store) HasSentCommandOfTypes(ctx context.Context, serverID int64, types []string) (bool, error) {
+	if len(types) == 0 {
+		return false, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(types)), ",")
+	args := []any{serverID, CommandStatusSent}
+	for _, typ := range types {
+		args = append(args, typ)
+	}
+	var exists bool
+	if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM commands
+		WHERE server_id = ? AND status = ? AND type IN (`+placeholders+`))`, args...).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check sent long commands: %w", err)
+	}
+	return exists, nil
+}
+
+// PendingApplySharedEndpointCommand 返回指定服务器/端点最新的未完成 apply_shared_endpoint
+// 命令（queued/sent），用于 outbox reconcile 去重时比较其载荷是否已覆盖期望状态。
+func (s *Store) PendingApplySharedEndpointCommand(ctx context.Context, serverID, endpointID int64) (*Command, error) {
+	var c Command
+	var data string
+	err := s.conn.QueryRowContext(ctx, `SELECT id, request_id, trace_id, server_id, type, data, status, error, attempts, updated_at
+		FROM commands WHERE server_id = ? AND type = ? AND status IN (?, ?)
+		  AND CAST(json_extract(data, '$.endpoint_id') AS INTEGER) = ?
+		ORDER BY id DESC LIMIT 1`,
+		serverID, shared.TypeApplySharedEndpoint, CommandStatusQueued, CommandStatusSent, endpointID).
+		Scan(&c.ID, &c.RequestID, &c.TraceID, &c.ServerID, &c.Type, &data, &c.Status, &c.Error, &c.Attempts, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query pending shared endpoint command: %w", err)
+	}
+	c.Data = json.RawMessage(data)
+	return &c, nil
+}
+
+// CountEndpointCleanupCommands 统计某端点历史上已入队的 remove/apply shared endpoint
+// 命令数（回滚 cleanup_endpoint 失败自愈重试上限判定，避免永久坏端点无限重试）。
+func (s *Store) CountEndpointCleanupCommands(ctx context.Context, endpointID int64) (int, error) {
+	if endpointID <= 0 {
+		return 0, nil
+	}
+	var count int
+	if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM commands
+		WHERE type IN (?, ?) AND CAST(json_extract(data, '$.endpoint_id') AS INTEGER) = ?`,
+		shared.TypeRemoveSharedEndpoint, shared.TypeApplySharedEndpoint, endpointID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count endpoint cleanup commands: %w", err)
+	}
+	return count, nil
+}

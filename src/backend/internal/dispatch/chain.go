@@ -91,32 +91,40 @@ func (d *Dispatcher) ResumeChains(ctx context.Context) (err error) {
 func (d *Dispatcher) RetryChain(ctx context.Context, chainID int64) error {
 	// 与 LKG 回滚/强制发布/新编辑共享 rollbackMu：重试同一事务内废弃旧回滚任务及
 	// queued/sent 补偿命令并删除回滚状态，杜绝补偿命令晚于新编排执行反转数据面。
-	d.rollbackMu.Lock()
-	defer d.rollbackMu.Unlock()
-	chain, err := d.st.ChainByID(ctx, chainID)
-	if err != nil {
-		return err
-	}
-	if chain.Status != store.ChainStatusFailed && chain.Status != store.ChainStatusActiveFailed {
-		return fmt.Errorf("仅 failed 状态的链可重试（当前 %s）", chain.Status)
-	}
-	if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
-		if err := d.st.PrepareRevisionForRetry(ctx, revision.ID, "重试编排"); err != nil {
+	// 锁内只做 DB 状态迁移；advanceChain（会 Flush，可能触发 deadLetter/oversized
+	// failChain）在释放锁后执行，避免不可重入 rollbackMu 自死锁。
+	err := func() error {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		chain, err := d.st.ChainByID(ctx, chainID)
+		if err != nil {
 			return err
 		}
-	}
-	hops, err := d.st.ChainHops(ctx, chainID)
-	if err != nil {
-		return err
-	}
-	for _, h := range hops {
-		if h.Status == store.HopStatusFailed {
-			if err := d.st.SetChainHopStatus(ctx, h.ID, store.HopStatusPending, ""); err != nil {
+		if chain.Status != store.ChainStatusFailed && chain.Status != store.ChainStatusActiveFailed {
+			return fmt.Errorf("仅 failed 状态的链可重试（当前 %s）", chain.Status)
+		}
+		if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
+			if err := d.st.PrepareRevisionForRetry(ctx, revision.ID, "重试编排"); err != nil {
 				return err
 			}
 		}
-	}
-	if err := d.fsm.Transition(ctx, chainID, store.ChainStatusApplying, "重试编排"); err != nil {
+		hops, err := d.st.ChainHops(ctx, chainID)
+		if err != nil {
+			return err
+		}
+		for _, h := range hops {
+			if h.Status == store.HopStatusFailed {
+				if err := d.st.SetChainHopStatus(ctx, h.ID, store.HopStatusPending, ""); err != nil {
+					return err
+				}
+			}
+		}
+		if err := d.fsm.Transition(ctx, chainID, store.ChainStatusApplying, "重试编排"); err != nil {
+			return err
+		}
+		return nil
+	}()
+	if err != nil {
 		return err
 	}
 	d.advanceChain(context.Background(), chainID)
@@ -742,9 +750,8 @@ func (d *Dispatcher) maybePublishReadyRevision(ctx context.Context, chainID int6
 
 func (d *Dispatcher) ForcePublishRevision(ctx context.Context, chainID int64) error {
 	// 与 LKG 回滚/RetryChain/新编辑共享 rollbackMu：强制发布在同一事务内废弃旧
-	// 回滚任务/命令并删除回滚状态，防止残留补偿命令覆盖强制发布结果。锁覆盖事务与
-	// finishForcedPublish 发布提交/副作用入队，但不覆盖最后的 advanceChain 编排推进，
-	// 避免其触发 failChain→rollbackPublishedChain 时重入回滚锁死锁。
+	// 回滚任务/命令并删除回滚状态，防止残留补偿命令覆盖强制发布结果。锁内只做校验、
+	// 状态更新与发布事务；订阅回调/清理/端点 reconcile/advanceChain 全部释放锁后执行。
 	var revision *store.ChainRevision
 	var chain *store.Chain
 	var previous *store.ChainRevision
@@ -828,27 +835,30 @@ func (d *Dispatcher) ForcePublishRevision(ctx context.Context, chainID int64) er
 		if err := d.st.UpdateChainRevisionForForcePublish(ctx, revision.ID, store.RevisionStatusActiveUnconfirmed, "", revision.Snapshot); err != nil {
 			return err
 		}
-		// 发布提交/副作用入队仍在锁内完成，避免并发编辑/重试在状态提交与发布之间插入；
-		// advanceChain 放到解锁后执行，防止编排推进触发 failChain 时重入回滚锁死锁。
-		return d.finishForcedPublish(ctx, chainID, chain, revision, previous)
+		// 发布事务（DB/outbox，无 Flush）仍在锁内提交，避免并发编辑/重试插入；
+		// 订阅回调/清理入队/端点 reconcile/advanceChain（均可能 Flush）在释放锁后执行。
+		if err := d.st.PublishChainRevision(ctx, revision.ID, true, chain.Status); err != nil {
+			if errors.Is(err, store.ErrChainStatusChanged) {
+				return fmt.Errorf("强制发布失败：链路状态已并发变化，请刷新后重试: %w", err)
+			}
+			return err
+		}
+		return nil
 	}()
 	if err != nil {
+		return err
+	}
+	if err := d.finishForcedPublishEffects(ctx, chainID, previous, revision); err != nil {
 		return err
 	}
 	d.advanceChain(context.Background(), chainID)
 	return nil
 }
 
-// finishForcedPublish 强制发布的收尾（托管出口与外部直链出口共用）：发布 revision、
-// 通知订阅重建、清理旧 revision 并 reconcile 端点，最后推进编排。
-func (d *Dispatcher) finishForcedPublish(ctx context.Context, chainID int64, chain *store.Chain,
-	revision *store.ChainRevision, previous *store.ChainRevision) error {
-	if err := d.st.PublishChainRevision(ctx, revision.ID, true, chain.Status); err != nil {
-		if errors.Is(err, store.ErrChainStatusChanged) {
-			return fmt.Errorf("强制发布失败：链路状态已并发变化，请刷新后重试: %w", err)
-		}
-		return err
-	}
+// finishForcedPublishEffects 强制发布提交后的副作用（释放 rollbackMu 后执行）：
+// 通知订阅重建、清理旧 revision 并 reconcile 端点。
+func (d *Dispatcher) finishForcedPublishEffects(ctx context.Context, chainID int64,
+	previous *store.ChainRevision, revision *store.ChainRevision) error {
 	if d.events.OnChainPublished != nil {
 		if err := d.events.OnChainPublished(ctx, chainID); err != nil {
 			log.Printf("dispatch: enqueue subscriptions for chain %d: %v", chainID, err)
@@ -1138,8 +1148,12 @@ func (d *Dispatcher) failHop(ctx context.Context, hop *store.ChainHop, errMsg st
 }
 
 // failChain 置链 failed 并把错误定位到跳（§21：跨机部分失败 → 链 failed 定位到跳）。
+// 状态迁移与 LKG 回滚命令入队都在 rollbackMu 内完成（与 Retry/ForcePublish/新编辑
+// 互斥），Flush/reconcile 等副作用释放锁后执行，杜绝持锁 Flush 触发 failChain 自死锁。
 func (d *Dispatcher) failChain(ctx context.Context, chainID int64, hop *store.ChainHop, errMsg string) {
 	locate := fmt.Sprintf("跳 %d（%s，server %d）: %s", hop.ID, hop.Role, hop.ServerID, errMsg)
+	effects := newRollbackEffects()
+	d.rollbackMu.Lock()
 	status := store.ChainStatusFailed
 	hasPublished := false
 	if chain, err := d.st.ChainByID(ctx, chainID); err == nil && chain.PublishedRevisionID != 0 {
@@ -1158,18 +1172,22 @@ func (d *Dispatcher) failChain(ctx context.Context, chainID int64, hop *store.Ch
 	if err := d.fsm.Transition(ctx, chainID, status, locate); err != nil {
 		log.Printf("dispatch: chain %d failed: %v", chainID, err)
 	}
+	// 已发布链的编辑/升级失败：自动回滚到健康的 Last-Known-Good revision，
+	// 清理/恢复本次新 revision 已下发的 piece，消灭数据面混合态（锁内仅入队）。
+	if hasPublished {
+		if chain, err := d.st.ChainByID(ctx, chainID); err != nil {
+			log.Printf("dispatch: chain %d LKG rollback load chain: %v", chainID, err)
+		} else if rbErr := d.performLKGRegressionLocked(ctx, chain, locate, effects); rbErr != nil {
+			log.Printf("dispatch: chain %d LKG rollback: %v", chainID, rbErr)
+		}
+	}
+	d.rollbackMu.Unlock()
 	log.Printf("dispatch: chain %d failed: %s", chainID, locate)
 	d.recordOperation(logging.OperationEvent{
 		Severity: logging.SeverityError, Category: logging.CategoryChain, Action: "chain.failed",
 		ServerID: &hop.ServerID, Detail: map[string]any{"chain_id": chainID, "hop_id": hop.ID, "error": locate},
 	})
-	// 已发布链的编辑/升级失败：自动回滚到健康的 Last-Known-Good revision，
-	// 清理/恢复本次新 revision 已下发的 piece，消灭数据面混合态。
-	if hasPublished {
-		if err := d.rollbackPublishedChain(ctx, chainID, locate); err != nil {
-			log.Printf("dispatch: chain %d LKG rollback: %v", chainID, err)
-		}
-	}
+	d.applyRollbackEffects(ctx, effects)
 }
 
 // advanceChainByNode 出口业务节点 apply 成功后推进所属链编排（阶段 2 起）；非链出口节点直接返回。

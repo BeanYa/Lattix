@@ -525,9 +525,21 @@ func TestSharedEntryEndpointFailureRollsBackAndRestoresLKG(t *testing.T) {
 	}
 	state, err := st.ChainRollbackByRevision(ctx, newRev.ID)
 	if err != nil || state.TargetRevisionID != oldRev.ID || state.EndpointID != oldEndpoint.ID ||
-		state.Status != store.RollbackStatusCompleted ||
+		state.Status != store.RollbackStatusInProgress ||
 		len(state.CleanupEndpointIDs) != 1 || state.CleanupEndpointIDs[0] != newEndpoint.ID {
 		t.Fatalf("endpoint rollback state = %+v, %v", state, err)
+	}
+	// cleanup_endpoint 任务不得提前 ack：remove 命令与 rollback task 关联，需等待真实回执。
+	removeCmd := latestPendingCommand(t, st, serverID, shared.TypeRemoveSharedEndpoint)
+	cleanupTask, err := st.RevisionTaskByCommandID(ctx, removeCmd.ID)
+	if err != nil || cleanupTask.Phase != "rollback" || cleanupTask.Action != "cleanup_endpoint" ||
+		cleanupTask.Status != store.RevisionTaskQueued {
+		t.Fatalf("cleanup endpoint task not tracking remove command: task=%+v err=%v", cleanupTask, err)
+	}
+	respondPendingCommand(t, st, d, serverID, shared.TypeRemoveSharedEndpoint, shared.CodeOK, "", shared.ApplyResultPayload{})
+	state, err = st.ChainRollbackByRevision(ctx, newRev.ID)
+	if err != nil || state.Status != store.RollbackStatusCompleted {
+		t.Fatalf("endpoint rollback state after remove ack = %+v, %v", state, err)
 	}
 	// 旧已发布端点被重新 reconcile（恢复 LKG 路由），且不发布新 revision。
 	oldEndpointAfter, err := st.SharedEndpointByID(ctx, oldEndpoint.ID)

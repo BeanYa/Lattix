@@ -195,20 +195,46 @@ func (d *Dispatcher) dispatchPublishOutboxEntry(ctx context.Context, entry store
 			}
 			return loadErr
 		}
-		if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
-			// 重复消费幂等：该端点已有 queued/sent apply 命令（例如上次消费成功入队后
-			// 标记 outbox 完成前崩溃），跳过重入队避免命令风暴/重复 apply。
-			log.Printf("dispatch: publish outbox endpoint_reconcile %d (%s) skipped: pending apply command already queued/in-flight",
-				ep.ID, payload.Action)
-			return nil
-		}
 		if payload.Action == "cleanup_old" {
+			// cleanup_old 必须始终完成清理：不得因旧端点存在在途 apply 就提前标 done；
+			// 返回可重试错误等待旧命令终态后下一轮再清理。
+			if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
+				return fmt.Errorf("cleanup_old endpoint %d still has pending apply command", ep.ID)
+			}
 			if cleanupErr := d.reconcileOrCleanupReplacedEndpoint(ctx, ep.ID); cleanupErr != nil {
 				if errors.Is(cleanupErr, store.ErrNotFound) {
 					return nil
 				}
 				return cleanupErr
 			}
+			return nil
+		}
+		pendingCmd, pendingErr := d.st.PendingApplySharedEndpointCommand(ctx, ep.ServerID, ep.ID)
+		if pendingErr != nil && !errors.Is(pendingErr, store.ErrNotFound) {
+			return pendingErr
+		}
+		if pendingErr == nil && pendingCmd != nil {
+			// reconcile 仅在在途 apply 载荷已覆盖当前期望状态时跳过；否则退避重试，
+			// 等在途命令终态（回执/死信/stale 回收）后再下发最新期望。
+			_, _, desired, skip, prepErr := d.prepareSharedEndpointPayload(ctx, ep.ID, 0, nil)
+			if prepErr != nil {
+				if errors.Is(prepErr, store.ErrNotFound) {
+					return nil
+				}
+				return prepErr
+			}
+			if skip {
+				return nil
+			}
+			desiredRaw, marshalErr := json.Marshal(desired)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if !sameJSONPayload(desiredRaw, pendingCmd.Data) {
+				return fmt.Errorf("endpoint %d pending apply command %d payload differs from desired state", ep.ID, pendingCmd.ID)
+			}
+			log.Printf("dispatch: publish outbox endpoint_reconcile %d skipped: pending apply command %d already covers desired state",
+				ep.ID, pendingCmd.ID)
 			return nil
 		}
 		if reconcileErr := d.ReconcileSharedEndpoint(ctx, ep.ID); reconcileErr != nil {
@@ -271,4 +297,14 @@ func (d *Dispatcher) endpointPublishedSideEffects(ctx context.Context, endpointI
 		}
 	}
 	return nil
+}
+
+func sameJSONPayload(rawA, rawB json.RawMessage) bool {
+	var valueA, valueB any
+	if json.Unmarshal(rawA, &valueA) != nil || json.Unmarshal(rawB, &valueB) != nil {
+		return false
+	}
+	canonicalA, errA := json.Marshal(valueA)
+	canonicalB, errB := json.Marshal(valueB)
+	return errA == nil && errB == nil && string(canonicalA) == string(canonicalB)
 }

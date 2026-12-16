@@ -468,16 +468,23 @@ func TestStaleSentTimeoutByCommandType(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	serverID, err := st.CreateServer(ctx, store.ServerDraft{
-		Alias: "agent", Address: "agent.test", BootstrapToken: "token",
+	normalServer, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "normal", Address: "normal.test", BootstrapToken: "token-normal",
 		MachineType: store.MachineTypeDirect, CountryCode: "US",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := &fakeRequester{online: map[int64]bool{serverID: true}}
+	longServer, err := st.CreateServer(ctx, store.ServerDraft{
+		Alias: "long", Address: "long.test", BootstrapToken: "token-long",
+		MachineType: store.MachineTypeDirect, CountryCode: "US",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &fakeRequester{online: map[int64]bool{normalServer: true, longServer: true}}
 	d := New(st, req, Options{}, Events{})
-	enqueueSent := func(typ string, data json.RawMessage) int64 {
+	enqueueSent := func(serverID int64, typ string, data json.RawMessage) int64 {
 		reqID := shared.NewMessageID()
 		cmdID, err := st.EnqueueCommand(ctx, reqID, reqID, serverID, typ, data)
 		if err != nil {
@@ -488,14 +495,14 @@ func TestStaleSentTimeoutByCommandType(t *testing.T) {
 		}
 		return cmdID
 	}
-	normalID := enqueueSent(shared.TypeApplyNode, json.RawMessage(`{"node_id":0}`))
+	normalID := enqueueSent(normalServer, shared.TypeApplyNode, json.RawMessage(`{"node_id":0}`))
 	longIDs := map[string]int64{}
 	longRequestIDs := map[string]string{}
 	for _, typ := range []string{
 		shared.TypeUpgradeXray, shared.TypeUpgradeAgent,
 		shared.TypeServerTestRun, shared.TypeRebuildXray,
 	} {
-		cmdID := enqueueSent(typ, json.RawMessage(`{}`))
+		cmdID := enqueueSent(longServer, typ, json.RawMessage(`{}`))
 		longIDs[typ] = cmdID
 		cmd, _ := st.CommandByID(ctx, cmdID)
 		longRequestIDs[typ] = cmd.RequestID
@@ -905,6 +912,26 @@ func TestRollbackRestoresPublishedServiceEndpointAndCleansNew(t *testing.T) {
 	var removePayload shared.RemoveSharedEndpointPayload
 	if err := json.Unmarshal(removeCmds[0].Data, &removePayload); err != nil || removePayload.EndpointID != newSvc.ID {
 		t.Fatalf("remove_shared_endpoint payload = %+v (%v)", removePayload, err)
+	}
+	// R1：remove 回执确认后状态收敛，60s 自愈/重连不得复活新 hy2 端点。
+	task, err := st.RevisionTaskByCommandID(ctx, removeCmds[0].ID)
+	if err != nil || task.Action != "cleanup_endpoint" || task.Status != store.RevisionTaskQueued {
+		t.Fatalf("service endpoint cleanup task = %+v, %v", task, err)
+	}
+	respondPendingCommand(t, st, d, serverID, shared.TypeRemoveSharedEndpoint, shared.CodeOK, "", shared.ApplyResultPayload{})
+	state, err = st.ChainRollbackByRevision(ctx, newRev.ID)
+	if err != nil || state.Status != store.RollbackStatusCompleted {
+		t.Fatalf("rollback state after remove ack = %+v, %v", state, err)
+	}
+	beforeNewSvcApplies := countApplyCommandsForEndpoint(t, st, newSvc.ID)
+	d.ReconcileStaleEndpoints(ctx)
+	d.OnAgentConnect(ctx, serverID)
+	if after := countApplyCommandsForEndpoint(t, st, newSvc.ID); after != beforeNewSvcApplies {
+		t.Fatalf("self-heal revived rolled-back hy2 service endpoint: %d -> %d", beforeNewSvcApplies, after)
+	}
+	newAfter, err = st.SharedEndpointByID(ctx, newSvc.ID)
+	if err != nil || newAfter.Status != store.EndpointStatusPending || len(newAfter.RealizedConfig) != 0 {
+		t.Fatalf("new service endpoint after self-heal = %+v, %v", newAfter, err)
 	}
 }
 
