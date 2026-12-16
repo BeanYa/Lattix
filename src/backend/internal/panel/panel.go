@@ -81,6 +81,11 @@ type Server struct {
 	banWatchLastEval time.Time         // Ban 观察上轮评估时刻（仅 server.ban-watch 任务读写，调度器保证不重叠）
 	orchestrator     *AutoOrchestrator // 链路自动编排与故障切换协调器
 
+	events                *EventBroker    // SSE 资源版本广播器（New 初始化；零值 Server 惰性初始化）
+	eventsOnce            sync.Once       // 兼容测试直接构造零值 Server
+	sseKeepalive          time.Duration   // 测试覆盖 SSE 心跳间隔（0 = 默认 25s）
+	sseWriteTimeout       time.Duration   // 测试覆盖 SSE 单次滚动写期限（0 = 默认 15s）
+	presence              presenceTracker // SSE 活跃时的 Agent 连接态/漂移巡检快照
 	routePolicies         map[string]logging.LogPolicy
 	debugRoutes           map[string]bool // 轮询/状态类路由：成功请求记录为 debug 级别
 	methodFallbacks       map[string]bool // 已注册 405 回退路由的裸路径（同路径多方法时避免重复注册）
@@ -168,6 +173,7 @@ func New(st *store.Store, req ws.AgentRequester, cfg Config) (*Server, error) {
 		st: st, req: req, cfg: cfg, alerter: cfg.Alerter, lifecycle: cfg.Lifecycle,
 		opLog: cfg.OperationLog, reqLog: cfg.RequestLog,
 		onlineUsers:     &OnlineUsersTracker{resolve: onlineUserResolver(st), resolveBatch: onlineUserBatchResolver(st), isRelay: serverRelayFilter(st)},
+		events:          newEventBroker(),
 		observes:        progress.NewRegistry(),
 		startedAt:       time.Now(),
 		routePolicies:   make(map[string]logging.LogPolicy),
@@ -197,18 +203,25 @@ func New(st *store.Store, req ws.AgentRequester, cfg Config) (*Server, error) {
 		OnNodePublished:     s.onNodePublished,
 		OnChainPublished:    s.onChainPublished,
 		OnEndpointPublished: s.onEndpointPublished,
-		OnOnlineUsers:       s.onlineUsers.ApplySnapshot,
+		OnOnlineUsers: func(serverID int64, users []shared.OnlineUserStat, now time.Time) {
+			s.onlineUsers.ApplySnapshot(serverID, users, now)
+			s.publishResourceChange(EventTopicUsers)
+		},
 		OnServerTestCompleted: func(ctx context.Context, serverID int64, taskID string) {
 			s.onServerTestCompleted(ctx, serverID, taskID)
+			s.publishResourceChange(EventTopicServers)
 		},
 		OnServerTestFailed: func(ctx context.Context, serverID int64, taskID, code, message string) {
 			s.onServerTestFailed(ctx, serverID, taskID, code, message)
+			s.publishResourceChange(EventTopicServers)
 		},
 		OnLatencyReport: func(ctx context.Context, fromServerID int64, samples []store.ServerLatencySample) {
 			s.orchestrator.OnLatencyReport(ctx, fromServerID, samples)
+			s.publishResourceChange(EventTopicChains, EventTopicStats)
 		},
 		OnTelemetryMetrics: func(ctx context.Context, serverID int64) {
 			s.orchestrator.OnTelemetryMetrics(ctx, serverID)
+			s.publishResourceChange(EventTopicServers, EventTopicStats)
 		},
 	})
 	// 观察 ID 读取器注入请求日志中间件（避免 logging → progress 反向依赖）。
@@ -240,6 +253,7 @@ func (s *Server) Dispatcher() *dispatch.Dispatcher { return s.disp }
 // 实现：订阅服务接线（SetSubscriptionService）前到达的事件直接忽略，与接线前回调为 nil
 // 的旧行为一致。
 func (s *Server) onNodePublished(ctx context.Context, nodeID int64) error {
+	s.publishResourceChange(EventTopicChains, EventTopicServers)
 	if s.subscriptions == nil {
 		return nil
 	}
@@ -247,6 +261,7 @@ func (s *Server) onNodePublished(ctx context.Context, nodeID int64) error {
 }
 
 func (s *Server) onChainPublished(ctx context.Context, chainID int64) error {
+	s.publishResourceChange(EventTopicChains)
 	if s.subscriptions == nil {
 		return nil
 	}
@@ -254,6 +269,7 @@ func (s *Server) onChainPublished(ctx context.Context, chainID int64) error {
 }
 
 func (s *Server) onEndpointPublished(ctx context.Context, endpointID int64) error {
+	s.publishResourceChange(EventTopicChains, EventTopicServers)
 	if s.subscriptions == nil {
 		return nil
 	}
@@ -379,12 +395,19 @@ func (s *Server) registerCoreTasks() {
 		Run:     s.cleanupTrafficStats,
 	})
 	s.registerServerInspectionTask()
+	// SSE 活跃时按秒观察 Agent 连接态/配置漂移变化并广播资源版本；无订阅者时零查询。
+	s.scheduler.Register(scheduler.ScheduledTask{
+		Name: "realtime.presence", Timeout: 5 * time.Second,
+		Trigger: func(context.Context) scheduler.TaskTrigger { return scheduler.IntervalTrigger(presenceWatchInterval) },
+		Run:     s.watchAgentPresence,
+	})
 }
 
 // RegisterRoutes 注册面板路由（管理 API 均需登录）。
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	read := rpcRouteOptions{Auth: true}
 	polledRead := rpcRouteOptions{Auth: true, LogPolicy: logging.LogFailuresOnly, Debug: true}
+	listRead := rpcRouteOptions{Auth: true, LogPolicy: logging.LogFailuresOnly, Debug: true, ETag: true}
 	write := rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true}
 
 	s.registerRPC(mux, http.MethodPost, "/api/auth/login",
@@ -395,8 +418,12 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 		rpcRouteOptions{Auth: true, LogPolicy: logging.LogFailuresOnly, Debug: true}, s.handleMe)
 
 	s.registerRPC(mux, http.MethodGet, "/api/dashboard/get", polledRead, s.handleDashboard)
+	// SSE 资源版本事件流：需登录、绕过 gzip 缓冲（流式实时 flush）。
+	s.registerRPC(mux, http.MethodGet, "/api/events",
+		rpcRouteOptions{Auth: true, LogPolicy: logging.LogFailuresOnly, Debug: true, Stream: true},
+		s.handleEvents)
 
-	s.registerRPC(mux, http.MethodGet, "/api/server/list", polledRead, s.handleListServers)
+	s.registerRPC(mux, http.MethodGet, "/api/server/list", listRead, s.handleListServers)
 	s.registerRPC(mux, http.MethodGet, "/api/server/list-metric-samples",
 		rpcRouteOptions{Auth: true, LogPolicy: logging.LogNone, AllowedQuery: []string{"limit"}},
 		s.handleListMetricSamples)
@@ -449,7 +476,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodGet, "/api/billing/stats/estimated",
 		rpcRouteOptions{Auth: true, AllowedQuery: []string{"from", "to", "granularity", "rate_mode"}},
 		s.handleEstimatedBillingStats)
-	s.registerRPC(mux, http.MethodGet, "/api/provider/list", read, s.handleListProviders)
+	s.registerRPC(mux, http.MethodGet, "/api/provider/list", rpcRouteOptions{Auth: true, ETag: true}, s.handleListProviders)
 	s.registerRPC(mux, http.MethodPost, "/api/provider/create", write, s.handleCreateProvider)
 	s.registerRPC(mux, http.MethodPost, "/api/provider/update", write, s.handleUpdateProvider)
 	s.registerRPC(mux, http.MethodPost, "/api/provider/delete", write, s.handleDeleteProvider)
@@ -460,7 +487,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodGet, "/api/server/list-release-versions",
 		rpcRouteOptions{Auth: true, AllowedQuery: []string{"kind"}}, s.handleListReleaseVersions)
 
-	s.registerRPC(mux, http.MethodGet, "/api/node/list", read, s.handleListNodes)
+	s.registerRPC(mux, http.MethodGet, "/api/node/list", rpcRouteOptions{Auth: true, ETag: true}, s.handleListNodes)
 	s.registerRPC(mux, http.MethodPost, "/api/node/create", write, s.handleCreateNode)
 	s.registerRPC(mux, http.MethodPost, "/api/node/retry",
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"node_id"}},
@@ -472,7 +499,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 		rpcRouteOptions{Auth: true, AllowedQuery: []string{"node_id", "user_id"}},
 		s.handleNodeShareLink)
 
-	s.registerRPC(mux, http.MethodGet, "/api/chain/list", polledRead, s.handleListChains)
+	s.registerRPC(mux, http.MethodGet, "/api/chain/list", listRead, s.handleListChains)
 	s.registerRPC(mux, http.MethodPost, "/api/chain/create", write, s.handleCreateChain)
 	s.registerRPC(mux, http.MethodPost, "/api/chain/edit", write, s.handleEditChain)
 	s.registerRPC(mux, http.MethodPost, "/api/chain/force-publish", write, s.handleForcePublishChain)
@@ -494,7 +521,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodPost, "/api/chain/switch-hop",
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"chain_id", "seq", "server_id"}},
 		s.handleSwitchChainHop)
-	s.registerRPC(mux, http.MethodGet, "/api/chain/orchestration-template/list", read, s.handleListOrchestrationTemplates)
+	s.registerRPC(mux, http.MethodGet, "/api/chain/orchestration-template/list", rpcRouteOptions{Auth: true, ETag: true}, s.handleListOrchestrationTemplates)
 	s.registerRPC(mux, http.MethodPost, "/api/chain/orchestration-template/preview", write, s.handlePreviewOrchestrationTemplate)
 	s.registerRPC(mux, http.MethodPost, "/api/chain/orchestration-template/save", write, s.handleSaveOrchestrationTemplate)
 	s.registerRPC(mux, http.MethodPost, "/api/chain/orchestration-template/delete", write, s.handleDeleteOrchestrationTemplate)
@@ -502,7 +529,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"chain_id", "seq"}},
 		s.handleSaveHopOrchestration)
 
-	s.registerRPC(mux, http.MethodGet, "/api/user/list", polledRead, s.handleListUsers)
+	s.registerRPC(mux, http.MethodGet, "/api/user/list", listRead, s.handleListUsers)
 	s.registerRPC(mux, http.MethodPost, "/api/user/create", write, s.handleCreateUser)
 	s.registerRPC(mux, http.MethodPost, "/api/user/update",
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"user_id"}},
@@ -547,8 +574,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 		rpcRouteOptions{Auth: true, AllowedQuery: []string{"user_id", "format", "stage"}},
 		s.handleUserSubscriptionPreview)
 
-	s.registerRPC(mux, http.MethodGet, "/api/subscription/categories", read, s.handleSubscriptionCategories)
-	s.registerRPC(mux, http.MethodGet, "/api/subscription/templates", read, s.handleSubscriptionTemplates)
+	s.registerRPC(mux, http.MethodGet, "/api/subscription/categories", rpcRouteOptions{Auth: true, ETag: true}, s.handleSubscriptionCategories)
+	s.registerRPC(mux, http.MethodGet, "/api/subscription/templates", rpcRouteOptions{Auth: true, ETag: true}, s.handleSubscriptionTemplates)
 	s.registerRPC(mux, http.MethodPost, "/api/subscription/template/save", write, s.handleSaveSubscriptionTemplate)
 	s.registerRPC(mux, http.MethodPost, "/api/subscription/template/clone", write, s.handleCloneSubscriptionTemplate)
 	s.registerRPC(mux, http.MethodPost, "/api/subscription/template/delete", write, s.handleDeleteSubscriptionTemplate)
@@ -566,7 +593,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodPost, "/api/subscription/template/default",
 		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true}, s.handleSaveSubscriptionTemplateDefault)
 
-	s.registerRPC(mux, http.MethodGet, "/api/external-subscription/list", read, s.handleListExternalSubscriptions)
+	s.registerRPC(mux, http.MethodGet, "/api/external-subscription/list", rpcRouteOptions{Auth: true, ETag: true}, s.handleListExternalSubscriptions)
 	s.registerRPC(mux, http.MethodPost, "/api/external-subscription/create", write, s.handleCreateExternalSubscription)
 	s.registerRPC(mux, http.MethodPost, "/api/external-subscription/update", write, s.handleUpdateExternalSubscription)
 	s.registerRPC(mux, http.MethodPost, "/api/external-subscription/delete", write, s.handleDeleteExternalSubscription)
@@ -574,7 +601,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodGet, "/api/external-subscription/chains",
 		rpcRouteOptions{Auth: true, AllowedQuery: []string{"id"}}, s.handleListExternalChains)
 
-	s.registerRPC(mux, http.MethodGet, "/api/link-group/list", read, s.handleListLinkGroups)
+	s.registerRPC(mux, http.MethodGet, "/api/link-group/list", rpcRouteOptions{Auth: true, ETag: true}, s.handleListLinkGroups)
 	s.registerRPC(mux, http.MethodPost, "/api/link-group/create", write, s.handleCreateLinkGroup)
 	s.registerRPC(mux, http.MethodPost, "/api/link-group/update", write, s.handleUpdateLinkGroup)
 	s.registerRPC(mux, http.MethodPost, "/api/link-group/delete", write, s.handleDeleteLinkGroup)
@@ -694,10 +721,10 @@ func writeJSON(w http.ResponseWriter, legacyCode int, data any) {
 }
 
 func writeRPC(w http.ResponseWriter, code, message string, data any) {
+	rpcWriter, _ := w.(rpcResponseWriter)
 	requestID, traceID := "", ""
-	if rw, ok := w.(rpcResponseWriter); ok {
-		rw.SetRPCOutcome(code, message)
-		requestID, traceID = rw.RPCIDs()
+	if rpcWriter != nil {
+		requestID, traceID = rpcWriter.RPCIDs()
 	}
 	if requestID == "" {
 		requestID = shared.NewMessageID()
@@ -706,23 +733,24 @@ func writeRPC(w http.ResponseWriter, code, message string, data any) {
 		traceID = requestID
 	}
 	observeID := ""
-	if rw, ok := w.(rpcResponseWriter); ok {
-		observeID = rw.ObserveID()
+	if rpcWriter != nil {
+		observeID = rpcWriter.ObserveID()
 	}
-	// 先完整序列化，成功后再写 header/body：一旦提前 WriteHeader(200)，编码失败
-	//（如非法 json.RawMessage、NaN）就只会留下截断的 JSON，前端只能报
-	// “服务端返回了无效 JSON”。失败时改写合法的协议错误信封。
+	// 先完整序列化，成功后再写 header/body 并记录成功 outcome：一旦提前 WriteHeader(200)
+	// 或触发写操作钩子，编码失败（如非法 json.RawMessage、NaN）就会留下截断 JSON 或误广播 SSE。
 	body, err := json.Marshal(rpcResponse{
 		Code: code, Message: message, Data: data, RequestID: requestID, TraceID: traceID, ObserveID: observeID,
 	})
 	if err != nil {
 		log.Printf("panel: encode RPC response failed: %v", err)
 		writeProtocolError(w, http.StatusInternalServerError, "response encoding failed")
-		if rw, ok := w.(rpcResponseWriter); ok {
-			// 覆盖先前的成功 outcome：请求日志据此记录 error 级别与安全摘要。
-			rw.SetRPCOutcome(fmt.Sprintf("HTTP_%d", http.StatusInternalServerError), "response encoding failed")
+		if rpcWriter != nil {
+			rpcWriter.SetRPCOutcome(fmt.Sprintf("HTTP_%d", http.StatusInternalServerError), "response encoding failed")
 		}
 		return
+	}
+	if rpcWriter != nil {
+		rpcWriter.SetRPCOutcome(code, message)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

@@ -159,7 +159,7 @@ export default function Chains() {
     [setChains, setNodes, setServers, setChainStats],
   )
 
-  usePolling(load, loadRequest)
+  usePolling(load, loadRequest, 5000, { topics: ['chains', 'servers', 'stats'] })
 
   // 三网测速目标省市（§三网测速）：Ban 标签 hover 详情随之显示测速省市地域。
   useEffect(() => {

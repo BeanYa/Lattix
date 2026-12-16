@@ -242,7 +242,9 @@ export default function Dashboard() {
     [setStats, setServers, setChains],
   )
 
-  usePolling(load, loadRequest)
+  usePolling(load, loadRequest, 5000, {
+    topics: ['servers', 'chains', 'users', 'panel'],
+  })
 
   if (error) {
     return (

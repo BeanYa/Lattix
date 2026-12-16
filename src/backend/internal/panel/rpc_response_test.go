@@ -110,16 +110,14 @@ func TestWriteRPCEncodingFailureReturnsCompleteProtocolEnvelope(t *testing.T) {
 			if bytes.Contains(writer.Body.Bytes(), []byte(jsonString(shared.CodeOK))) {
 				t.Fatalf("响应体残留成功信封: %q", writer.Body.Bytes())
 			}
-			// outcome：先按调用方 code 记录，再被失败 code 覆盖（日志据此记 error）。
-			if len(writer.outcomes) != 2 {
-				t.Fatalf("outcome 调用次数 = %d, want 2: %+v", len(writer.outcomes), writer.outcomes)
+			// outcome：编码失败时不得先记录成功 outcome（否则会误触发 SSE 写操作广播），
+			// 只记录最终失败码供请求日志记 error 级别。
+			if len(writer.outcomes) != 1 {
+				t.Fatalf("outcome 调用次数 = %d, want 1: %+v", len(writer.outcomes), writer.outcomes)
 			}
-			if writer.outcomes[0].code != shared.CodeOK {
-				t.Fatalf("首次 outcome = %+v, want code %q", writer.outcomes[0], shared.CodeOK)
-			}
-			last := writer.outcomes[len(writer.outcomes)-1]
+			last := writer.outcomes[0]
 			if last.code != "HTTP_500" || last.message != "response encoding failed" {
-				t.Fatalf("最终 outcome = %+v, want HTTP_500/response encoding failed", last)
+				t.Fatalf("outcome = %+v, want HTTP_500/response encoding failed", last)
 			}
 		})
 	}

@@ -327,6 +327,7 @@ export function useBoardQueue(options?: BoardQueueOptions): {
   const panelTransition =
     options?.panelTransition ??
     isPanelTransitionWindow({ snapshot: panelState, connection: panelConnection })
+  const routePolicy = boardQueueRoutePolicy(pathname)
 
   const [servers, setServers] = useContentList<Server>([], (server) => server.id)
   const [chains, setChains] = useContentList<Chain>([], (chain) => chain.id)
@@ -403,8 +404,9 @@ export function useBoardQueue(options?: BoardQueueOptions): {
     [pathname, setServers, setChains, setUsers, setUpdatedAt, setError],
   )
 
-  usePolling(load, request, boardQueueRoutePolicy(pathname).intervalMs, {
+  usePolling(load, request, routePolicy.intervalMs, {
     enabled: !panelTransition,
+    topics: routePolicy.fetchUsers ? ['servers', 'chains', 'users'] : ['servers', 'chains'],
   })
 
   const allItems = useMemo(
