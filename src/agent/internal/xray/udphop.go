@@ -1,9 +1,11 @@
 package xray
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"lattix/shared"
 )
@@ -24,7 +26,9 @@ type udpHopSpec struct {
 var runIPTables = runIPTablesImpl
 
 func runIPTablesImpl(bin string, args ...string) error {
-	out, err := exec.Command(bin, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %v: %s", bin, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -35,7 +39,9 @@ func runIPTablesImpl(bin string, args ...string) error {
 // 返回空串：规则只可能由 ensure 成功建立（彼时 iptables 必然可用），列举不出即视为无规则，
 // 清理幂等成功。包级变量 = 测试缝。
 var listIPTablesRules = func(table, chain string) string {
-	out, err := exec.Command("iptables", "-t", table, "-S", chain).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "iptables", "-t", table, "-S", chain).Output()
 	if err != nil {
 		return ""
 	}

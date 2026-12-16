@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,8 +18,12 @@ import (
 	"lattix/shared"
 )
 
+const panelStateHeader = "X-Lattix-Panel-State"
+
 var errAuthenticationRejected = errors.New("panel rejected credentials")
-var errPanelUnavailable = errors.New("panel temporarily unavailable")
+var errPanelDraining = errors.New("panel temporarily unavailable")
+var errPanelFaulted = errors.New("panel is faulted")
+var errPanelUnavailable = errPanelFaulted // 兼容旧引用：明确 faulted 503 走低频退避
 
 type runtimeSettings struct {
 	mu              sync.RWMutex
@@ -121,6 +126,29 @@ func reconnectDelay(settings shared.AgentSettings, failures int, closeCode int) 
 	return time.Duration(float64(delay) * factor)
 }
 
+// nextReconnectDelay 统一计算一次断连后的重连等待：
+//   - CloseServiceRestart(1012) 始终走 200–500ms 快速重连，不被 lifecycleHint 覆盖；
+//   - Panel 明确 faulted 503 走 30–90s 低频退避；
+//   - draining / 普通反代 503 走 1–3s 短退避（带 jitter），不被旧 lifecycle 提示覆盖；
+//   - 其余网络错误可叠加 Panel lifecycle 的 updating/faulted 退避提示。
+func nextReconnectDelay(err error, settings shared.AgentSettings, failures int, observed shared.PanelLifecycleSnapshot) time.Duration {
+	closeCode := websocketCloseCode(err)
+	if closeCode == websocket.CloseServiceRestart {
+		return reconnectDelay(settings, failures, closeCode)
+	}
+	delay := reconnectDelay(settings, failures, closeCode)
+	if errors.Is(err, errPanelDraining) {
+		return drainingRetryDelay()
+	}
+	if errors.Is(err, errPanelFaulted) {
+		delay = unavailableRetryDelay()
+	}
+	if observed.RetryPolicy.MinMS > 0 {
+		delay = lifecycleRetryDelay(observed, delay)
+	}
+	return delay
+}
+
 func authenticationRejected(err error) bool {
 	return errors.Is(err, errAuthenticationRejected)
 }
@@ -153,6 +181,37 @@ func panelTemporarilyUnavailable(response *http.Response) bool {
 	return true
 }
 
+// panelFaultedResponse 区分 Panel 明确的 faulted 503 与 draining/普通反代 503：
+// 要求受信任的 X-Lattix-Protocol 协议头 + faulted 状态头（兼容旧面板的结构化 body
+// 文案 "panel is unavailable"）；普通反代 503 没有协议头，归类为短退避。
+func panelFaultedResponse(response *http.Response) bool {
+	if response == nil || response.StatusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	if response.Header.Get("X-Lattix-Protocol") != "1" {
+		return false
+	}
+	if state := response.Header.Get(panelStateHeader); state != "" {
+		return state == shared.PanelStateFaulted
+	}
+	if response.Body == nil {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	response.Body = io.NopCloser(bytes.NewReader(raw))
+	if err != nil {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var envelope shared.Envelope
+	if err := decoder.Decode(&envelope); err != nil || envelope.Validate() != nil {
+		return false
+	}
+	return envelope.Kind == shared.KindResponse && envelope.Type == shared.TypeSessionOpen &&
+		envelope.Code == shared.CodeServiceUnavailable && envelope.Message == "panel is unavailable"
+}
+
 // handshakeErrorDescription 把非 101 响应的状态行与 Location 摘要进日志：
 // "bad handshake" 本身无法区分路径错误（307/404）与中间设备应答（代理 403/502 等）。
 func handshakeErrorDescription(response *http.Response) string {
@@ -182,6 +241,11 @@ func normalizePanelWS(raw string) string {
 
 func unavailableRetryDelay() time.Duration {
 	return 30*time.Second + time.Duration(rand.Int63n(int64(60*time.Second)+1))
+}
+
+// drainingRetryDelay 是 draining/普通反代 503 的短退避（1–3s，带 jitter）。
+func drainingRetryDelay() time.Duration {
+	return time.Second + time.Duration(rand.Int63n(int64(2*time.Second)+1))
 }
 
 func lifecycleRetryDelay(observed shared.PanelLifecycleSnapshot, fallback time.Duration) time.Duration {

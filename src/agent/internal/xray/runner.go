@@ -34,12 +34,24 @@ func NewRunner(kind, bin, configPath string) Runner {
 
 // SystemdRunner 通过 systemctl 管理 xray.service（生产，install.sh 注册的单元）。
 type SystemdRunner struct {
-	unit string
+	unit        string
+	restartHook func()
+}
+
+func (r *SystemdRunner) setRestartHook(hook func()) { r.restartHook = hook }
+
+func (r *SystemdRunner) notifyRestart() {
+	if r.restartHook != nil {
+		r.restartHook()
+	}
 }
 
 // Restart 实现 Runner。
 func (r *SystemdRunner) Restart(ctx context.Context) error {
-	out, err := exec.CommandContext(ctx, "systemctl", "restart", r.unit).CombinedOutput()
+	defer r.notifyRestart()
+	cmdCtx, cancel := context.WithTimeout(ctx, runnerRestartTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "systemctl", "restart", r.unit).CombinedOutput()
 	if err != nil {
 		return r.restartErr(err, string(out))
 	}
@@ -92,16 +104,22 @@ func trimDetail(s string) string {
 
 // IsRunning 实现 Runner。
 func (r *SystemdRunner) IsRunning(ctx context.Context) bool {
-	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", r.unit).Run() == nil
+	cmdCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout)
+	defer cancel()
+	return exec.CommandContext(cmdCtx, "systemctl", "is-active", "--quiet", r.unit).Run() == nil
 }
 
 // Stop 实现 Runner。
 func (r *SystemdRunner) Stop(ctx context.Context) error {
-	return exec.CommandContext(ctx, "systemctl", "stop", r.unit).Run()
+	cmdCtx, cancel := context.WithTimeout(ctx, runnerRestartTimeout)
+	defer cancel()
+	return exec.CommandContext(cmdCtx, "systemctl", "stop", r.unit).Run()
 }
 
 func (r *SystemdRunner) InstanceID(ctx context.Context) string {
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "--property=MainPID", "--value", r.unit).Output()
+	cmdCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "systemctl", "show", "--property=MainPID", "--value", r.unit).Output()
 	if err != nil {
 		return ""
 	}
@@ -117,41 +135,60 @@ type ExecRunner struct {
 	bin        string
 	configPath string
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	running atomic.Bool
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	cancel      context.CancelFunc
+	done        chan struct{}
+	running     atomic.Bool
+	restartHook func()
+}
+
+func (r *ExecRunner) setRestartHook(hook func()) { r.restartHook = hook }
+
+func (r *ExecRunner) notifyRestart() {
+	if r.restartHook != nil {
+		r.restartHook()
+	}
 }
 
 // Restart 实现 Runner：杀掉旧子进程后以当前配置重新拉起。
 func (r *ExecRunner) Restart(ctx context.Context) error {
+	defer r.notifyRestart()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.cmd != nil && r.cmd.Process != nil {
-		r.cmd.Process.Kill()
-		r.cmd.Wait()
-		r.cmd = nil
-	}
+	r.stopLocked()
 	// dev 联调善后：agent 自身重启后 r.cmd 为空，上一代 xray 孤儿仍在运行
 	// （占用 API/业务端口，新实例会 bind 失败），按配置路径清场并等待退出。
-	_ = exec.Command("pkill", "-9", "-f", "run -config "+r.configPath).Run()
+	pkillCtx, cancelPkill := context.WithTimeout(ctx, runnerShortTimeout)
+	_ = exec.CommandContext(pkillCtx, "pkill", "-9", "-f", "run -config "+r.configPath).Run()
+	cancelPkill()
 	for i := 0; i < 20; i++ {
-		if err := exec.Command("pgrep", "-f", "run -config "+r.configPath).Run(); err != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout)
+		err := exec.CommandContext(checkCtx, "pgrep", "-f", "run -config "+r.configPath).Run()
+		cancel()
+		if err != nil {
 			break // 无匹配进程（pgrep 退出码 1）
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	cmd := exec.Command(r.bin, "run", "-config", r.configPath)
+	runCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(runCtx, r.bin, "run", "-config", r.configPath)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		cancel()
 		return err
 	}
 	r.cmd = cmd
+	r.cancel = cancel
+	done := make(chan struct{})
+	r.done = done
 	r.running.Store(true)
 	log.Printf("xray: started child pid=%d", cmd.Process.Pid)
 	go func() {
-		cmd.Wait()
+		_ = cmd.Wait()
 		r.running.Store(false)
+		close(done)
 	}()
 	// 短暂观察，尽早发现"启动即崩"（如配置实际不可用）。
 	time.Sleep(500 * time.Millisecond)
@@ -159,6 +196,22 @@ func (r *ExecRunner) Restart(ctx context.Context) error {
 		return fmt.Errorf("xray 启动后立即退出")
 	}
 	return nil
+}
+
+func (r *ExecRunner) stopLocked() {
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	if r.cmd != nil && r.cmd.Process != nil {
+		_ = r.cmd.Process.Kill()
+	}
+	if r.done != nil {
+		<-r.done
+		r.done = nil
+	}
+	r.cmd = nil
+	r.running.Store(false)
 }
 
 // IsRunning 实现 Runner。
@@ -170,11 +223,7 @@ func (r *ExecRunner) IsRunning(context.Context) bool {
 func (r *ExecRunner) Stop(context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.cmd != nil && r.cmd.Process != nil {
-		r.cmd.Process.Kill()
-		r.cmd.Wait()
-		r.cmd = nil
-	}
+	r.stopLocked()
 	return nil
 }
 
@@ -186,5 +235,3 @@ func (r *ExecRunner) InstanceID(context.Context) string {
 	}
 	return processInstanceID(r.cmd.Process.Pid)
 }
-
-

@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"lattix/shared"
 )
@@ -28,11 +30,11 @@ func (m *Manager) acmeHome() string {
 }
 
 // ensureTLSCertificate 确保 TLS 证书就位，返回证书/私钥绝对路径与自签 pin
-//（证书 DER 的 sha256 hex；ACME 模式为空串——公共 CA 走系统根验证，无需 pin）。
+// （证书 DER 的 sha256 hex；ACME 模式为空串——公共 CA 走系统根验证，无需 pin）。
 // 幂等：证书文件已存在则直接复用（重新生成会轮换 pin、失效已下发订阅）。
 // 例外：ACME 模式下服务器域名变更后，旧证书与 realized.SNI 不符（客户端系统根
 // +SNI 校验必败），复用前校验证书 DNSNames/CN 覆盖 vc.TLSDomain，不符则重新签发
-//（acme.sh 同域名重复 issue 有自身缓存/限频）。自签分支不校验主机名（pin 语义）。
+// （acme.sh 同域名重复 issue 有自身缓存/限频）。自签分支不校验主机名（pin 语义）。
 func (m *Manager) ensureTLSCertificate(tag string, vc shared.VirtualConfig) (certFile, keyFile, pin string, err error) {
 	dir := m.certsDir(tag)
 	certFile = filepath.Join(dir, "cert.pem")
@@ -84,7 +86,9 @@ func (m *Manager) ensureTLSCertificate(tag string, vc shared.VirtualConfig) (cer
 // xray CLI 无 CA 签发下级证书能力，单张自签证书兼作服务器证书，pin 该证书）。
 // 包级变量 = 测试缝（§6：fill 测试自签证书生成 mock）。
 var execTLSCert = func(bin, domain, prefix string) error {
-	out, err := exec.Command(bin, "tls", "cert", "-domain="+domain, "-name="+domain, "-file="+prefix).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "tls", "cert", "-domain="+domain, "-name="+domain, "-file="+prefix).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("xray tls cert 执行失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -165,7 +169,9 @@ var (
 	}
 	execACMESh = func(home string, args ...string) error {
 		full := append([]string{"--home", home}, args...)
-		out, err := exec.Command(filepath.Join(home, "acme.sh"), full...).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, filepath.Join(home, "acme.sh"), full...).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 		}
@@ -220,7 +226,9 @@ func ensureACMESh(home string) error {
 	if err := downloadFile("https://get.acme.sh", script); err != nil {
 		return fmt.Errorf("下载 acme.sh 安装脚本失败（服务器需可访问外网，或改用自签模式）: %w", err)
 	}
-	out, err := exec.Command("sh", script, "--install", "--home", home).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "sh", script, "--install", "--home", home).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("安装 acme.sh 失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}

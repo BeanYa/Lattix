@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"sync"
@@ -61,6 +62,13 @@ type commandQueueJournal struct {
 	Commands []queuedAgentCommand `json:"commands"`
 }
 
+// commandQueuePersistDelay 是命令队列异步落盘的合并窗口：读循环连续收到多条
+// 重放命令时，只在窗口结束时合并写一次完整日志，避免每条命令同步 MarshalIndent（RC6）。
+var commandQueuePersistDelay = 5 * time.Millisecond
+
+// commandQueueWriteFile 便于测试观察/注入队列落盘行为。
+var commandQueueWriteFile = fileutil.WriteFileAtomic
+
 type persistentCommandQueue struct {
 	mu       sync.Mutex
 	path     string
@@ -69,14 +77,25 @@ type persistentCommandQueue struct {
 	after    func(shared.Envelope)
 	attachID uint64
 	wake     chan struct{}
+
+	dirty        bool
+	persistWake  chan struct{}
+	persistReq   chan chan error
+	persistDelay time.Duration
+	writeFile    func(string, []byte, os.FileMode) error
 }
 
 func newPersistentCommandQueue(path string, after func(shared.Envelope)) (*persistentCommandQueue, error) {
-	queue := &persistentCommandQueue{path: path, after: after, wake: make(chan struct{}, 1)}
+	queue := &persistentCommandQueue{
+		path: path, after: after, wake: make(chan struct{}, 1),
+		persistWake: make(chan struct{}, 1), persistReq: make(chan chan error),
+		persistDelay: commandQueuePersistDelay, writeFile: commandQueueWriteFile,
+	}
 	if err := queue.load(); err != nil {
 		return nil, err
 	}
 	go queue.loop()
+	go queue.persistLoop()
 	return queue, nil
 }
 
@@ -116,14 +135,61 @@ func (q *persistentCommandQueue) Submit(envelope shared.Envelope) error {
 	q.commands = append(q.commands, queuedAgentCommand{
 		Envelope: envelope, Priority: commandPriority(envelope.Type), State: commandStateQueued, CreatedAt: time.Now().UTC(),
 	})
-	if err := q.saveLocked(); err != nil {
-		q.commands = q.commands[:len(q.commands)-1]
-		q.mu.Unlock()
-		return fmt.Errorf("persist command queue: %w", err)
-	}
+	q.dirty = true
 	q.mu.Unlock()
+	q.signalPersist()
 	q.signal()
 	return nil
+}
+
+func (q *persistentCommandQueue) signalPersist() {
+	select {
+	case q.persistWake <- struct{}{}:
+	default:
+	}
+}
+
+// persistLoop 合并并异步落盘：Submit 只标记 dirty 并唤醒，磁盘 I/O 与 JSON
+// 序列化发生在独立 goroutine，不阻塞 WS 读循环（RC6）。
+func (q *persistentCommandQueue) persistLoop() {
+	for {
+		select {
+		case <-q.persistWake:
+			timer := time.NewTimer(q.persistDelay)
+			select {
+			case <-timer.C:
+			case req := <-q.persistReq:
+				timer.Stop()
+				req <- q.flushDirty()
+				continue
+			}
+			if err := q.flushDirty(); err != nil {
+				log.Printf("persist command queue: %v", err)
+			}
+		case req := <-q.persistReq:
+			req <- q.flushDirty()
+		}
+	}
+}
+
+func (q *persistentCommandQueue) flushDirty() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.dirty {
+		return nil
+	}
+	return q.saveLocked()
+}
+
+// Flush 等待当前待落盘变更写入磁盘（测试/关停收尾用）。
+func (q *persistentCommandQueue) Flush() error {
+	done := make(chan error, 1)
+	q.persistReq <- done
+	return <-done
+}
+
+func (q *persistentCommandQueue) saveAndClearDirtyLocked() {
+	_ = q.saveLocked()
 }
 
 func commandPriority(commandType string) int {
@@ -157,7 +223,7 @@ func (q *persistentCommandQueue) loop() {
 				panic(fmt.Sprintf("invalid command queue transition %q → %q", from, commandStateRunning))
 			}
 			q.commands[index].State = commandStateRunning
-			_ = q.saveLocked()
+			q.saveAndClearDirtyLocked()
 			command := q.commands[index]
 			execute := q.execute
 			q.mu.Unlock()
@@ -174,7 +240,7 @@ func (q *persistentCommandQueue) loop() {
 					break
 				}
 			}
-			_ = q.saveLocked()
+			q.saveAndClearDirtyLocked()
 			q.mu.Unlock()
 		}
 	}
@@ -234,6 +300,7 @@ func (q *persistentCommandQueue) saveLocked() error {
 		if err := os.Remove(q.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		q.dirty = false
 		return nil
 	}
 	commands := append([]queuedAgentCommand(nil), q.commands...)
@@ -242,7 +309,15 @@ func (q *persistentCommandQueue) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return fileutil.WriteFileAtomic(q.path, raw, 0o600)
+	writeFile := q.writeFile
+	if writeFile == nil {
+		writeFile = fileutil.WriteFileAtomic
+	}
+	if err := writeFile(q.path, raw, 0o600); err != nil {
+		return err
+	}
+	q.dirty = false
+	return nil
 }
 
 func (q *persistentCommandQueue) signal() {

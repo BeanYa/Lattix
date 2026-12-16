@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -473,7 +474,9 @@ func (m *Manager) managedPorts() map[int]string {
 // auth 为 shared.VLessEncX25519 / VLessEncMLKEM768（默认），选择对应认证方式的一对；
 // decryption 为服务端私钥侧（不出服务器），encryption 为客户端订阅字符串。
 func (m *Manager) vlessEnc(auth string) (dec, enc string, err error) {
-	out, err := exec.Command(m.bin, "vlessenc").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, m.bin, "vlessenc").CombinedOutput()
 	if err != nil {
 		return "", "", fmt.Errorf("xray vlessenc 执行失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -515,7 +518,9 @@ func jsonStringValue(line string) string {
 
 // x25519 执行 `xray x25519` 生成 Reality 密钥对（§7：私钥不出服务器）。// 兼容新旧输出格式（Private key/Public key 与 PrivateKey/Password）。
 func (m *Manager) x25519() (priv, pub string, err error) {
-	out, err := exec.Command(m.bin, "x25519").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, m.bin, "x25519").CombinedOutput()
 	if err != nil {
 		return "", "", fmt.Errorf("xray x25519 执行失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}

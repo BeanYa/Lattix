@@ -19,6 +19,7 @@ import (
 const (
 	sessionOpenTimeout = 10 * time.Second
 	protocolHeader     = "X-Lattix-Protocol"
+	panelStateHeader   = "X-Lattix-Panel-State"
 	protocolVersion    = "1"
 	maxMessageBytes    = 1 << 20
 )
@@ -34,11 +35,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.wg.Add(1)
 	defer h.wg.Done()
 	if h.IsDraining() {
+		w.Header().Set(panelStateHeader, "draining")
 		writeHandshakeError(w, http.StatusServiceUnavailable, shared.CodeServiceUnavailable, "panel is restarting")
 		return
 	}
 	panelState := h.lifecycleSnapshot()
 	if panelState.State == shared.PanelStateFaulted {
+		w.Header().Set(panelStateHeader, shared.PanelStateFaulted)
 		writeHandshakeError(w, http.StatusServiceUnavailable, shared.CodeServiceUnavailable, "panel is unavailable")
 		return
 	}
@@ -64,13 +67,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		connectionState = shared.ConnectionStateReconnecting
 	}
 	sessionID := shared.NewMessageID()
-	h.setConnectionState(auth.ServerID, connectionState, sessionID, sessionKind)
+	h.beginHandshake(auth.ServerID, connectionState, sessionID, sessionKind)
 	responseHeaders := http.Header{}
 	responseHeaders.Set(protocolHeader, protocolVersion)
 	conn, err := upgrader.Upgrade(w, r, responseHeaders)
 	if err != nil {
 		log.Printf("ws upgrade: %v", err)
-		h.setDisconnectedIfIdle(auth.ServerID, disconnectedState(auth.Reconnect))
+		h.restoreAfterHandshakeFailure(auth.ServerID, auth.Reconnect)
 		return
 	}
 	conn.SetReadLimit(maxMessageBytes)
@@ -81,8 +84,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	registered := false
 	defer func() {
 		if !registered {
-			// 握手失败回写断开状态；若已有登记连接（旧连接/并发新连接）则不覆盖其 online 显示。
-			h.setDisconnectedIfIdle(auth.ServerID, disconnectedState(auth.Reconnect))
+			// 握手失败按当前真实连接恢复展示状态（有活跃连接恢复 online，否则 offline），
+			// 绝不把显示状态卡在 reconnecting。
+			h.restoreAfterHandshakeFailure(auth.ServerID, auth.Reconnect)
 		}
 	}()
 
@@ -207,11 +211,19 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log.Printf("agent connected: server=%d session=%s kind=%s addr=%s xray=%s",
 		auth.ServerID, sessionID, sessionKind, r.RemoteAddr, payload.XrayVersion)
 
-	// 触发离线命令补发（§2）。
+	// 触发离线命令补发（§2）：OnConnect 可能包含落库/全量补发等重活，放到
+	// 后台 goroutine 执行，避免阻塞握手登记后的读循环启动与读超时续期（A1/A4）。
 	if h.OnConnect != nil {
-		h.OnConnect(auth.ServerID)
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			h.OnConnect(auth.ServerID)
+		}()
 	}
 	h.notifyConnectionEstablished(auth.ServerID, becameOnline, auth.Reconnect)
+
+	// 进入读循环前刷新读期限，确保注册/回调耗时不计入首个读超时窗口（A1/A4）。
+	conn.SetReadDeadline(time.Now().Add(h.pongTimeout))
 
 	// 读循环：读取、续期、投递业务信封直到断开；处理在 handlerPump。
 	defer func() {
@@ -224,6 +236,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		var env shared.Envelope
 		if err := readEnvelope(conn, &env); err != nil {
+			if isCleanWebSocketClose(err) {
+				log.Printf("ws: server %d closed connection cleanly: %v", auth.ServerID, err)
+				return
+			}
 			log.Printf("ws: server %d invalid message: %v", auth.ServerID, err)
 			h.protocolError(auth.ServerID, env, "invalid protocol message")
 			_ = conn.WriteControl(websocket.CloseMessage,
@@ -250,6 +266,21 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.close()
 			return
 		}
+	}
+}
+
+// isCleanWebSocketClose 报告错误是否为 Agent 优雅关闭（Normal/GoingAway/ServiceRestart）。
+// 这些关闭属于可预期的计划内断开，不应记作 invalid protocol message。
+func isCleanWebSocketClose(err error) bool {
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) {
+		return false
+	}
+	switch closeErr.Code {
+	case websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseServiceRestart:
+		return true
+	default:
+		return false
 	}
 }
 

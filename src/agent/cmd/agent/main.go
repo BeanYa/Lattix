@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -63,6 +64,7 @@ func main() {
 	}
 
 	mgr := xray.NewManager(*xrayBin, *xrayConfig, *xrayAPI, xray.NewRunner(*xrayRunner, *xrayBin, *xrayConfig))
+	defer mgr.Close()
 	if *releaseBase != "" {
 		mgr.SetReleaseBase(*releaseBase) // 镜像/代理下载源（§18）
 	}
@@ -96,6 +98,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("load command queue: %v", err)
 	}
+	resultStore, err := newCommandResultStore(
+		filepath.Join(filepath.Dir(*statePath), "command-results.json"),
+	)
+	if err != nil {
+		log.Fatalf("load command results: %v", err)
+	}
+	upgrades := newAgentUpgradeTracker()
+	upgrades.results = resultStore
 	// 主循环长期依赖打包：run/handle 与会话协程共享。
 	ctx := &agentContext{
 		statePath:          *statePath,
@@ -109,8 +119,17 @@ func main() {
 		tests:              testManager,
 		queue:              commandQueue,
 		probes:             newProbeRunner(),
-		upgrades:           newAgentUpgradeTracker(),
+		upgrades:           upgrades,
+		results:            resultStore,
+		observations:       newPanelObservationPersister(*statePath, st),
+		session:            &activeSessionState{},
 	}
+	ctx.commandConn = &safeConn{route: func() *safeConn {
+		conn, _ := ctx.currentSession()
+		return conn
+	}}
+	// xray 状态缓存周期刷新（有界 timeout），遥测/握手只读缓存不再直接 fork（RC3）。
+	go mgr.RunStatusRefresh(context.Background(), 0)
 	connectionPath := filepath.Join(filepath.Dir(*statePath), "connection.json")
 	// 连接状态机（state.ConnState*）：进程内跟踪当前状态并校验每次写入的转换，
 	// connection.json 的状态序列保持严谨（connecting → online → backoff → connecting …，
@@ -166,13 +185,8 @@ func main() {
 			}
 			saveConnectionStatus(false, state.ConnStateBackoff, err)
 			settings, _, _, _ := runtime.snapshot()
-			delay := reconnectDelay(settings, failures, websocketCloseCode(err))
-			if errors.Is(err, errPanelUnavailable) {
-				delay = unavailableRetryDelay()
-			}
-			if observed, _ := panelRuntime.snapshot(); observed.RetryPolicy.MinMS > 0 {
-				delay = lifecycleRetryDelay(observed, delay)
-			}
+			observed, _ := panelRuntime.snapshot()
+			delay := nextReconnectDelay(err, settings, failures, observed)
 			log.Printf("connection: %v (retrying in %s)", err, delay.Round(time.Millisecond))
 			time.Sleep(delay)
 		}
@@ -192,9 +206,24 @@ func waitForShutdown() {
 }
 
 // safeConn 串行化 WS 写帧（业务回执与遥测协程并发写，gorilla 不允许并发写）。
+// route 非空时表示这是一个动态路由写句柄：每次写入解析到当前活跃连接，
+// 使跨重连执行的离线命令回执能够落到新连接而不是已关闭的旧连接。
 type safeConn struct {
-	conn *websocket.Conn
-	mu   sync.Mutex
+	conn  *websocket.Conn
+	mu    sync.Mutex
+	route func() *safeConn
+}
+
+var errNoActiveSession = errors.New("no active agent session")
+
+func (s *safeConn) target() *safeConn {
+	if s == nil {
+		return nil
+	}
+	if s.route != nil {
+		return s.route()
+	}
+	return s
 }
 
 // WS 应用层心跳（§2）：Agent 每 30s 发 Ping，Panel 回 Pong；任一侧
@@ -204,20 +233,108 @@ const wsReadTimeout = 90 * time.Second
 // wsWriteTimeout 是 pong 应答等控制帧的单次写超时。
 const wsWriteTimeout = 10 * time.Second
 
+// wsBusinessWriteTimeout 是业务 JSON 帧的显式写期限（15–30s）；超时关闭连接重连。
+var wsBusinessWriteTimeout = 20 * time.Second
+
+// wsUpgradeExitDelay 是自升级发送 WS Close 后等待内核刷新发送缓冲再退出的时间。
+const wsUpgradeExitDelay = 250 * time.Millisecond
+
+// wsInitialHeartbeatMaxDelay 限制连接建立后首个心跳的随机延迟上限（≤10s）。
+const wsInitialHeartbeatMaxDelay = 10 * time.Second
+
 // maxWSMessageBytes bounds a single control-plane envelope in either
 // direction. Normal configuration and telemetry messages are far smaller.
 const maxWSMessageBytes = 1 << 20
 
+var errFrameTooLarge = errors.New("websocket frame exceeds maximum message size")
+
 func (s *safeConn) writeJSON(v any) error {
+	target := s.target()
+	if target == nil {
+		return errNoActiveSession
+	}
+	if target != s {
+		return target.writeJSON(v)
+	}
+	payload, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(payload) > maxWSMessageBytes {
+		return fmt.Errorf("%w: %d bytes > %d bytes", errFrameTooLarge, len(payload), maxWSMessageBytes)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.conn.WriteJSON(v)
+	if s.conn == nil {
+		return errNoActiveSession
+	}
+	if err := s.conn.SetWriteDeadline(time.Now().Add(wsBusinessWriteTimeout)); err != nil {
+		_ = s.conn.Close()
+		return err
+	}
+	if err := s.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+		// 写超时/写失败说明连接已不可用：关闭底层连接，让读循环返回并触发重连。
+		_ = s.conn.Close()
+		return err
+	}
+	return nil
 }
 
+// writeControl 不再持有 safeConn.mu：gorilla/websocket 内部已串行化控制帧写，
+// 避免心跳 Ping 与业务 writeJSON 互相阻塞（RC6）。
 func (s *safeConn) writeControl(messageType int, data []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	target := s.target()
+	if target == nil {
+		return errNoActiveSession
+	}
+	if target != s {
+		return target.writeControl(messageType, data)
+	}
+	if s.conn == nil {
+		return errNoActiveSession
+	}
 	return s.conn.WriteControl(messageType, data, time.Now().Add(wsWriteTimeout))
+}
+
+func (s *safeConn) writeClose(code int, reason string) error {
+	return s.writeControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
+}
+
+// activeSessionState 跟踪当前已 ready 的活跃 WS 会话，供跨重连的离线命令
+// 执行器在最终回执阶段路由到当前连接。
+type activeSessionState struct {
+	mu      sync.RWMutex
+	conn    *safeConn
+	latency *latencyTracker
+}
+
+func (s *activeSessionState) set(conn *safeConn, latency *latencyTracker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.conn, s.latency = conn, latency
+	s.mu.Unlock()
+}
+
+func (s *activeSessionState) clear(conn *safeConn) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.conn == conn {
+		s.conn, s.latency = nil, nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *activeSessionState) current() (*safeConn, *latencyTracker) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.conn, s.latency
 }
 
 // agentContext 打包 agent 主循环的长期依赖：落盘路径、本地状态、各运行时
@@ -236,6 +353,48 @@ type agentContext struct {
 	queue              *persistentCommandQueue
 	probes             *probeRunner
 	upgrades           *agentUpgradeTracker
+	results            *commandResultStore
+	observations       *panelObservationPersister
+	session            *activeSessionState
+	commandConn        *safeConn
+}
+
+func (c *agentContext) setActiveSession(conn *safeConn, latency *latencyTracker) {
+	if c.session != nil {
+		c.session.set(conn, latency)
+	}
+}
+
+func (c *agentContext) clearActiveSession(conn *safeConn) {
+	if c.session != nil {
+		c.session.clear(conn)
+	}
+}
+
+func (c *agentContext) currentSession() (*safeConn, *latencyTracker) {
+	if c.session == nil {
+		return nil, nil
+	}
+	return c.session.current()
+}
+
+// executeQueuedCommand 执行持久化命令队列中的命令：写回执通过 ctx.commandConn
+// 动态路由到当前活跃连接，命令执行期间重连也能落到新连接（RC1/RC7）。
+func (c *agentContext) executeQueuedCommand(envelope shared.Envelope, fallbackConn *safeConn, fallbackLatency *latencyTracker) {
+	direct := *c
+	direct.queue = nil
+	writer := c.commandConn
+	if writer == nil {
+		writer = fallbackConn
+	}
+	latency := fallbackLatency
+	if _, currentLatency := c.currentSession(); currentLatency != nil {
+		latency = currentLatency
+	}
+	if latency == nil {
+		latency = newLatencyTracker()
+	}
+	handle(writer, envelope, latency, &direct)
 }
 
 // run 建立连接并完成首连认证，返回本次换发/确认的 token 与断开原因；到达 online
@@ -253,7 +412,10 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 			return "", errAuthenticationRejected
 		}
 		if panelTemporarilyUnavailable(response) {
-			return "", errPanelUnavailable
+			if panelFaultedResponse(response) {
+				return "", errPanelFaulted
+			}
+			return "", errPanelDraining
 		}
 		if detail := handshakeErrorDescription(response); detail != "" {
 			return "", fmt.Errorf("%w [%s]", err, detail)
@@ -340,9 +502,9 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 		log.Printf("save state: failed (WARNING: in-memory token will be used for reconnects)")
 	}
 	log.Printf("authenticated as server %d session=%s kind=%s", opened.ServerID, opened.SessionID, opened.SessionKind)
-	if err := ctx.mgr.EnsureTelemetryFeatures(); err != nil {
-		log.Printf("ensure telemetry features: %v (traffic stats may be unavailable)", err)
-	}
+	// 握手路径非阻塞：快速判定已满足则跳过，不满足时后台异步确保，绝不在
+	// session.ready 之前等待 xray 配置锁（RC3）。
+	ctx.mgr.EnsureTelemetryFeaturesAsync()
 	latency := newLatencyTracker()
 	latency.setEnabled(opened.PanelState.State == shared.PanelStateActive)
 	conn.SetPongHandler(func(data string) error {
@@ -364,6 +526,8 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 		return newToken, err
 	}
 	saveConnectionStatus(true, state.ConnStateOnline, nil)
+	ctx.setActiveSession(sc, latency)
+	defer ctx.clearActiveSession(sc)
 	upgradeAttachment, err := ctx.upgrades.attach(sc, saveConnectionStatus)
 	if err != nil {
 		return newToken, fmt.Errorf("report agent lifecycle: %w", err)
@@ -376,12 +540,17 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	ctx.tests.Attach(func(envelope shared.Envelope) error { return sc.writeJSON(envelope) })
 	defer ctx.tests.Detach()
 	queueAttachment := ctx.queue.Attach(func(envelope shared.Envelope) {
-		// 队列内命令已随日志落盘，直接分发不再入队（原 handle 的 commandQueue=nil 语义）。
-		direct := *ctx
-		direct.queue = nil
-		handle(sc, envelope, latency, &direct)
+		// 队列内命令已随日志落盘，直接分发不再入队；回执动态路由到当前活跃连接。
+		ctx.executeQueuedCommand(envelope, sc, latency)
 	})
 	defer ctx.queue.Detach(queueAttachment)
+	var resultAttachment uint64
+	if ctx.results != nil {
+		resultAttachment = ctx.results.Attach(func(envelope shared.Envelope) error {
+			return sc.writeJSON(envelope)
+		})
+		defer ctx.results.Detach(resultAttachment)
+	}
 	agentSync := ctx.agentSettingsSync()
 	serverSync := ctx.serverSettingsSync()
 	agentSync.send(sc)
@@ -390,7 +559,7 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 
 	// Liveness remains active in every connected lifecycle state.
 	go func() {
-		time.Sleep(time.Duration(rand.Int63n(int64(heartbeatInterval))))
+		time.Sleep(time.Duration(rand.Int63n(int64(wsInitialHeartbeatMaxDelay) + 1)))
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -412,17 +581,11 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	go func() {
 		t := newTelemetry(ctx.mgr, latency.snapshot)
 		send := func() bool {
-			messageID := shared.NewMessageID()
-			env := shared.Envelope{
-				Kind:      shared.KindEvent,
-				Type:      shared.TypeTelemetry,
-				RequestID: messageID,
-				TraceID:   messageID,
-				Data:      mustJSON(t.collect()),
-			}
-			if err := sc.writeJSON(env); err != nil {
-				logTelemetryError(err)
-				return false
+			for _, env := range buildTelemetryEnvelopes(t.collect()) {
+				if err := sc.writeJSON(env); err != nil {
+					logTelemetryError(err)
+					return false
+				}
 			}
 			return true
 		}
@@ -654,7 +817,10 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 			return
 		}
 		latency.setEnabled(payload.PanelState.State == shared.PanelStateActive)
-		if err := state.SaveWith(ctx.statePath, ctx.st, func(s *state.State) {
+		if ctx.observations != nil {
+			// 异步合并落盘，读循环只做内存快照更新与回执（RC6）。
+			ctx.observations.Schedule(payload.PanelState)
+		} else if err := state.SaveWith(ctx.statePath, ctx.st, func(s *state.State) {
 			s.PanelObservation = &payload.PanelState
 		}); err != nil {
 			log.Printf("save panel lifecycle: %v", err)
@@ -893,9 +1059,19 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
+		if replayStoredLongCommandResult(sc, ctx.results, env) {
+			log.Printf("xray.upgrade request_id=%s version=%s replayed from persisted result", env.RequestID, p.Version)
+			return
+		}
 		log.Printf("xray.upgrade request_id=%s version=%s", env.RequestID, p.Version)
 		err := ctx.mgr.UpgradeXray(p.Version)
-		replyResult(sc, env, resultOf(0, nil), err)
+		code, message := shared.CodeOK, ""
+		if err != nil {
+			code, message = shared.CodeInternalError, err.Error()
+		}
+		if werr := writeLongCommandResult(sc, ctx.results, env, code, message, resultOf(0, nil)); werr != nil {
+			log.Printf("reply %s: %v", env.Type, werr)
+		}
 
 	case shared.TypeUpgradeAgent:
 		// 自升级（§18）：先完成下载校验与原子替换，回执后退出，由 systemd 拉起新二进制。
@@ -903,10 +1079,14 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
+		if replayStoredLongCommandResult(sc, ctx.results, env) {
+			log.Printf("agent.upgrade request_id=%s version=%s force=%v replayed from persisted result", env.RequestID, p.Version, p.Force)
+			return
+		}
 		log.Printf("agent.upgrade request_id=%s version=%s force=%v", env.RequestID, p.Version, p.Force)
 		performAgentUpgrade(ctx.upgrades, env, func() (bool, error) {
 			return selfupdate.Apply(p.Version, p.ReleaseBase, version, githubRepo, p.Force)
-		}, func() { go exitAfter(time.Second) })
+		}, func() { go exitAfter(wsUpgradeExitDelay) })
 
 	case shared.TypeUninstall:
 		// 先回执再自毁：panel 删除服务器时下发（§10）。
@@ -916,6 +1096,7 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		}
 		log.Printf("agent.uninstall request_id=%s purge_xray=%v", env.RequestID, p.PurgeXray)
 		replyResult(sc, env, resultOf(0, nil), nil)
+		_ = sc.writeClose(websocket.CloseGoingAway, "agent uninstall")
 		scheduleUninstall(p.PurgeXray, ctx.mgr)
 
 	default:
@@ -1076,27 +1257,50 @@ func (c *agentContext) serverSettingsSync() settingsSync {
 	}
 }
 
-// maybeReconcileXray 自动对齐 xray 版本：期望固定版本且与当前不一致时异步升级；
-// 冷却期/升级中/已一致时不动作。latest 与未设置永不自动升级。
+type xrayReconcileManager interface {
+	Version() (string, bool)
+	UpgradeXray(string) error
+}
+
+// maybeReconcileXray 自动对齐 xray 版本：完全异步执行，不从 WS 读循环同步
+// fork 子进程；期望固定版本且与二进制版本不一致时升级，latest/未设置永不自动升级。
 func maybeReconcileXray(mgr *xray.Manager, runtime *serverRuntimeSettings) {
+	maybeReconcileXrayWith(mgr, runtime)
+}
+
+func maybeReconcileXrayWith(mgr xrayReconcileManager, runtime *serverRuntimeSettings) {
+	if mgr == nil || runtime == nil {
+		return
+	}
+	go reconcileXrayVersion(mgr, runtime)
+}
+
+// reconcileXrayVersion 区分「进程短暂未运行」与「版本不匹配」：
+// 版本比较始终使用二进制版本（缓存）；进程未运行时若二进制版本未知则跳过，
+// 不再把空版本当成不匹配而触发无意义的升级重启。
+func reconcileXrayVersion(mgr xrayReconcileManager, runtime *serverRuntimeSettings) {
 	ver, running := mgr.Version()
-	if !running {
-		ver = ""
+	if ver == "" {
+		if !running {
+			log.Printf("server settings: xray 进程暂未运行且二进制版本未知，跳过自动对齐")
+		}
+		return
 	}
 	desired, ok := runtime.shouldReconcile(ver)
 	if !ok || !runtime.beginReconcile() {
 		return
 	}
-	go func() {
-		defer runtime.endReconcile()
-		log.Printf("server settings: 对齐 xray 版本 %s（当前 %s）", desired, ver)
-		if err := mgr.UpgradeXray(desired); err != nil {
-			runtime.markAttempt(desired, err)
-			log.Printf("server settings: xray 对齐失败: %v", err)
-			return
-		}
-		runtime.markAttempt(desired, nil)
-	}()
+	defer runtime.endReconcile()
+	if !running {
+		log.Printf("server settings: xray 进程暂未运行（二进制版本 %s），按版本不匹配对齐到 %s", ver, desired)
+	}
+	log.Printf("server settings: 对齐 xray 版本 %s（当前 %s）", desired, ver)
+	if err := mgr.UpgradeXray(desired); err != nil {
+		runtime.markAttempt(desired, err)
+		log.Printf("server settings: xray 对齐失败: %v", err)
+		return
+	}
+	runtime.markAttempt(desired, nil)
 }
 
 func parseData(sc *safeConn, env shared.Envelope, v any) bool {

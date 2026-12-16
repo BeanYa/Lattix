@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -346,6 +348,326 @@ func readCPUTicks() (idle, total uint64, ok bool) {
 		}
 	}
 	return idle, total, true
+}
+
+// telemetryFrameReserve 为信封字段（kind/type/request_id/trace_id 等）预留的空间。
+const telemetryFrameReserve = 1024
+
+// telemetryPayloadLimit 是单帧 data 载荷上限（var 便于测试压缩）。
+var telemetryPayloadLimit = maxWSMessageBytes - telemetryFrameReserve
+
+func telemetryEnvelopeFor(payload shared.TelemetryPayload) shared.Envelope {
+	messageID := shared.NewMessageID()
+	return shared.Envelope{
+		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
+		RequestID: messageID, TraceID: messageID,
+		Data: mustJSON(payload),
+	}
+}
+
+// buildTelemetryEnvelope 返回首批遥测帧（兼容单帧调用方）。
+func buildTelemetryEnvelope(payload shared.TelemetryPayload) shared.Envelope {
+	frames := buildTelemetryEnvelopes(payload)
+	if len(frames) == 0 {
+		return telemetryEnvelopeFor(shared.TelemetryPayload{
+			XrayVersion: payload.XrayVersion, XrayRunning: payload.XrayRunning,
+			XrayInstanceID: payload.XrayInstanceID,
+		})
+	}
+	return frames[0]
+}
+
+// telemetryTrafficFieldOverhead 是空 traffic 数组字段在 JSON 中的固定开销（`,"traffic":[]`）。
+const telemetryTrafficFieldOverhead = len(`,"traffic":[]`)
+
+// jsonInt64Len 返回有符号 64 位整数的十进制 JSON 字节数（含负号）。
+func jsonInt64Len(v int64) int {
+	if v == 0 {
+		return 1
+	}
+	n := 0
+	u := uint64(v)
+	if v < 0 {
+		n = 1
+		u = uint64(-(v + 1)) + 1 // 避免 math.MinInt64 取反溢出
+	}
+	for u > 0 {
+		n++
+		u /= 10
+	}
+	return n
+}
+
+// trafficCounterJSONSize 以 O(1) 计算单条 TrafficCounter 的 JSON 字节数，
+// 与 encoding/json 实际输出一致（含字段顺序/omitempty/字符串转义）。
+func trafficCounterJSONSize(c shared.TrafficCounter) int {
+	size := 2 // "{}"
+	first := true
+	add := func(field string, valueLen int) {
+		if !first {
+			size++ // 逗号
+		}
+		first = false
+		size += len(field) + 1 + valueLen // "field":value
+	}
+	if c.NodeID != 0 {
+		add(`"node_id"`, jsonInt64Len(c.NodeID))
+	}
+	if c.EndpointID != 0 {
+		add(`"endpoint_id"`, jsonInt64Len(c.EndpointID))
+	}
+	if c.HopID != 0 {
+		add(`"hop_id"`, jsonInt64Len(c.HopID))
+	}
+	if c.User != "" {
+		raw, _ := json.Marshal(c.User)
+		add(`"user"`, len(raw))
+	}
+	add(`"up"`, jsonInt64Len(c.Up))
+	add(`"down"`, jsonInt64Len(c.Down))
+	return size
+}
+
+type telemetryFrameSpec struct {
+	start, end int
+	host       bool
+	online     bool
+}
+
+// buildTelemetryEnvelopes 将遥测载荷分批组装为多个不超过对端安全上限的帧：
+//   - 使用 O(n) 字节预算累加：基础空帧/可选 Host/OnlineUsers 开销一次性测量，
+//     每条 traffic 计数器按精确 JSON 字节数累计，超预算即落批；
+//   - 每个批次仅在落批时做一次最终 json.Marshal 校验，极少数估算边界超限时
+//     递归二分切分并保留全部计数器，绝不丢弃尾部 traffic；
+//   - Host 放入首帧，OnlineUsers 全量快照只放入某一帧（保持面板替换语义）；
+//   - 仅当单条 traffic 计数器或 online_users 快照本身异常超大无法装入单帧时告警。
+func buildTelemetryEnvelopes(payload shared.TelemetryPayload) []shared.Envelope {
+	limit := telemetryPayloadLimit
+	if limit <= 0 || limit > maxWSMessageBytes-telemetryFrameReserve {
+		limit = maxWSMessageBytes - telemetryFrameReserve
+	}
+	base := shared.TelemetryPayload{
+		XrayVersion: payload.XrayVersion, XrayRunning: payload.XrayRunning,
+		XrayInstanceID: payload.XrayInstanceID,
+	}
+	baseBytes := telemetryPayloadBytes(base)
+
+	hostKept := false
+	hostExtra := 0
+	if payload.Host != nil {
+		withHost := base
+		withHost.Host = payload.Host
+		hostExtra = telemetryPayloadBytes(withHost) - baseBytes
+		if hostExtra > 0 && baseBytes+hostExtra <= limit {
+			hostKept = true
+		} else {
+			hostExtra = 0
+		}
+	}
+
+	onlineUsers := payload.OnlineUsers
+	includeOnline := false
+	onlineExtra := 0
+	if onlineUsers != nil {
+		withOnline := base
+		withOnline.OnlineUsers = onlineUsers
+		onlineExtra = telemetryPayloadBytes(withOnline) - baseBytes
+		if baseBytes+onlineExtra <= limit {
+			includeOnline = true
+		} else {
+			log.Printf("telemetry: online_users snapshot too large (%d bytes > per-frame limit %d), omitted from this cycle",
+				baseBytes+onlineExtra, limit)
+			onlineUsers = nil
+		}
+	}
+
+	traffic := append([]shared.TrafficCounter(nil), payload.Traffic...)
+	sort.SliceStable(traffic, func(i, j int) bool {
+		a, b := traffic[i], traffic[j]
+		if a.NodeID != b.NodeID {
+			return a.NodeID < b.NodeID
+		}
+		if a.EndpointID != b.EndpointID {
+			return a.EndpointID < b.EndpointID
+		}
+		if a.HopID != b.HopID {
+			return a.HopID < b.HopID
+		}
+		return a.User < b.User
+	})
+
+	specs := make([]telemetryFrameSpec, 0, 1)
+	i := 0
+	currentStart := 0
+	currentTrafficBytes := 0
+	currentHasHost := hostKept
+	for i < len(traffic) {
+		itemBytes := trafficCounterJSONSize(traffic[i])
+		fieldBytes := telemetryTrafficFieldOverhead + itemBytes
+		if currentTrafficBytes > 0 {
+			fieldBytes = currentTrafficBytes + 1 + itemBytes // 逗号分隔
+		}
+		hostBudget := 0
+		if currentHasHost {
+			hostBudget = hostExtra
+		}
+		if baseBytes+hostBudget+fieldBytes <= limit {
+			currentTrafficBytes = fieldBytes
+			i++
+			continue
+		}
+		if i > currentStart {
+			specs = append(specs, telemetryFrameSpec{start: currentStart, end: i, host: currentHasHost})
+			currentStart = i
+			currentTrafficBytes = 0
+			currentHasHost = false
+			continue
+		}
+		if currentHasHost {
+			specs = append(specs, telemetryFrameSpec{start: currentStart, end: currentStart, host: true})
+			currentHasHost = false
+			continue
+		}
+		// 单条 counter 自身体积超过帧限（异常超大字段）：告警并跳过。
+		log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user=%q (limit=%d)",
+			traffic[i].NodeID, traffic[i].EndpointID, traffic[i].HopID, traffic[i].User, limit)
+		i++
+		currentStart = i
+		currentTrafficBytes = 0
+	}
+
+	hasCurrentTraffic := i > currentStart
+	if includeOnline {
+		currentBytes := baseBytes + currentTrafficBytes
+		if currentHasHost {
+			currentBytes += hostExtra
+		}
+		if (hasCurrentTraffic || currentHasHost) && currentBytes+onlineExtra <= limit {
+			specs = append(specs, telemetryFrameSpec{start: currentStart, end: i, host: currentHasHost, online: true})
+		} else {
+			if hasCurrentTraffic || currentHasHost {
+				specs = append(specs, telemetryFrameSpec{start: currentStart, end: i, host: currentHasHost})
+			}
+			specs = append(specs, telemetryFrameSpec{start: i, end: i, online: true})
+		}
+	} else if hasCurrentTraffic || currentHasHost {
+		specs = append(specs, telemetryFrameSpec{start: currentStart, end: i, host: currentHasHost})
+	} else if len(specs) == 0 {
+		specs = append(specs, telemetryFrameSpec{start: i, end: i})
+	}
+
+	frameFor := func(spec telemetryFrameSpec) shared.TelemetryPayload {
+		frame := base
+		if spec.host && hostKept {
+			frame.Host = payload.Host
+		}
+		if spec.end > spec.start {
+			frame.Traffic = traffic[spec.start:spec.end]
+		}
+		if spec.online && includeOnline {
+			frame.OnlineUsers = onlineUsers
+		}
+		return frame
+	}
+
+	payloads := make([]shared.TelemetryPayload, 0, len(specs))
+	var materialize func(spec telemetryFrameSpec)
+	materialize = func(spec telemetryFrameSpec) {
+		frame := frameFor(spec)
+		if telemetryPayloadBytes(frame) <= limit {
+			payloads = append(payloads, frame)
+			return
+		}
+		// 估算边界兜底（极少数字段转义/边界情况）：二分切分并保留全部计数器。
+		if spec.end > spec.start {
+			if spec.host {
+				best := spec.start
+				lo, hi := spec.start+1, spec.end
+				for lo <= hi {
+					mid := (lo + hi) / 2
+					candidate := frameFor(telemetryFrameSpec{start: spec.start, end: mid, host: true})
+					if telemetryPayloadBytes(candidate) <= limit {
+						best = mid
+						lo = mid + 1
+					} else {
+						hi = mid - 1
+					}
+				}
+				if best > spec.start {
+					materialize(telemetryFrameSpec{start: spec.start, end: best, host: true})
+					materialize(telemetryFrameSpec{start: best, end: spec.end, online: spec.online})
+					return
+				}
+				materialize(telemetryFrameSpec{start: spec.start, end: spec.start, host: true})
+				materialize(telemetryFrameSpec{start: spec.start, end: spec.end, online: spec.online})
+				return
+			}
+			best := spec.start
+			lo, hi := spec.start+1, spec.end
+			for lo <= hi {
+				mid := (lo + hi) / 2
+				candidate := frameFor(telemetryFrameSpec{start: spec.start, end: mid})
+				if telemetryPayloadBytes(candidate) <= limit {
+					best = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			if best > spec.start {
+				materialize(telemetryFrameSpec{start: spec.start, end: best})
+				materialize(telemetryFrameSpec{start: best, end: spec.end, online: spec.online})
+				return
+			}
+			// 单条 counter 无法装入空帧：告警并跳过该条，余下继续保留。
+			log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user=%q (limit=%d)",
+				traffic[spec.start].NodeID, traffic[spec.start].EndpointID, traffic[spec.start].HopID, traffic[spec.start].User, limit)
+			if spec.end-spec.start > 1 {
+				materialize(telemetryFrameSpec{start: spec.start + 1, end: spec.end, online: spec.online})
+			} else if spec.online {
+				materialize(telemetryFrameSpec{start: spec.end, end: spec.end, online: true})
+			}
+			return
+		}
+		if spec.online {
+			if spec.host {
+				materialize(telemetryFrameSpec{start: spec.start, end: spec.end, host: true})
+				materialize(telemetryFrameSpec{start: spec.start, end: spec.end, online: true})
+				return
+			}
+			log.Printf("telemetry: online_users snapshot too large (%d bytes > per-frame limit %d), omitted", telemetryPayloadBytes(frame), limit)
+			return
+		}
+		payloads = append(payloads, base)
+	}
+
+	for _, spec := range specs {
+		materialize(spec)
+	}
+
+	envelopes := make([]shared.Envelope, 0, len(payloads))
+	for _, frame := range payloads {
+		env := telemetryEnvelopeFor(frame)
+		raw, err := json.Marshal(env)
+		if err != nil {
+			log.Printf("telemetry: drop unencodable frame: %v", err)
+			continue
+		}
+		if len(raw) > maxWSMessageBytes {
+			log.Printf("telemetry: drop frame exceeding wire limit (%d > %d bytes)", len(raw), maxWSMessageBytes)
+			continue
+		}
+		envelopes = append(envelopes, env)
+	}
+	return envelopes
+}
+
+func telemetryPayloadBytes(payload shared.TelemetryPayload) int {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
 }
 
 // logTelemetryError 记录遥测发送失败（连接断开时外层重连会重建遥测循环）。

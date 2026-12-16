@@ -98,14 +98,14 @@ func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayR
 	if b, err := os.ReadFile(m.configPath); err == nil {
 		hadPrev = true
 		if err := os.WriteFile(backupPath, b, 0o600); err != nil {
-			_ = m.runner.Restart(context.Background())
+			_ = m.restartRunnerAndRefresh(context.Background())
 			return result, fmt.Errorf("备份 xray.json 失败: %w", err)
 		}
 		if err := os.Chmod(backupPath, 0o600); err != nil {
 			log.Printf("xray: secure rebuild backup: %v", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		_ = m.runner.Restart(context.Background())
+		_ = m.restartRunnerAndRefresh(context.Background())
 		return result, fmt.Errorf("读取 xray.json 失败: %w", err)
 	}
 	// 统一回滚：恢复备份（或无备份时删除新配置）→ 重启 → 更新漂移基线。
@@ -113,7 +113,7 @@ func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayR
 		result.RolledBack = true
 		if hadPrev {
 			if rerr := os.Rename(backupPath, m.configPath); rerr != nil {
-				_ = m.runner.Restart(context.Background())
+				_ = m.restartRunnerAndRefresh(context.Background())
 				return result, fmt.Errorf("重建失败：%v；回滚失败（备份位于 %s，需人工处理）: %w", cause, backupPath, rerr)
 			}
 			if cerr := os.Chmod(m.configPath, 0o600); cerr != nil {
@@ -121,11 +121,11 @@ func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayR
 			}
 		} else {
 			if rerr := os.Remove(m.configPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				_ = m.runner.Restart(context.Background())
+				_ = m.restartRunnerAndRefresh(context.Background())
 				return result, fmt.Errorf("重建失败：%v；回滚失败（清理新配置失败）: %w", cause, rerr)
 			}
 		}
-		if rerr := m.runner.Restart(context.Background()); rerr != nil {
+		if rerr := m.restartRunnerAndRefresh(context.Background()); rerr != nil {
 			return result, fmt.Errorf("重建失败：%v；且回滚后重启 xray 失败: %w", cause, rerr)
 		}
 		if b, err := os.ReadFile(m.configPath); err == nil {
@@ -223,7 +223,7 @@ func (m *Manager) RebuildXray(p shared.RebuildXrayPayload) (*shared.RebuildXrayR
 		return rollback(err)
 	}
 	// 6. 重启。
-	if err := m.runner.Restart(context.Background()); err != nil {
+	if err := m.restartRunnerAndRefresh(context.Background()); err != nil {
 		return rollback(fmt.Errorf("重启 xray 失败: %w", err))
 	}
 	// 7. 自检。
@@ -374,7 +374,10 @@ func (m *Manager) writeValidated(b []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if out, err := exec.Command(m.bin, "run", "-test", "-config", tmpPath).CombinedOutput(); err != nil {
+	testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
+	out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", tmpPath).CombinedOutput()
+	cancelTest()
+	if err != nil {
 		return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	if err := os.Rename(tmpPath, m.configPath); err != nil {

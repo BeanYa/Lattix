@@ -90,6 +90,14 @@ func TestAgentUpgradeReportsLifecycleBeforeApplying(t *testing.T) {
 				if last.Type != shared.TypeAgentLifecycleChanged || string(last.Data) != `{"state":"online"}` {
 					t.Fatalf("final frame=%+v", last)
 				}
+			} else {
+				// 自升级成功退出前必须发送优雅 WS Close 1012，避免 Panel 记协议错误。
+				_ = client.SetReadDeadline(time.Now().Add(time.Second))
+				_, _, err := client.ReadMessage()
+				var closeErr *websocket.CloseError
+				if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
+					t.Fatalf("expected graceful close 1012, got %v", err)
+				}
 			}
 			<-done
 			if restarted != tc.upgraded {

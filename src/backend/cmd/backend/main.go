@@ -335,15 +335,21 @@ func run() error {
 	hub.Auth = dispatcher
 	hub.OnConnect = func(serverID int64) {
 		debouncer.cancel(serverID)
-		// agent 重连后重置并补发离线期间滞留的命令（§2）。
-		dispatcher.OnAgentConnect(runCtx, serverID)
-		// 链 degraded 推导（§21.1）：重算受影响链，全部跳在线且跳 active 的恢复 active。
-		dispatcher.RecomputeChainsByServer(serverID)
-		if orch := ps.Orchestrator(); orch != nil {
-			orch.OnAgentConnect(serverID)
-		}
-		// 周体检：首次加机/重连时若无记录或已过 7 天则立即排队（目录未就绪由调度补跑）。
-		go ps.StartServerInspectionOnConnect(runCtx, serverID)
+		// 重活异步执行，避免阻塞 WS 握手登记后的读循环启动与读超时续期（A1/A4）。
+		go func() {
+			if runCtx.Err() != nil {
+				return
+			}
+			// agent 重连后重置并补发离线期间滞留的命令（§2）。
+			dispatcher.OnAgentConnect(runCtx, serverID)
+			// 链 degraded 推导（§21.1）：重算受影响链，全部跳在线且跳 active 的恢复 active。
+			dispatcher.RecomputeChainsByServer(serverID)
+			if orch := ps.Orchestrator(); orch != nil {
+				orch.OnAgentConnect(serverID)
+			}
+			// 周体检：首次加机/重连时若无记录或已过 7 天则立即排队（目录未就绪由调度补跑）。
+			go ps.StartServerInspectionOnConnect(runCtx, serverID)
+		}()
 	}
 	hub.OnOnline = func(serverID int64) {
 		if err := st.RecordServerConnected(runCtx, serverID, false); err != nil {
@@ -371,14 +377,14 @@ func run() error {
 	}
 	hub.OnMessage = dispatcher.HandleMessage
 	hub.OnDisconnect = func(serverID int64) {
-		if err := st.RecordServerDisconnected(runCtx, serverID, "connection closed"); err != nil {
-			log.Printf("main: record server disconnected: %v", err)
-		}
 		// 断连消音：窗口内重连成功（OnConnect 取消）则不产生 offline 事件/告警与链路抖动；
-		// 超时仍离线（且非 drain）才上报。
+		// 持久化 last_disconnected_at 也移入防抖回调，避免瞬态抖动立即写库标离线。
 		debouncer.schedule(serverID, func() {
 			if hub.IsOnline(serverID) || hub.IsDraining() {
 				return
+			}
+			if err := st.RecordServerDisconnected(runCtx, serverID, "connection closed"); err != nil {
+				log.Printf("main: record server disconnected: %v", err)
 			}
 			notifier.Notify(serverID, alert.EventServerOffline, "", "WS 连接断开，服务器离线")
 			sid := serverID
@@ -609,10 +615,12 @@ func run() error {
 		}
 	}
 
-	hub.BeginDrain()
+	// 先取消后台任务再排空 Agent 连接：后台落库/编排不再继续，WS Close 1012
+	// 并行下发；关停等待统一使用较短超时，避免拖到编排器强杀。
 	cancelRun()
+	hub.BeginDrain()
 	shutdownDeadline := time.Now().Add(10 * time.Second)
-	serverCtx, cancelServer := context.WithDeadline(context.Background(), shutdownDeadline.Add(-2*time.Second))
+	serverCtx, cancelServer := context.WithDeadline(context.Background(), time.Now().Add(5*time.Second))
 	go func() {
 		select {
 		case sig := <-signals:
@@ -631,12 +639,16 @@ func run() error {
 	// 关停阶段不再从请求日志反向写操作日志，确保 panel.stopped 是最后一条
 	// 生命周期记录，并优先清除运行标记，避免队列排空超时被误判为异常退出。
 	reqLog.SetDropReporter(nil)
-	if err := hub.Wait(logCtx); err != nil {
+	waitCtx, cancelWait := context.WithTimeout(logCtx, 3*time.Second)
+	if err := hub.Wait(waitCtx); err != nil {
 		log.Printf("main: wait agent connections: %v", err)
 	}
-	if err := ps.WaitBackground(logCtx); err != nil {
+	cancelWait()
+	waitBgCtx, cancelWaitBg := context.WithTimeout(logCtx, 3*time.Second)
+	if err := ps.WaitBackground(waitBgCtx); err != nil {
 		log.Printf("main: wait background tasks: %v", err)
 	}
+	cancelWaitBg()
 	if err := notifier.Close(logCtx); err != nil {
 		log.Printf("main: close alert notifier: %v", err)
 	}

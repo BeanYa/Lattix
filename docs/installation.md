@@ -150,6 +150,26 @@ Docker 模式默认只监听 `127.0.0.1:8080`，需通过宿主机 Nginx/OpenRes
 转发 `Host`、`X-Forwarded-Proto` 和 `X-Forwarded-For`。容器内没有 Nginx，Go
 进程直接提供 SPA、API、WebSocket 和订阅内容。
 
+Nginx/OpenResty 反向代理 WebSocket 时必须配置足够的读写超时并关闭缓冲，否则
+长连接会在反代默认超时（常见 60s）被周期性切断，表现为 Agent 每隔一分钟左右
+重连。请在 `/api/agent/ws` 的 location 中加入以下必填项（或放在 server 级）：
+
+```nginx
+location /api/agent/ws {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    proxy_buffering off;
+}
+```
+
 面板 TLS 三选一：自带证书 / 内置 ACME 自动证书（Let's Encrypt，TLS-ALPN-01，
 需 443 公网可达）/ 反代终止 TLS。另有域名路径模式（`tls_mode=path`）：面板按
 域名从证书根目录读取 `<tls-dir>/<域名>/fullchain.pem` 与 `privkey.pem`

@@ -124,6 +124,86 @@ panel_version() {
     fi
 }
 
+# sqlite_user_version 读取 SQLite 数据库的 PRAGMA user_version（schema 版本）。
+# 优先 sqlite3 / python3 读取（可正确穿过 WAL 读取最新页）；没有工具时仅在不存在
+# 非空 -wal 的情况下回退读取文件头第 60-63 字节。任何读取失败返回非零，由调用方
+# fail-closed 处理，绝不返回 0 冒充成功。
+sqlite_user_version() {
+    local db="$1" version=""
+    [[ -f "$db" ]] || return 1
+    if command -v sqlite3 >/dev/null 2>&1; then
+        if version="$(sqlite3 -readonly "$db" 'PRAGMA user_version;' 2>/dev/null)"; then
+            version="${version//[[:space:]]/}"
+            if [[ "$version" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$version"
+                return 0
+            fi
+        fi
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if version="$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1], timeout=5).execute("PRAGMA user_version").fetchone()[0])' "$db" 2>/dev/null)"; then
+            version="${version//[[:space:]]/}"
+            if [[ "$version" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$version"
+                return 0
+            fi
+        fi
+    fi
+    if command -v sqlite3 >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+        # 有读取工具但读取失败：拒绝回退到可能陈旧的文件头（fail-closed）。
+        return 1
+    fi
+    # 无 sqlite3/python3：若存在非空 -wal，最新 schema 可能尚未 checkpoint 到主库
+    # 文件头，直接读 header 可能得到旧 user_version，必须 fail-closed。
+    if [[ -s "${db}-wal" ]]; then
+        return 1
+    fi
+    local bytes b=()
+    bytes="$(od -An -tu1 -j 60 -N 4 "$db" 2>/dev/null)" || return 1
+    read -r -a b <<<"$bytes" || true
+    [[ ${#b[@]} -eq 4 ]] || return 1
+    local byte
+    for byte in "${b[@]}"; do
+        [[ "$byte" =~ ^[0-9]+$ && "$byte" -le 255 ]] || return 1
+    done
+    printf '%s\n' "$(( b[0] * 16777216 + b[1] * 65536 + b[2] * 256 + b[3] ))"
+}
+
+fail_rollback_fail_closed() {
+    local reason="$1" detail="$2"
+    echo "latx: 警告：${reason}；${detail}。" >&2
+    echo "latx: 已 fail-closed 禁止自动回滚，避免旧面板二进制无法打开已升级或无法确认 schema 版本的数据库；旧二进制备份保留在 ${BACKEND}.bak。" >&2
+    echo "latx: 请先执行 'latx log -n 100' 定位新版本启动失败原因；如需降级，请用升级前数据库备份恢复 ${DB_PATH}，再手工将 ${BACKEND}.bak 还原为 ${BACKEND} 并重启服务。" >&2
+    die "更新未完成，且无法确认数据库 schema 未被升级，已拒绝盲目回滚，请按上述提示处理"
+}
+
+# rollback_panel_update 回滚面板更新到 .bak 并重启。回滚前先停止新进程让 SQLite
+# 正常 checkpoint，再检查 PRAGMA user_version；若新二进制已升级 schema 或读取失败/
+# 存在无法安全验证的 WAL，必须 fail-closed 拒绝盲目回滚并给出清晰处理指引。
+rollback_panel_update() {
+    local reason="$1" old_schema="$2" old_db_existed="$3" current_schema=""
+    systemctl stop "$UNIT" >/dev/null 2>&1 || true
+    if [[ -e "$DB_PATH" ]]; then
+        if ! current_schema="$(sqlite_user_version "$DB_PATH")"; then
+            fail_rollback_fail_closed "$reason" "无法可靠读取当前数据库 PRAGMA user_version（读取失败或存在未 checkpoint 的 -wal）"
+        fi
+        if [[ ! "$old_schema" =~ ^[0-9]+$ ]]; then
+            fail_rollback_fail_closed "$reason" "升级前未能可靠记录旧数据库 user_version（旧值: ${old_schema:-unknown}），无法证明 schema 未升高"
+        fi
+        if [[ "$current_schema" -gt "$old_schema" ]]; then
+            fail_rollback_fail_closed "$reason" "数据库 schema 已由新版本从 user_version ${old_schema} 升级到 ${current_schema}"
+        fi
+    else
+        if [[ "$old_db_existed" == "1" || -n "$old_schema" ]]; then
+            fail_rollback_fail_closed "$reason" "数据库文件 ${DB_PATH} 在升级后缺失，无法确认 schema 版本"
+        fi
+    fi
+    mv "$BACKEND.bak" "$BACKEND"
+    [[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
+    systemctl restart "$UNIT" || true
+    die "${reason}，已回滚 .bak 并重启（详情见 latx log -n 100）"
+}
+
 panel_pid() { pgrep -f "$BACKEND" 2>/dev/null | head -1 || true; }
 
 PANEL_SESSION_JAR=""
@@ -336,27 +416,32 @@ cmd_update() {
 		|| die "预检失败：新 latx 版本不符（期望 ${version}，实际 ${packaged_cli_version:-unknown}）"
 
 	systemctl stop "$UNIT"
+	# 记录旧库 schema 版本，回滚前据此判断新二进制是否已经升级了数据库。
+	# 读取失败时记录为空：更新可继续，但若失败将 fail-closed 拒绝自动回滚。
+	local old_schema="" old_db_existed=0
+	if [[ -e "$DB_PATH" ]]; then
+		old_db_existed=1
+		if ! old_schema="$(sqlite_user_version "$DB_PATH")"; then
+			old_schema=""
+			echo "latx: 警告：无法可靠读取旧数据库 schema 版本；若新版本启动失败将 fail-closed 拒绝自动回滚。" >&2
+		fi
+	fi
 	# 备份 → 替换 → 启动 → 版本与 ready 探测；失败回滚 .bak 并重启（同 latx-ag xray-update）。
 	cp -a "$BACKEND" "$BACKEND.bak"
 	[[ ! -f "$INSTALL_ROOT/latx" ]] || cp -a "$INSTALL_ROOT/latx" "$INSTALL_ROOT/latx.bak"
 	install -m 0755 "$tmp/lattix-panel/lattix-backend" "$BACKEND"
 	install -m 0755 "$tmp/lattix-panel/latx" "$INSTALL_ROOT/latx"
 	if ! systemctl start "$UNIT"; then
-		mv "$BACKEND.bak" "$BACKEND"
-		[[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
-		systemctl restart "$UNIT" || true
-		die "启动面板失败，已回滚 .bak 并重启"
+		rollback_panel_update "启动面板失败" "$old_schema" "$old_db_existed"
 	fi
 
 	local new_version ready=0
 	new_version="$(panel_version)"
 	if [[ "$new_version" != "$version" ]]; then
-		mv "$BACKEND.bak" "$BACKEND"
-		[[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
-		systemctl restart "$UNIT" || true
-		die "更新后版本校验失败（期望 ${version}，实际 ${new_version}），已回滚 .bak 并重启"
+		rollback_panel_update "更新后版本校验失败（期望 ${version}，实际 ${new_version}）" "$old_schema" "$old_db_existed"
 	fi
-	for _ in $(seq 1 30); do
+	local ready_timeout=60
+	for _ in $(seq 1 "$ready_timeout"); do
 		if systemctl is-active --quiet "$UNIT" && curl -fsS --max-time 2 "$PANEL_URL/readyz" >/dev/null 2>&1; then
 			ready=1
 			break
@@ -364,10 +449,7 @@ cmd_update() {
 		sleep 1
 	done
 	if [[ "$ready" -ne 1 ]]; then
-		mv "$BACKEND.bak" "$BACKEND"
-		[[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
-		systemctl restart "$UNIT" || true
-		die "面板已替换为 ${new_version}，但服务未在 30 秒内恢复就绪，已回滚 .bak 并重启（详情见 latx log -n 100）"
+		rollback_panel_update "面板已替换为 ${new_version}，但服务未在 ${ready_timeout} 秒内恢复就绪" "$old_schema" "$old_db_existed"
 	fi
 	rm -f "$BACKEND.bak" "$INSTALL_ROOT/latx.bak"
 	echo ">> done. 面板与 latx 已更新至 ${new_version}；Agent 会自动重连。"

@@ -175,7 +175,9 @@ func privilegePrefix() ([]string, error) {
 	if syscall.Geteuid() == 0 {
 		return nil, nil
 	}
-	if exec.Command("sudo", "-n", "true").Run() == nil {
+	sudoCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if exec.CommandContext(sudoCtx, "sudo", "-n", "true").Run() == nil {
 		return []string{"sudo", "-n"}, nil
 	}
 	return nil, errors.New("not root and passwordless sudo unavailable; install the missing commands manually or run the agent as root")
