@@ -1,12 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from 'react'
+import { useCallback, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   ActivityIcon,
   BracesIcon,
@@ -29,6 +21,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { api, errorMessage } from '@/lib/api'
 import { humanizeBytes } from '@/lib/format'
 import type { PanelLifecycleState, PanelRuntimeSnapshot, ScheduledTaskRuntime } from '@/lib/types'
+import { useContentState } from '@/lib/use-content-state'
+import { usePolling } from '@/lib/use-polling'
 import { cn } from '@/lib/utils'
 
 import AgentsStatsTab from './runtime/AgentsStatsTab'
@@ -273,42 +267,38 @@ function TaskRow({ task }: { task: ScheduledTaskRuntime }) {
 }
 
 function PanelRuntimeSection() {
-  const [snapshot, setSnapshot] = useState<PanelRuntimeSnapshot | null>(null)
+  const [snapshot, setSnapshot] = useContentState<PanelRuntimeSnapshot | null>(null)
   const [samples, setSamples] = useState<PanelRuntimeSnapshot[]>([])
   const [live, setLive] = useState(true)
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null)
   const [error, setError] = useState('')
   const requestNumber = useRef(0)
 
-  const load = useCallback(async (silent = false, signal?: AbortSignal) => {
-    const currentRequest = ++requestNumber.current
-    try {
-      const next = await api.panelRuntime({
-        signal,
-        ...(silent ? { display: 'silent' as const } : {}),
-      })
-      if (signal?.aborted || currentRequest !== requestNumber.current) return
-      setSnapshot(next)
-      setSamples((current) => [...current, next].slice(-MAX_SAMPLES))
-      setLastSyncedAt(new Date(next.sampled_at))
-      setError('')
-    } catch (loadError) {
-      if (signal?.aborted || currentRequest !== requestNumber.current) return
-      setError(errorMessage(loadError))
-    }
-  }, [])
+  const load = useCallback(
+    async (silent = false, signal?: AbortSignal) => {
+      const currentRequest = ++requestNumber.current
+      try {
+        const next = await api.panelRuntime({
+          signal,
+          ...(silent ? { display: 'silent' as const } : {}),
+        })
+        if (signal?.aborted || currentRequest !== requestNumber.current) return true
+        if (setSnapshot(next)) {
+          setSamples((current) => [...current, next].slice(-MAX_SAMPLES))
+          setLastSyncedAt(new Date(next.sampled_at))
+        }
+        setError('')
+        return true
+      } catch (loadError) {
+        if (signal?.aborted || currentRequest !== requestNumber.current) return true
+        setError(errorMessage(loadError))
+        return false
+      }
+    },
+    [setSnapshot],
+  )
 
-  useEffect(() => {
-    const controller = new AbortController()
-    void load(false, controller.signal)
-    if (!live) return () => controller.abort()
-    const timer = window.setInterval(() => void load(true, controller.signal), 5000)
-    return () => {
-      requestNumber.current += 1
-      controller.abort()
-      window.clearInterval(timer)
-    }
-  }, [live, load])
+  usePolling(load, requestNumber, 5000, { enabled: live })
 
   const trends = useMemo(
     () =>

@@ -4,24 +4,37 @@ import { RequestStateContext } from './request-state-context'
 import { requester, type RequestError, type RequestLifecycleEvent } from './requester'
 
 export function RequestStateProvider({ children }: { children: ReactNode }) {
-  const [active, setActive] = useState<Map<string, RequestLifecycleEvent>>(new Map())
+  const [active, setActive] = useState<Map<string, RequestLifecycleEvent>>(() => new Map())
   const [lastTransportError, setLastTransportError] = useState<RequestError | null>(null)
 
   useEffect(
     () =>
       requester.subscribe((event) => {
+        // 静默后台轮询不进入 Context：否则每次轮询 start/finish 都会重建 Map 与 value，
+        // 导致整个 AppShell 树（以及所有 useRequestState 消费者）被无意义地重渲染。
+        if (event.display === 'silent') return
+
         setActive((current) => {
+          if (event.phase === 'start') {
+            if (current.has(event.requestId)) return current
+            const next = new Map(current)
+            next.set(event.requestId, event)
+            return next
+          }
+          if (!current.has(event.requestId)) return current
           const next = new Map(current)
-          if (event.phase === 'start') next.set(event.requestId, event)
-          else next.delete(event.requestId)
+          next.delete(event.requestId)
           return next
         })
+
+        const transportError = event.phase === 'finish' ? event.error : undefined
         if (
-          event.phase === 'finish' &&
-          event.error &&
-          (event.error.kind === 'transport' || event.error.kind === 'protocol')
+          transportError &&
+          (transportError.kind === 'transport' || transportError.kind === 'protocol')
         ) {
-          setLastTransportError(event.error)
+          setLastTransportError((current) =>
+            current === transportError ? current : transportError,
+          )
         }
       }),
     [],
@@ -30,9 +43,7 @@ export function RequestStateProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     () => ({
       pendingCount: active.size,
-      foregroundPendingCount: Array.from(active.values()).filter(
-        (event) => event.display === 'foreground',
-      ).length,
+      foregroundPendingCount: active.size,
       lastTransportError,
     }),
     [active, lastTransportError],

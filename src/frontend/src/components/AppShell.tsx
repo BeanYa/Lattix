@@ -37,12 +37,17 @@ import {
   pageTitleForPath,
   type NavDestination,
 } from '@/components/nav-config'
-import { api, errorMessage } from '@/lib/api'
+import { errorMessage } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
 import { useBoardQueueContext } from '@/lib/board-queue-context'
 import { BoardQueueProvider } from '@/lib/board-queue-provider'
+import {
+  isPanelTransitionWindow,
+  usePanelLifecycleSnapshot,
+  type PanelLifecycleView,
+} from '@/lib/panel-lifecycle'
 import { useRequestState } from '@/lib/request-state'
-import type { PanelLifecycleSnapshot, PanelLifecycleState } from '@/lib/types'
+import type { PanelLifecycleState } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 /** 所有可交互元素共用的焦点环，颜色跟随 tokens.css 的 --panel-focus。 */
@@ -119,54 +124,41 @@ function Dock({ pathname }: { pathname: string }) {
 
 /** 面板状态文案沿用 Layout.tsx 的英文状态词，颜色只作辅助，状态词始终可读。 */
 const panelTone: Record<
-  PanelLifecycleState | 'offline',
+  PanelLifecycleState | 'connecting' | 'reconnecting' | 'offline',
   { label: string; className: string; pulse?: boolean }
 > = {
   startup: { label: 'STARTUP', className: 'text-waiting' },
   active: { label: 'ACTIVE', className: 'text-ok', pulse: true },
   updating: { label: 'UPDATING', className: 'text-signal', pulse: true },
   faulted: { label: 'FAULTED', className: 'text-failed' },
+  connecting: { label: 'CONNECTING', className: 'text-waiting', pulse: true },
+  reconnecting: { label: 'RECONNECTING', className: 'text-waiting', pulse: true },
   offline: { label: 'OFFLINE', className: 'text-ink-3' },
 }
 
-/**
- * 复刻 Layout.tsx 的面板状态轮询：挂载即取一次，之后每 5 秒刷新；
- * 请求失败时回到 OFFLINE，而不是保留过期状态假装健康。
- */
-function usePanelLifecycleSnapshot() {
-  const [snapshot, setSnapshot] = useState<PanelLifecycleSnapshot | null>(null)
-
-  useEffect(() => {
-    let active = true
-    const refresh = async () => {
-      try {
-        const next = await api.panelState()
-        if (active) setSnapshot(next)
-      } catch {
-        if (active) setSnapshot(null)
-      }
-    }
-
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), 5000)
-    return () => {
-      active = false
-      window.clearInterval(timer)
-    }
-  }, [])
-
-  return snapshot
+function panelLifecycleTone(view: PanelLifecycleView) {
+  if (view.connection === 'offline') return panelTone.offline
+  if (view.connection === 'reconnecting') return panelTone.reconnecting
+  if (view.connection === 'connecting') return panelTone.connecting
+  return panelTone[view.snapshot?.state ?? 'offline']
 }
 
-function PanelStateChip({ snapshot }: { snapshot: PanelLifecycleSnapshot | null }) {
-  const tone = panelTone[snapshot?.state ?? 'offline']
-  const title = snapshot
-    ? `面板状态 ${tone.label}${snapshot.fault ? `：${snapshot.fault}` : ''}`
-    : '面板状态 OFFLINE：暂时无法读取 /api/panel/state'
+function PanelStateChip({ view }: { view: PanelLifecycleView }) {
+  const tone = panelLifecycleTone(view)
+  const snapshot = view.snapshot
+  const title =
+    view.connection === 'live'
+      ? `面板状态 ${tone.label}${snapshot?.fault ? `：${snapshot.fault}` : ''}`
+      : view.connection === 'reconnecting'
+        ? `面板状态 ${tone.label}：连接恢复中（重连中），保留上次快照${snapshot ? ` ${panelTone[snapshot.state].label}` : ''}`
+        : view.connection === 'connecting'
+          ? `面板状态 ${tone.label}：正在连接并等待面板状态快照`
+          : '面板状态 OFFLINE：暂时无法读取 /api/panel/state'
 
   return (
     <span
       role="status"
+      data-panel-connection={view.connection}
       aria-label={title}
       title={title}
       className={cn(
@@ -421,18 +413,24 @@ function AccountMenu({
  * 共享同一份队列实例，页面内 refresh 后角标立即跟随，不再各持私有副本。
  */
 export function AppShell({ children }: { children: ReactNode }) {
+  const [location] = useLocation()
+  const panelView = usePanelLifecycleSnapshot()
   return (
-    <BoardQueueProvider>
-      <Shell>{children}</Shell>
+    <BoardQueueProvider
+      pathname={location}
+      panelState={panelView.snapshot}
+      panelConnection={panelView.connection}
+      panelTransition={isPanelTransitionWindow(panelView)}
+    >
+      <Shell panelView={panelView}>{children}</Shell>
     </BoardQueueProvider>
   )
 }
 
-function Shell({ children }: { children: ReactNode }) {
+function Shell({ children, panelView }: { children: ReactNode; panelView: PanelLifecycleView }) {
   const [location, navigate] = useLocation()
   const { username, logout } = useAuth()
   const { foregroundPendingCount } = useRequestState()
-  const panelSnapshot = usePanelLifecycleSnapshot()
   const { counts } = useBoardQueueContext()
   const criticalCount = counts?.critical ?? 0
   const warningCount = counts?.warning ?? 0
@@ -526,7 +524,7 @@ function Shell({ children }: { children: ReactNode }) {
 
         <span aria-hidden="true" className="mx-0.5 hidden h-4 w-px bg-rule min-[375px]:block" />
         <div className="hidden min-[375px]:block">
-          <PanelStateChip snapshot={panelSnapshot} />
+          <PanelStateChip view={panelView} />
         </div>
 
         <div className="ml-1 flex min-w-0 flex-1 items-center">

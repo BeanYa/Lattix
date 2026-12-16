@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type { CatalogProbeRow, Chain, ChainHop, Server } from '@/lib/types'
 import { api } from '@/lib/api'
+import { isSameData } from '@/lib/equality'
 import { usePolling } from '@/lib/use-polling'
 import { AppDialogContext } from '@/lib/app-dialog'
 import { isServerOnline, isServerUpdating, serverConnectionLabel } from '@/lib/server-state'
@@ -920,22 +921,26 @@ export function OrchestrationEditor(props: {
   const runtimeRequest = useRef(0)
   const hop = chain.hops.find((item) => item.seq === hopProp.seq) ?? hopProp
 
-  useEffect(() => setChain(chainProp), [chainProp])
+  useEffect(() => {
+    setChain((current) => (isSameData(current, chainProp) ? current : chainProp))
+  }, [chainProp])
   const loadRuntime = useCallback(
     async (silent: boolean, signal?: AbortSignal) => {
       const request = ++runtimeRequest.current
       try {
         const chains = await api.chains({ display: silent ? 'silent' : 'foreground', signal })
-        if (signal?.aborted || request !== runtimeRequest.current) return
+        if (signal?.aborted || request !== runtimeRequest.current) return true
         const latest = chains.find((item) => item.id === chainProp.id)
         if (!latest || !latest.hops.some((item) => item.seq === hopProp.seq)) {
           throw new Error('链路或跳位已不存在，请关闭编辑器并刷新链路')
         }
-        setChain(latest)
+        setChain((current) => (isSameData(current, latest) ? current : latest))
         setRuntimeError('')
+        return true
       } catch (err) {
-        if (signal?.aborted || request !== runtimeRequest.current) return
+        if (signal?.aborted || request !== runtimeRequest.current) return true
         setRuntimeError(err instanceof Error ? err.message : '运行状态刷新失败')
+        return false
       }
     },
     [chainProp.id, hopProp.seq],

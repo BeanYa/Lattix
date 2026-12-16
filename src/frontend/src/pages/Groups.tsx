@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { PlusIcon, Trash2Icon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -32,6 +32,8 @@ import type {
 import { useAppDialog } from '@/lib/app-dialog'
 import { humanizeBytes } from '@/lib/format'
 import { useOperationProgress } from '@/lib/operation-progress-context'
+import { useContentState } from '@/lib/use-content-state'
+import { usePolling } from '@/lib/use-polling'
 
 import './groups.css'
 
@@ -77,33 +79,38 @@ function ModeSelect({
 export default function Groups() {
   const { confirm } = useAppDialog()
   const { showOperation } = useOperationProgress()
-  const [groups, setGroups] = useState<LinkGroup[] | null>(null)
-  const [chains, setChains] = useState<Chain[]>([])
-  const [extSubs, setExtSubs] = useState<ExternalSubscription[]>([])
+  const [groups, setGroups] = useContentState<LinkGroup[] | null>(null)
+  const [chains, setChains] = useContentState<Chain[]>([])
+  const [extSubs, setExtSubs] = useContentState<ExternalSubscription[]>([])
   const [error, setError] = useState('')
   const [editing, setEditing] = useState<LinkGroup | null | 'new'>(null)
   const [saving, setSaving] = useState(false)
+  const request = useRef(0)
 
-  const load = useCallback(async () => {
-    try {
-      const [gs, cs, subs] = await Promise.all([
-        api.linkGroups({ display: 'silent' }),
-        api.chains({ display: 'silent' }),
-        api.externalSubscriptions({ display: 'silent' }),
-      ])
-      setGroups(gs)
-      setChains(cs)
-      setExtSubs(subs)
-      setError('')
-    } catch (err) {
-      setError(errorMessage(err))
-    }
-  }, [])
-  useEffect(() => {
-    void load()
-    const timer = setInterval(load, 5000)
-    return () => clearInterval(timer)
-  }, [load])
+  const load = useCallback(
+    async (_silent = false, signal?: AbortSignal) => {
+      try {
+        const options = { display: 'silent' as const, signal }
+        const [gs, cs, subs] = await Promise.all([
+          api.linkGroups(options),
+          api.chains(options),
+          api.externalSubscriptions(options),
+        ])
+        if (signal?.aborted) return true
+        setGroups(gs)
+        setChains(cs)
+        setExtSubs(subs)
+        setError('')
+        return true
+      } catch (err) {
+        if (signal?.aborted) return true
+        setError(errorMessage(err))
+        return false
+      }
+    },
+    [setGroups, setChains, setExtSubs],
+  )
+  usePolling(load, request, 5000)
 
   const linkOptions = useMemo(() => buildLinkOptions(chains), [chains])
 

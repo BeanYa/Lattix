@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 
 import { api, errorMessage } from '@/lib/api'
-import type { Chain, Server, SubUser } from '@/lib/types'
+import { reconcileArray } from '@/lib/equality'
+import { isPanelTransitionWindow, type PanelConnectionStatus } from '@/lib/panel-lifecycle'
+import type { Chain, PanelLifecycleSnapshot, Server, SubUser } from '@/lib/types'
+import { useContentList, useContentState } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
 
 /**
@@ -50,8 +53,12 @@ export type BoardSummary = {
   updatedAt: string | null
 }
 
-/** 控制台轮询间隔：30 秒静默刷新一次。 */
+/** 控制台相关页面的轮询间隔：30 秒静默刷新一次。 */
 const POLL_INTERVAL_MS = 30_000
+/** Settings/Logs 等无关页面降低轮询压力：仅轮询服务器列表，60 秒一次。 */
+const UNRELATED_POLL_INTERVAL_MS = 60_000
+/** 需要完整队列数据的路由域：控制台、网络域与访问域。 */
+const RELEVANT_ROUTE_PREFIXES = ['/board', '/network', '/access']
 /** 队列最多展示 8 条；计数仍基于全部条目。 */
 const MAX_ITEMS = 8
 
@@ -122,14 +129,27 @@ function usersForChain(chainId: number, users: SubUser[]): Set<number> {
   return matched
 }
 
+/** 面板更新/重启瞬断窗口内把 critical 降级为 warning，避免误报大面积离线告警。 */
+function effectiveSeverity(
+  severity: BoardSeverity,
+  panelTransition: boolean,
+): { severity: BoardSeverity; downgraded: boolean } {
+  if (panelTransition && severity === 'critical') {
+    return { severity: 'warning', downgraded: true }
+  }
+  return { severity, downgraded: false }
+}
+
 /** 服务器 → 队列项；不命中异常时返回 null。 */
 function buildServerItem(
   server: Server,
   chains: Chain[],
   users: SubUser[] | null,
+  panelTransition: boolean,
 ): BoardItem | null {
-  const severity = serverSeverity(server)
-  if (!severity) return null
+  const baseSeverity = serverSeverity(server)
+  if (!baseSeverity) return null
+  const { severity, downgraded } = effectiveSeverity(baseSeverity, panelTransition)
   const since = serverSince(server)
   const href = `/network/servers?sel=${server.id}`
   const affectedChains = chains.filter((chain) =>
@@ -150,12 +170,14 @@ function buildServerItem(
         ? `${affectedChains.length} 条链路 · ${userSet.size} 位用户`
         : '0 条链路 · 0 位用户'
   }
+  const baseReason = serverReasons(server).join('；')
+  const reason = downgraded ? `${baseReason}（面板更新/重连期间暂缓判定）` : baseReason
   return {
     id: `server-${server.id}`,
     kind: 'server',
     severity,
     title: server.alias || `服务器 #${server.id}`,
-    reason: serverReasons(server).join('；'),
+    reason,
     ...(impact ? { impact, impactUsers } : {}),
     ...(since ? { since } : {}),
     href,
@@ -164,7 +186,11 @@ function buildServerItem(
 }
 
 /** 链路 → 队列项；处理 failed / active_failed / exchange_failed / degraded / waiting_for_agent。 */
-function buildChainItem(chain: Chain, users: SubUser[] | null): BoardItem | null {
+function buildChainItem(
+  chain: Chain,
+  users: SubUser[] | null,
+  panelTransition: boolean,
+): BoardItem | null {
   if (
     chain.status !== 'failed' &&
     chain.status !== 'active_failed' &&
@@ -178,7 +204,10 @@ function buildChainItem(chain: Chain, users: SubUser[] | null): BoardItem | null
     chain.status === 'failed' ||
     chain.status === 'active_failed' ||
     chain.status === 'exchange_failed'
-  const severity: BoardSeverity = isCritical ? 'critical' : 'warning'
+  const { severity, downgraded } = effectiveSeverity(
+    isCritical ? 'critical' : 'warning',
+    panelTransition,
+  )
   const since = chainSince(chain)
   const href = `/network/chains/${chain.id}`
   const actions: BoardItem['actions'] = [{ label: '查看链路', href, tone: 'primary' }]
@@ -194,7 +223,7 @@ function buildChainItem(chain: Chain, users: SubUser[] | null): BoardItem | null
     impact = `影响 ${userSet.size} 位用户 · ${chain.hops.length} 跳`
   }
   const failedHop = chain.hops.find((h) => h.status === 'failed')
-  const reason =
+  const baseReason =
     chain.status === 'exchange_failed'
       ? `转换失败：${chain.error || '服务器类型或可用端口变更后自动适配失败，请编辑调整或删除链路'}`
       : isCritical
@@ -202,6 +231,7 @@ function buildChainItem(chain: Chain, users: SubUser[] | null): BoardItem | null
         : chain.status === 'waiting_for_agent'
           ? `等待 Agent：${chain.error || '目标服务器离线，新配置已在队列中等待下发'}`
           : `链路降级：${chain.error || '部分跳点 Agent 离线，已发布 revision 仍保持生效'}`
+  const reason = downgraded ? `${baseReason}（面板更新/重连期间暂缓判定）` : baseReason
 
   return {
     id: `chain-${chain.id}`,
@@ -235,25 +265,55 @@ function compareItems(left: BoardItem, right: BoardItem): number {
   return left.title.localeCompare(right.title, 'zh-CN')
 }
 
-/** 从列表派生全部队列项（已排序、未截断）。 */
-function deriveBoardItems(
+/** 从列表派生全部队列项（已排序、未截断）；面板更新/重连窗口内 critical 降级为 warning。 */
+export function deriveBoardItems(
   servers: Server[],
   chains: Chain[],
   users: SubUser[] | null,
+  panelTransition = false,
 ): BoardItem[] {
   const items: BoardItem[] = []
   for (const server of servers) {
-    const item = buildServerItem(server, chains, users)
+    const item = buildServerItem(server, chains, users, panelTransition)
     if (item) items.push(item)
   }
   for (const chain of chains) {
-    const item = buildChainItem(chain, users)
+    const item = buildChainItem(chain, users, panelTransition)
     if (item) items.push(item)
   }
   return items.sort(compareItems)
 }
 
-export function useBoardQueue(): {
+/**
+ * 路由轮询策略：
+ * - 控制台/网络/访问域每 30s 全量刷新 servers + chains + users；
+ * - Settings/Logs//run/* 等无关页面每 60s 降频刷新 servers + chains（保留全局告警角标），仅跳过 users。
+ */
+export function boardQueueRoutePolicy(pathname: string): {
+  fetchChains: boolean
+  fetchUsers: boolean
+  intervalMs: number
+} {
+  const relevant =
+    pathname === '/' ||
+    RELEVANT_ROUTE_PREFIXES.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+    )
+  return relevant
+    ? { fetchChains: true, fetchUsers: true, intervalMs: POLL_INTERVAL_MS }
+    : { fetchChains: true, fetchUsers: false, intervalMs: UNRELATED_POLL_INTERVAL_MS }
+}
+
+export interface BoardQueueOptions {
+  /** 当前路由，用于判断是否需要完整队列数据。 */
+  pathname?: string
+  /** 最近一次面板状态快照与连接状态；更新/重启窗口内暂缓 critical 告警。 */
+  panelState?: PanelLifecycleSnapshot | null
+  panelConnection?: PanelConnectionStatus
+  panelTransition?: boolean
+}
+
+export function useBoardQueue(options?: BoardQueueOptions): {
   items: BoardItem[]
   counts: { critical: number; warning: number }
   summary: BoardSummary
@@ -261,60 +321,96 @@ export function useBoardQueue(): {
   error: string | null
   refresh: () => void
 } {
-  const [servers, setServers] = useState<Server[]>([])
-  const [chains, setChains] = useState<Chain[]>([])
-  const [users, setUsers] = useState<SubUser[] | null>(null)
+  const pathname = options?.pathname ?? '/board'
+  const panelState = options?.panelState ?? null
+  const panelConnection = options?.panelConnection ?? 'live'
+  const panelTransition =
+    options?.panelTransition ??
+    isPanelTransitionWindow({ snapshot: panelState, connection: panelConnection })
+
+  const [servers, setServers] = useContentList<Server>([], (server) => server.id)
+  const [chains, setChains] = useContentList<Chain>([], (chain) => chain.id)
+  const [users, setUsers] = useContentState<SubUser[] | null>(null, (previous, next) => {
+    if (next === null) return previous
+    if (previous === null) return next
+    return reconcileArray(previous, next, (user) => user.id)
+  })
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [updatedAt, setUpdatedAt] = useState<string | null>(null)
+  const loadingRef = useRef(true)
+  const [error, setError] = useContentState<string | null>(null)
+  const [updatedAt, setUpdatedAt] = useContentState<string | null>(null)
+  const updatedAtRef = useRef<string | null>(null)
+  const panelTransitionRef = useRef(panelTransition)
+  panelTransitionRef.current = panelTransition
   const request = useRef(0)
 
-  const load = useCallback(async (silent = false, signal?: AbortSignal, force = false) => {
-    if (!force && typeof document !== 'undefined' && document.hidden) return
-    const current = ++request.current
-    const options = {
-      signal,
-      display: silent ? ('silent' as const) : ('foreground' as const),
-    }
-    const [serverResult, chainResult, userResult] = await Promise.allSettled([
-      api.servers(options),
-      api.chains(options),
-      api.users({ signal, display: 'silent' }),
-    ])
-    if (signal?.aborted || current !== request.current) return
-    const failures: string[] = []
-    if (serverResult.status === 'fulfilled') {
-      setServers(serverResult.value)
-    } else {
-      failures.push(`服务器列表加载失败：${errorMessage(serverResult.reason)}`)
-    }
-    if (chainResult.status === 'fulfilled') {
-      setChains(chainResult.value)
-    } else {
-      failures.push(`链路列表加载失败：${errorMessage(chainResult.reason)}`)
-    }
-    if (userResult.status === 'fulfilled') {
-      setUsers(userResult.value)
-    }
-    setError(failures.length > 0 ? failures.join('；') : null)
-    if (serverResult.status === 'fulfilled' || chainResult.status === 'fulfilled') {
-      setUpdatedAt(new Date().toISOString())
-    }
-    setLoading(false)
-  }, [])
+  const load = useCallback(
+    async (silent = false, signal?: AbortSignal, force = false) => {
+      const current = ++request.current
+      const policy = boardQueueRoutePolicy(pathname)
+      const fetchChains = policy.fetchChains
+      const fetchUsers = policy.fetchUsers || force
+      const options = {
+        signal,
+        display: silent ? ('silent' as const) : ('foreground' as const),
+      }
+      const [serverResult, chainResult, userResult] = await Promise.allSettled([
+        api.servers(options),
+        fetchChains ? api.chains(options) : Promise.resolve<Chain[] | null>(null),
+        fetchUsers
+          ? api.users({ signal, display: 'silent' })
+          : Promise.resolve<SubUser[] | null>(null),
+      ])
+      if (signal?.aborted || current !== request.current) return true
+      const failures: string[] = []
+      let dataChanged = false
+      if (serverResult.status === 'fulfilled') {
+        dataChanged = setServers(serverResult.value) || dataChanged
+      } else {
+        failures.push(`服务器列表加载失败：${errorMessage(serverResult.reason)}`)
+      }
+      if (fetchChains) {
+        if (chainResult.status === 'fulfilled' && chainResult.value !== null) {
+          dataChanged = setChains(chainResult.value) || dataChanged
+        } else if (chainResult.status === 'rejected') {
+          failures.push(`链路列表加载失败：${errorMessage(chainResult.reason)}`)
+        }
+      }
+      if (fetchUsers) {
+        if (userResult.status === 'fulfilled' && userResult.value !== null) {
+          dataChanged = setUsers(userResult.value) || dataChanged
+        } else if (userResult.status === 'rejected') {
+          failures.push(`用户列表加载失败：${errorMessage(userResult.reason)}`)
+        }
+      }
+      if (
+        serverResult.status === 'fulfilled' ||
+        (fetchChains && chainResult.status === 'fulfilled')
+      ) {
+        if (dataChanged || updatedAtRef.current === null) {
+          const timestamp = new Date().toISOString()
+          updatedAtRef.current = timestamp
+          setUpdatedAt(timestamp)
+        }
+      }
+      setError(failures.length > 0 ? failures.join('；') : null)
+      if (loadingRef.current) {
+        loadingRef.current = false
+        setLoading(false)
+      }
+      return failures.length === 0
+    },
+    [pathname, setServers, setChains, setUsers, setUpdatedAt, setError],
+  )
 
-  usePolling(load, request, POLL_INTERVAL_MS)
+  usePolling(load, request, boardQueueRoutePolicy(pathname).intervalMs, {
+    enabled: !panelTransition,
+  })
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return
-    const handleVisibilityChange = () => {
-      if (!document.hidden) void load(true, undefined, true)
-    }
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-    return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
-  }, [load])
-
-  const allItems = useMemo(() => deriveBoardItems(servers, chains, users), [servers, chains, users])
+  const allItems = useMemo(
+    () => deriveBoardItems(servers, chains, users, panelTransition),
+    [servers, chains, users, panelTransition],
+  )
   const counts = useMemo(() => {
     let critical = 0
     let warning = 0
@@ -356,6 +452,7 @@ export function useBoardQueue(): {
   const items = useMemo(() => allItems.slice(0, MAX_ITEMS), [allItems])
 
   const refresh = useCallback(() => {
+    if (panelTransitionRef.current) return
     void load(false, undefined, true)
   }, [load])
 

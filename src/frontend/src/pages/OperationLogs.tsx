@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/select'
 import { api, errorMessage } from '@/lib/api'
 import { useAppDialog } from '@/lib/app-dialog'
+import { useContentState } from '@/lib/use-content-state'
 import { formatDateTime } from '@/lib/format'
 import {
   OPERATION_PAGE_SIZE_OPTIONS,
@@ -87,7 +88,7 @@ export default function OperationLogs() {
   const { confirm } = useAppDialog()
   const search = useSearch()
   const [, navigate] = useLocation()
-  const [items, setItems] = useState<OperationLogEntry[]>([])
+  const [items, setItems] = useContentState<OperationLogEntry[]>([])
   const [total, setTotal] = useState(0)
   const [servers, setServers] = useState<Server[]>([])
   const [loading, setLoading] = useState(true)
@@ -135,7 +136,7 @@ export default function OperationLogs() {
       })
       .catch((err) => setError(errorMessage(err)))
       .finally(() => setLoading(false))
-  }, [category, filters, offset, pageSize, serverId, severity])
+  }, [category, filters, offset, pageSize, serverId, severity, setItems])
 
   useEffect(() => {
     api

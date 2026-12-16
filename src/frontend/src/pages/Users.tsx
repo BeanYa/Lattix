@@ -38,6 +38,7 @@ import { humanizeBytes } from '@/lib/format'
 import { buildLinkOptions } from '@/lib/links'
 import { chainStatusStyle } from '@/lib/status'
 import { useTimezone } from '@/lib/timezone'
+import { useContentList } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
 import type {
   Chain,
@@ -65,12 +66,19 @@ export default function Users() {
   const { timezone } = useTimezone()
   const { confirm } = useAppDialog()
   const { showOperation } = useOperationProgress()
-  const [users, setUsers] = useState<SubUser[]>([])
-  const [chains, setChains] = useState<Chain[]>([])
-  const [ruleCategories, setRuleCategories] = useState<SubscriptionRuleCategory[]>([])
-  const [templates, setTemplates] = useState<SubscriptionTemplate[]>([])
+  const [users, setUsers] = useContentList<SubUser>([], (user) => user.id)
+  const [chains, setChains] = useContentList<Chain>([], (chain) => chain.id)
+  const [ruleCategories, setRuleCategories] = useContentList<SubscriptionRuleCategory>(
+    [],
+    (category) => category.id,
+  )
+  const [templates, setTemplates] = useContentList<SubscriptionTemplate>(
+    [],
+    (template) => template.id,
+  )
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
   const [deleting, setDeleting] = useState<number | null>(null)
   const [toggling, setToggling] = useState<number | null>(null)
 
@@ -103,32 +111,38 @@ export default function Users() {
     return raw && /^\d+$/.test(raw) ? Number(raw) : null
   }, [searchString])
 
-  const load = useCallback(async (silent = false, signal?: AbortSignal) => {
-    const request = ++loadRequest.current
-    const options = signal
-      ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
-      : silent
-        ? { display: 'silent' as const }
-        : undefined
-    try {
-      const [nextUsers, nextChains, nextCategories, nextTemplates] = await Promise.all([
-        api.users(options),
-        api.chains(options),
-        api.subscriptionCategories(options),
-        api.subscriptionTemplates(options),
-      ])
-      if (signal?.aborted || request !== loadRequest.current) return
-      setUsers(nextUsers)
-      setChains(nextChains)
-      setRuleCategories(nextCategories)
-      setTemplates(nextTemplates)
-    } catch (err) {
-      if (signal?.aborted || request !== loadRequest.current) return
-      setError(errorMessage(err))
-    } finally {
-      if (!signal?.aborted && request === loadRequest.current) setLoading(false)
-    }
-  }, [])
+  const load = useCallback(
+    async (silent = false, signal?: AbortSignal) => {
+      const request = ++loadRequest.current
+      const options = signal
+        ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
+        : silent
+          ? { display: 'silent' as const }
+          : undefined
+      try {
+        const [nextUsers, nextChains, nextCategories, nextTemplates] = await Promise.all([
+          api.users(options),
+          api.chains(options),
+          api.subscriptionCategories(options),
+          api.subscriptionTemplates(options),
+        ])
+        if (signal?.aborted || request !== loadRequest.current) return true
+        setUsers(nextUsers)
+        setChains(nextChains)
+        setRuleCategories(nextCategories)
+        setTemplates(nextTemplates)
+        setLoadError('')
+        return true
+      } catch (err) {
+        if (signal?.aborted || request !== loadRequest.current) return true
+        setLoadError(errorMessage(err))
+        return false
+      } finally {
+        if (!signal?.aborted && request === loadRequest.current) setLoading(false)
+      }
+    },
+    [setUsers, setChains, setRuleCategories, setTemplates],
+  )
 
   usePolling(load, loadRequest)
 
@@ -381,7 +395,16 @@ export default function Users() {
         }
       />
 
-      {error && <Notice tone="danger">{error}</Notice>}
+      {loadError && (
+        <Notice tone="danger" title="加载失败">
+          {loadError}
+        </Notice>
+      )}
+      {error && (
+        <Notice tone="danger" title="操作失败">
+          {error}
+        </Notice>
+      )}
 
       <Tabs
         value={usersTab}

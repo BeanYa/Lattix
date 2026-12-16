@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'wouter'
 import {
   AlertTriangleIcon,
@@ -21,6 +21,8 @@ import type {
   ServerInspectionSummary,
   ServerInspectionsResponse,
 } from '@/lib/types'
+import { useContentState } from '@/lib/use-content-state'
+import { usePolling } from '@/lib/use-polling'
 import { cn } from '@/lib/utils'
 
 import './inspection.css'
@@ -326,26 +328,30 @@ function InspectionRow({
  * NAT 机型不参与，因此列表只含直连服务器；历史来自面板侧 server_inspection_runs。
  */
 export default function ServerInspectionTab() {
-  const [data, setData] = useState<ServerInspectionsResponse | null>(null)
+  const [data, setData] = useContentState<ServerInspectionsResponse | null>(null)
   const [error, setError] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [openHistory, setOpenHistory] = useState<number | null>(null)
+  const request = useRef(0)
 
-  const load = useCallback(async () => {
-    try {
-      const response = await api.serverInspections({ display: 'silent' })
-      setData(response)
-      setError('')
-    } catch (err) {
-      setError(errorMessage(err))
-    }
-  }, [])
+  const load = useCallback(
+    async (_silent = false, signal?: AbortSignal) => {
+      try {
+        const response = await api.serverInspections({ display: 'silent', signal })
+        if (signal?.aborted) return true
+        setData(response)
+        setError('')
+        return true
+      } catch (err) {
+        if (signal?.aborted) return true
+        setError(errorMessage(err))
+        return false
+      }
+    },
+    [setData],
+  )
 
-  useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => void load(), POLL_INTERVAL_MS)
-    return () => window.clearInterval(timer)
-  }, [load])
+  usePolling(load, request, POLL_INTERVAL_MS)
 
   const summary = useMemo(() => {
     const items = data?.items ?? []

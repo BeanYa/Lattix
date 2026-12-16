@@ -1,11 +1,7 @@
-/* 显示字体：Noto Sans SC Black（中文标题，本地子集；OFL 见 public/fonts/LICENSE-noto-sans-sc.txt） */
-@font-face {
-  font-family: 'Noto Sans SC';
-  src: url('/fonts/noto-sans-sc-900-chinese-simplified.woff2') format('woff2');
-  font-weight: 700 900;
-  font-style: normal;
-  font-display: swap;
-}
+/* 首屏字体策略：不使用 @font-face 强制拉取 1.1MB 的 Noto Sans SC 单文件，
+   标题/正文直接降级到系统高质量中文无衬线字重（PingFang SC / Hiragino Sans GB /
+   Microsoft YaHei / Noto Sans CJK SC），避免阻塞首屏渲染；OFL 字体文件保留在
+   public/fonts/ 供后续按需子集化时启用。 */
 
 /* ============================================================
    Lattix — 液态玻璃设计系统 / Liquid Glass Design System
@@ -49,8 +45,8 @@
 
   /* ---------- 字体 ---------- */
   --font-display:
-    'Geist Variable', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
-    'Noto Sans CJK SC', sans-serif;
+    'Geist Variable', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC',
+    sans-serif;
   --font-text:
     'Geist Variable', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC',
     sans-serif;

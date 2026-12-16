@@ -31,6 +31,7 @@ import {
 } from '@/lib/server-state'
 import { chainStatusStyle, hopStatusStyle, type CgStatusStyle } from '@/lib/status'
 import { useTimezone } from '@/lib/timezone'
+import { useContentList, useContentState } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
 import { cn } from '@/lib/utils'
 import { HopStack } from './chains/HopStack'
@@ -102,10 +103,10 @@ export default function Chains() {
   const { timezone } = useTimezone()
   const { confirm } = useAppDialog()
   const { showOperation } = useOperationProgress()
-  const [chains, setChains] = useState<Chain[]>([])
-  const [nodes, setNodes] = useState<XrayNode[]>([])
-  const [servers, setServers] = useState<Server[]>([])
-  const [chainStats, setChainStats] = useState<ChainStatsResponse | null>(null)
+  const [chains, setChains] = useContentList<Chain>([], (chain) => chain.id)
+  const [nodes, setNodes] = useContentList<XrayNode>([], (node) => node.id)
+  const [servers, setServers] = useContentList<Server>([], (server) => server.id)
+  const [chainStats, setChainStats] = useContentState<ChainStatsResponse | null>(null)
   // 三网测速目标省市（§三网测速）：Ban 标签 hover 详情随之显示测速省市地域。
   const [probeRegion, setProbeRegion] = useState<CatalogProbeRegion | null>(null)
   const [loading, setLoading] = useState(true)
@@ -124,34 +125,39 @@ export default function Chains() {
   const [selectedChainId, setSelectedChainId] = useState<number | null>(null)
   const loadRequest = useRef(0)
 
-  const load = useCallback(async (silent = false, signal?: AbortSignal) => {
-    const request = ++loadRequest.current
-    const options = signal
-      ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
-      : silent
-        ? { display: 'silent' as const }
-        : undefined
-    try {
-      // 链路统计（§链路统计）失败不阻断链路列表：统计位保持旧值展示。
-      const [nextChains, nextNodes, nextServers, nextStats] = await Promise.all([
-        api.chains(options),
-        api.nodes(options),
-        api.servers(options),
-        api.chainStats(options).catch(() => undefined),
-      ])
-      if (signal?.aborted || request !== loadRequest.current) return
-      setChains(nextChains)
-      setNodes(nextNodes)
-      setServers(nextServers)
-      if (nextStats !== undefined) setChainStats(nextStats)
-      setLoadError('')
-    } catch (err) {
-      if (signal?.aborted || request !== loadRequest.current) return
-      setLoadError(errorMessage(err))
-    } finally {
-      if (!signal?.aborted && request === loadRequest.current) setLoading(false)
-    }
-  }, [])
+  const load = useCallback(
+    async (silent = false, signal?: AbortSignal) => {
+      const request = ++loadRequest.current
+      const options = signal
+        ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
+        : silent
+          ? { display: 'silent' as const }
+          : undefined
+      try {
+        // 链路统计（§链路统计）失败不阻断链路列表：统计位保持旧值展示。
+        const [nextChains, nextNodes, nextServers, nextStats] = await Promise.all([
+          api.chains(options),
+          api.nodes(options),
+          api.servers(options),
+          api.chainStats(options).catch(() => undefined),
+        ])
+        if (signal?.aborted || request !== loadRequest.current) return true
+        setChains(nextChains)
+        setNodes(nextNodes)
+        setServers(nextServers)
+        if (nextStats !== undefined) setChainStats(nextStats)
+        setLoadError('')
+        return true
+      } catch (err) {
+        if (signal?.aborted || request !== loadRequest.current) return true
+        setLoadError(errorMessage(err))
+        return false
+      } finally {
+        if (!signal?.aborted && request === loadRequest.current) setLoading(false)
+      }
+    },
+    [setChains, setNodes, setServers, setChainStats],
+  )
 
   usePolling(load, loadRequest)
 

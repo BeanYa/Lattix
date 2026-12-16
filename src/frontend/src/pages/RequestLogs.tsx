@@ -24,6 +24,7 @@ import {
   type RequestWindow,
 } from '@/lib/log-preferences'
 import { useTimezone } from '@/lib/timezone'
+import { useContentState } from '@/lib/use-content-state'
 import type { LogSeverity, RequestLogEntry, RequestLogStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -42,8 +43,8 @@ const SEVERITY_TONE: Record<LogSeverity, 'is-red' | 'is-warn' | 'is-muted'> = {
 export default function RequestLogs() {
   const { timezone } = useTimezone()
   const { confirm } = useAppDialog()
-  const [items, setItems] = useState<RequestLogEntry[]>([])
-  const [status, setStatus] = useState<RequestLogStatus | null>(null)
+  const [items, setItems] = useContentState<RequestLogEntry[]>([])
+  const [status, setStatus] = useContentState<RequestLogStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [severity, setSeverity] = useState<LogSeverity | ''>('')
@@ -70,7 +71,7 @@ export default function RequestLogs() {
       })
       .catch((err) => setError(errorMessage(err)))
       .finally(() => setLoading(false))
-  }, [windowSize])
+  }, [windowSize, setItems, setStatus])
 
   useEffect(() => {
     setLoading(true)

@@ -24,6 +24,7 @@ import { DEMO_CHAINS, DEMO_DASHBOARD_STATS, DEMO_SERVERS } from '@/lib/dashboard
 import { formatByteRate, humanizeBytes } from '@/lib/format'
 import { isServerOnline, isServerUpdating, serverConnectionLabel } from '@/lib/server-state'
 import type { Chain, ChainHop, ChainStatus, DashboardStats, NodeStatus, Server } from '@/lib/types'
+import { useContentList, useContentState } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
 import { cn } from '@/lib/utils'
 
@@ -196,39 +197,50 @@ function ModuleHeader({
 }
 
 export default function Dashboard() {
-  const [stats, setStats] = useState<DashboardStats | null>(null)
-  const [servers, setServers] = useState<Server[]>([])
-  const [chains, setChains] = useState<Chain[]>([])
+  const [stats, setStats] = useContentState<DashboardStats | null>(null)
+  const [servers, setServers] = useContentList<Server>([], (server) => server.id)
+  const [chains, setChains] = useContentList<Chain>([], (chain) => chain.id)
   const [activeServerId, setActiveServerId] = useState<number | null>(null)
   const [selectedChainId, setSelectedChainId] = useState<number | null>(null)
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null)
+  const lastSyncedAtRef = useRef<Date | null>(null)
   const [error, setError] = useState('')
   const loadRequest = useRef(0)
 
-  const load = useCallback(async (silent = false, signal?: AbortSignal) => {
-    const request = ++loadRequest.current
-    const options = signal
-      ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
-      : silent
-        ? { display: 'silent' as const }
-        : undefined
-    try {
-      const [dashboardStats, serverList, chainList] = await Promise.all([
-        api.dashboard(options),
-        api.servers(options),
-        api.chains(options),
-      ])
-      if (signal?.aborted || request !== loadRequest.current) return
-      setStats(dashboardStats)
-      setServers(serverList)
-      setChains(chainList)
-      setLastSyncedAt(new Date())
-      setError('')
-    } catch (err) {
-      if (signal?.aborted || request !== loadRequest.current) return
-      setError(errorMessage(err))
-    }
-  }, [])
+  const load = useCallback(
+    async (silent = false, signal?: AbortSignal) => {
+      const request = ++loadRequest.current
+      const options = signal
+        ? { signal, ...(silent ? { display: 'silent' as const } : {}) }
+        : silent
+          ? { display: 'silent' as const }
+          : undefined
+      try {
+        const [dashboardStats, serverList, chainList] = await Promise.all([
+          api.dashboard(options),
+          api.servers(options),
+          api.chains(options),
+        ])
+        if (signal?.aborted || request !== loadRequest.current) return true
+        let changed = false
+        changed = setStats(dashboardStats) || changed
+        changed = setServers(serverList) || changed
+        changed = setChains(chainList) || changed
+        if (changed || lastSyncedAtRef.current === null) {
+          const syncedAt = new Date()
+          lastSyncedAtRef.current = syncedAt
+          setLastSyncedAt(syncedAt)
+        }
+        setError('')
+        return true
+      } catch (err) {
+        if (signal?.aborted || request !== loadRequest.current) return true
+        setError(errorMessage(err))
+        return false
+      }
+    },
+    [setStats, setServers, setChains],
+  )
 
   usePolling(load, loadRequest)
 

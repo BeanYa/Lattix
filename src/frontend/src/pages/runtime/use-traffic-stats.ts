@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { api, errorMessage } from '@/lib/api'
+import { useContentState } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
 import type { TrafficStatGranularity, TrafficStatPoint, TrafficStatsOverview } from '@/lib/types'
 
@@ -45,32 +46,40 @@ export function useTrafficStats({
 }: {
   onError: (msg: string) => void
 }): TrafficStatsController {
-  const [overview, setOverview] = useState<TrafficStatsOverview | null>(null)
-  const [points, setPoints] = useState<TrafficStatPoint[]>([])
+  const [overview, setOverview] = useContentState<TrafficStatsOverview | null>(null)
+  const [points, setPoints] = useContentState<TrafficStatPoint[]>([])
   const [granularity, setGranularityState] = useState<TrafficStatGranularity>('1h')
   const [loading, setLoading] = useState(true)
-  const [errors, setErrors] = useState<{ today_error_count: number } | null>(null)
+  const [errors, setErrors] = useContentState<{ today_error_count: number } | null>(null)
   const request = useRef(0)
+  const setPointsRef = useRef(setPoints)
+  setPointsRef.current = setPoints
 
   const load = useCallback(
     async (silent = false, signal?: AbortSignal) => {
       const current = ++request.current
       try {
+        const options = {
+          signal,
+          display: silent ? ('silent' as const) : ('foreground' as const),
+        }
         const [nextOverview, nextErrors] = await Promise.all([
-          api.statsTrafficOverview(),
-          api.statsErrorsSummary(),
+          api.statsTrafficOverview(options),
+          api.statsErrorsSummary(options),
         ])
-        if (signal?.aborted || current !== request.current) return
+        if (signal?.aborted || current !== request.current) return true
         setOverview(nextOverview)
         setErrors(nextErrors)
+        return true
       } catch (err) {
-        if (signal?.aborted || current !== request.current) return
+        if (signal?.aborted || current !== request.current) return true
         if (!silent) onError(errorMessage(err))
+        return false
       } finally {
         if (!signal?.aborted && current === request.current) setLoading(false)
       }
     },
-    [onError],
+    [onError, setOverview, setErrors],
   )
 
   usePolling(load, request, 60000)
@@ -82,7 +91,7 @@ export function useTrafficStats({
     api
       .statsTrafficSeries({ dim: 'fleet', granularity, from, to })
       .then((next) => {
-        if (active) setPoints(next)
+        if (active) setPointsRef.current(next)
       })
       .catch((err: unknown) => {
         if (active) onError(errorMessage(err))

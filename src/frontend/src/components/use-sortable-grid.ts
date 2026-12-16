@@ -34,6 +34,12 @@ export interface ActiveGridDrag<T extends { id: number }> {
   initialY: number
 }
 
+interface HandleProps {
+  onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => void
+  onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => void
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void
+}
+
 interface PendingDragSession<T extends { id: number }> {
   id: number
   item: T
@@ -111,6 +117,9 @@ export function useSortableGrid<T extends { id: number }>({
   const lastSwapPointRef = useRef<{ x: number; y: number } | null>(null)
   const autoScrollRafRef = useRef<number | null>(null)
   const cleanupListenersRef = useRef<(() => void) | null>(null)
+  const cardRefCallbacks = useRef(new Map<number, (element: HTMLElement | null) => void>())
+  const handleRefCallbacks = useRef(new Map<number, (element: HTMLButtonElement | null) => void>())
+  const handlePropsCache = useRef(new WeakMap<T, HandleProps>())
 
   const latestIds = useMemo(() => items.map((item) => item.id), [items])
 
@@ -128,27 +137,38 @@ export function useSortableGrid<T extends { id: number }>({
       .filter((item): item is T => item !== undefined)
   }, [items, reconciledPreviewIds])
 
-  const setCardRef = useCallback(
-    (id: number) => (element: HTMLElement | null) => {
-      if (element) {
-        cardRefs.current.set(id, element)
-      } else {
-        cardRefs.current.delete(id)
+  // 按 id 缓存 ref 回调，避免卡片 React.memo 因 ref 引用变化被无效重渲染/DOM 解绑重绑。
+  const setCardRef = useCallback((id: number) => {
+    const cache = cardRefCallbacks.current
+    let callback = cache.get(id)
+    if (!callback) {
+      callback = (element: HTMLElement | null) => {
+        if (element) {
+          cardRefs.current.set(id, element)
+        } else {
+          cardRefs.current.delete(id)
+        }
       }
-    },
-    [],
-  )
+      cache.set(id, callback)
+    }
+    return callback
+  }, [])
 
-  const setHandleRef = useCallback(
-    (id: number) => (element: HTMLButtonElement | null) => {
-      if (element) {
-        handleRefs.current.set(id, element)
-      } else {
-        handleRefs.current.delete(id)
+  const setHandleRef = useCallback((id: number) => {
+    const cache = handleRefCallbacks.current
+    let callback = cache.get(id)
+    if (!callback) {
+      callback = (element: HTMLButtonElement | null) => {
+        if (element) {
+          handleRefs.current.set(id, element)
+        } else {
+          handleRefs.current.delete(id)
+        }
       }
-    },
-    [],
-  )
+      cache.set(id, callback)
+    }
+    return callback
+  }, [])
 
   const stopAutoScroll = useCallback(() => {
     if (autoScrollRafRef.current !== null) {
@@ -515,14 +535,22 @@ export function useSortableGrid<T extends { id: number }>({
     })
   }, [])
 
+  // 同一 item 对象复用同一组拖拽回调；数据未变的卡片在 memo 下不会因回调变化重渲染。
   const getHandleProps = useCallback(
-    (item: T) => ({
-      onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => beginPointerDrag(item, event),
-      onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => handleKeyDown(item, event),
-      onClick: (event: ReactMouseEvent<HTMLButtonElement>) => {
-        event.stopPropagation()
-      },
-    }),
+    (item: T) => {
+      const cache = handlePropsCache.current
+      const cached = cache.get(item)
+      if (cached) return cached
+      const props: HandleProps = {
+        onPointerDown: (event) => beginPointerDrag(item, event),
+        onKeyDown: (event) => handleKeyDown(item, event),
+        onClick: (event) => {
+          event.stopPropagation()
+        },
+      }
+      cache.set(item, props)
+      return props
+    },
     [beginPointerDrag, handleKeyDown],
   )
 
