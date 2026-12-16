@@ -1,7 +1,10 @@
+import { requester } from './requester'
+
 /**
  * 全局单例 SSE 实时事件客户端：
  * - 登录后连接 `/api/events`，接收资源域版本快照（snapshot）与版本变更（version）；
  * - 断线按指数退避重连，期间 `isRealtimeConnected()` 为 false，轮询自动回退原短间隔；
+ * - 会话失效（探活返回 AUTH_REQUIRED / 401）时停止重连并通知未授权处理器；
  * - 页面隐藏（document.hidden）超过阈值后优雅关闭连接，回到前台立即重建；
  * - 订阅按 topic 分发，不携带业务载荷。
  */
@@ -38,6 +41,7 @@ let reconnectAttempt = 0
 let reconnectTimer: number | undefined
 let hiddenTimer: number | undefined
 let snapshotReceived = false
+let lifecycleGeneration = 0
 const versions = new Map<string, number>()
 const topicListeners = new Map<string, Set<TopicListener>>()
 const statusListeners = new Set<StatusListener>()
@@ -190,6 +194,18 @@ function scheduleReconnect() {
   }, delay)
 }
 
+async function handleConnectionFailure(generation: number) {
+  const outcome = await requester.probeSession()
+  if (!active || generation !== lifecycleGeneration) return
+  if (outcome === 'unauthorized') {
+    // 会话失效：不再无限退避重连；requester 探活已触发未授权处理器。
+    stopRealtimeEvents()
+    return
+  }
+  if (source) return
+  scheduleReconnect()
+}
+
 function connect() {
   if (!active || source || typeof EventSource === 'undefined') return
   setStatus('connecting')
@@ -205,7 +221,8 @@ function connect() {
     closeSource()
     if (!active) return
     setStatus('disconnected')
-    scheduleReconnect()
+    // EventSource 无法读取响应码/信封：通过 /api/auth/me 轻量探活区分会话失效与临时断线。
+    void handleConnectionFailure(lifecycleGeneration)
   }
   es.addEventListener('snapshot', (event) => {
     if (source !== es) return
@@ -250,6 +267,7 @@ if (typeof document !== 'undefined') {
 export function startRealtimeEvents() {
   if (active) return
   active = true
+  lifecycleGeneration += 1
   if (typeof EventSource === 'undefined') {
     setStatus('disconnected')
     return
@@ -264,6 +282,7 @@ export function startRealtimeEvents() {
 /** 登出/卸载时优雅关闭连接并清空版本快照与重连状态。 */
 export function stopRealtimeEvents() {
   active = false
+  lifecycleGeneration += 1
   clearReconnectTimer()
   clearHiddenTimer()
   closeSource()

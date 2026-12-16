@@ -13,6 +13,7 @@ import {
   type RealtimeStatus,
   type RealtimeVersionEvent,
 } from './realtime-events'
+import { requester } from './requester'
 
 type Listener = (event: Event) => void
 
@@ -91,17 +92,49 @@ function setVisibilityProperties() {
   })
 }
 
+function rpcEnvelope(code: string, data: unknown = null, message = '') {
+  return {
+    code,
+    message,
+    data,
+    request_id: 'a'.repeat(32),
+    trace_id: 'b'.repeat(32),
+  }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function stubSessionOk() {
+  const fetchMock = vi.fn(() =>
+    Promise.resolve(jsonResponse(rpcEnvelope('OK', { username: 'admin', csrf_token: 'csrf' }))),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+async function flushAsync() {
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+}
+
 beforeEach(() => {
   vi.useFakeTimers()
   hidden = false
   setVisibilityProperties()
   FakeEventSource.instances = []
   stopRealtimeEvents()
+  requester.setUnauthorizedHandler(null)
+  stubSessionOk()
   vi.stubGlobal('EventSource', FakeEventSource)
 })
 
 afterEach(() => {
   stopRealtimeEvents()
+  requester.setUnauthorizedHandler(null)
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -188,7 +221,7 @@ describe('realtime-events', () => {
     unsubscribe()
   })
 
-  it('reconnects with exponential backoff and falls back to disconnected while waiting', () => {
+  it('reconnects with exponential backoff and falls back to disconnected while waiting', async () => {
     const source = connectAndSnapshot()
     source.emitError()
     expect(source.closed).toBe(true)
@@ -196,6 +229,7 @@ describe('realtime-events', () => {
     expect(getRealtimeStatus()).toBe('disconnected')
     expect(FakeEventSource.instances).toHaveLength(1)
 
+    await flushAsync()
     vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS - 1)
     expect(FakeEventSource.instances).toHaveLength(1)
     vi.advanceTimersByTime(1)
@@ -205,13 +239,71 @@ describe('realtime-events', () => {
     // 第二次仍失败且未成功 open：退避翻倍。
     const second = FakeEventSource.instances[1]!
     second.emitError()
+    await flushAsync()
     vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS * 2 - 1)
     expect(FakeEventSource.instances).toHaveLength(2)
     vi.advanceTimersByTime(1)
     expect(FakeEventSource.instances).toHaveLength(3)
   })
 
-  it('replays changed topics from the reconnect snapshot and handles epoch reset', () => {
+  it('keeps reconnecting when the auth probe reports a transient failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.reject(new TypeError('network unreachable'))),
+    )
+    const source = connectAndSnapshot()
+    source.emitError()
+    await flushAsync()
+    expect(FakeEventSource.instances).toHaveLength(1)
+    vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS)
+    expect(FakeEventSource.instances).toHaveLength(2)
+    expect(getRealtimeStatus()).toBe('connecting')
+  })
+
+  it('stops reconnecting and notifies unauthorized when the session is expired', async () => {
+    const onUnauthorized = vi.fn()
+    requester.setUnauthorizedHandler(onUnauthorized)
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(jsonResponse(rpcEnvelope('AUTH_REQUIRED', null, '未登录或会话已过期'))),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const source = connectAndSnapshot()
+    source.emitError()
+    await flushAsync()
+
+    expect(source.closed).toBe(true)
+    expect(getRealtimeStatus()).toBe('disconnected')
+    expect(isRealtimeConnected()).toBe(false)
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // 不再进行任何退避重连。
+    vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS * 10)
+    expect(FakeEventSource.instances).toHaveLength(1)
+  })
+
+  it('stops reconnecting and notifies unauthorized on a 401 auth probe response', async () => {
+    const onUnauthorized = vi.fn()
+    requester.setUnauthorizedHandler(onUnauthorized)
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        new Response('unauthorized', {
+          status: 401,
+          headers: { 'Content-Type': 'text/plain' },
+        }),
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    connectAndSnapshot().emitError()
+    await flushAsync()
+
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS * 10)
+    expect(FakeEventSource.instances).toHaveLength(1)
+  })
+
+  it('replays changed topics from the reconnect snapshot and handles epoch reset', async () => {
     const source = connectAndSnapshot()
     const events: RealtimeVersionEvent[] = []
     const unsubscribe = subscribeRealtimeTopics(['servers', 'chains'], (event) =>
@@ -219,6 +311,7 @@ describe('realtime-events', () => {
     )
 
     source.emitError()
+    await flushAsync()
     vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS)
     const reconnected = FakeEventSource.instances[1]!
     expect(reconnected).not.toBe(source)
@@ -228,6 +321,7 @@ describe('realtime-events', () => {
 
     // 面板重启后版本号回退到 0：视为新纪元，通知全部 topic 重新拉取。
     reconnected.emitError()
+    await flushAsync()
     vi.advanceTimersByTime(REALTIME_RECONNECT_BASE_DELAY_MS)
     const restarted = FakeEventSource.instances[2]!
     restarted.emitOpen()

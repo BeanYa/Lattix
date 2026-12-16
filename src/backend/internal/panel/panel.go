@@ -84,6 +84,7 @@ type Server struct {
 	events                *EventBroker    // SSE 资源版本广播器（New 初始化；零值 Server 惰性初始化）
 	eventsOnce            sync.Once       // 兼容测试直接构造零值 Server
 	sseKeepalive          time.Duration   // 测试覆盖 SSE 心跳间隔（0 = 默认 25s）
+	sseWriteTimeout       time.Duration   // 测试覆盖 SSE 单次滚动写期限（0 = 默认 15s）
 	presence              presenceTracker // SSE 活跃时的 Agent 连接态/漂移巡检快照
 	routePolicies         map[string]logging.LogPolicy
 	debugRoutes           map[string]bool // 轮询/状态类路由：成功请求记录为 debug 级别
@@ -720,10 +721,10 @@ func writeJSON(w http.ResponseWriter, legacyCode int, data any) {
 }
 
 func writeRPC(w http.ResponseWriter, code, message string, data any) {
+	rpcWriter, _ := w.(rpcResponseWriter)
 	requestID, traceID := "", ""
-	if rw, ok := w.(rpcResponseWriter); ok {
-		rw.SetRPCOutcome(code, message)
-		requestID, traceID = rw.RPCIDs()
+	if rpcWriter != nil {
+		requestID, traceID = rpcWriter.RPCIDs()
 	}
 	if requestID == "" {
 		requestID = shared.NewMessageID()
@@ -732,23 +733,24 @@ func writeRPC(w http.ResponseWriter, code, message string, data any) {
 		traceID = requestID
 	}
 	observeID := ""
-	if rw, ok := w.(rpcResponseWriter); ok {
-		observeID = rw.ObserveID()
+	if rpcWriter != nil {
+		observeID = rpcWriter.ObserveID()
 	}
-	// 先完整序列化，成功后再写 header/body：一旦提前 WriteHeader(200)，编码失败
-	//（如非法 json.RawMessage、NaN）就只会留下截断的 JSON，前端只能报
-	// “服务端返回了无效 JSON”。失败时改写合法的协议错误信封。
+	// 先完整序列化，成功后再写 header/body 并记录成功 outcome：一旦提前 WriteHeader(200)
+	// 或触发写操作钩子，编码失败（如非法 json.RawMessage、NaN）就会留下截断 JSON 或误广播 SSE。
 	body, err := json.Marshal(rpcResponse{
 		Code: code, Message: message, Data: data, RequestID: requestID, TraceID: traceID, ObserveID: observeID,
 	})
 	if err != nil {
 		log.Printf("panel: encode RPC response failed: %v", err)
 		writeProtocolError(w, http.StatusInternalServerError, "response encoding failed")
-		if rw, ok := w.(rpcResponseWriter); ok {
-			// 覆盖先前的成功 outcome：请求日志据此记录 error 级别与安全摘要。
-			rw.SetRPCOutcome(fmt.Sprintf("HTTP_%d", http.StatusInternalServerError), "response encoding failed")
+		if rpcWriter != nil {
+			rpcWriter.SetRPCOutcome(fmt.Sprintf("HTTP_%d", http.StatusInternalServerError), "response encoding failed")
 		}
 		return
+	}
+	if rpcWriter != nil {
+		rpcWriter.SetRPCOutcome(code, message)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

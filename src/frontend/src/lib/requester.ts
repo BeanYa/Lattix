@@ -100,6 +100,31 @@ export class Requester {
     this.unauthorizedHandler = handler
   }
 
+  /** 主动通知未授权处理器（需鉴权通道如 SSE 探活发现会话失效时复用）。 */
+  notifyUnauthorized() {
+    this.unauthorizedHandler?.()
+  }
+
+  /**
+   * 轻量探活当前会话（GET /api/auth/me，不重试、5s 超时）：
+   * 区分会话失效（AUTH_REQUIRED / 401，并已通知未授权处理器）与临时网络/服务异常。
+   */
+  async probeSession(): Promise<'ok' | 'unauthorized' | 'unknown'> {
+    try {
+      await this.execute<unknown>(
+        'GET',
+        '/api/auth/me',
+        undefined,
+        { display: 'silent', timeoutMs: 5_000 },
+        1,
+      )
+      return 'ok'
+    } catch (error) {
+      if (error instanceof RequestError && isUnauthorizedError(error)) return 'unauthorized'
+      return 'unknown'
+    }
+  }
+
   subscribe(listener: LifecycleListener): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
@@ -215,7 +240,7 @@ export class Requester {
       if (contentType.includes('json')) {
         const envelope = await parseEnvelope<never>(response, requestId, traceId, signal)
         const error = businessError(envelope, response.status)
-        if (error.code === 'AUTH_REQUIRED') this.unauthorizedHandler?.()
+        if (isUnauthorizedError(error)) this.notifyUnauthorized()
         throw error
       }
       if (!response.ok) {
@@ -372,9 +397,7 @@ export class Requester {
           })
         }
         if (envelope.code !== 'OK' && envelope.code !== 'ACCEPTED') {
-          const error = businessError(envelope, response.status)
-          if (error.code === 'AUTH_REQUIRED') this.unauthorizedHandler?.()
-          throw error
+          throw businessError(envelope, response.status)
         }
         if (etagEnabled) {
           const etag = response.headers.get('ETag')
@@ -386,8 +409,13 @@ export class Requester {
       } catch (error) {
         cleanup()
         lastError = normalizeError(error, requestId, traceId, abortSource())
+        if (isUnauthorizedError(lastError)) this.notifyUnauthorized()
         this.emit({ phase: 'finish', ...lifecycle, error: lastError })
-        if (attempt + 1 >= maxAttempts || lastError.kind !== 'transport') {
+        if (
+          attempt + 1 >= maxAttempts ||
+          lastError.kind !== 'transport' ||
+          isUnauthorizedError(lastError)
+        ) {
           throw lastError
         }
         const retryDelay = GET_RETRY_DELAYS_MS[Math.min(attempt, GET_RETRY_DELAYS_MS.length - 1)]
@@ -443,7 +471,7 @@ export class Requester {
       }
       if (envelope.code !== 'OK' && envelope.code !== 'ACCEPTED') {
         const error = businessError(envelope, response.status)
-        if (error.code === 'AUTH_REQUIRED') this.unauthorizedHandler?.()
+        if (isUnauthorizedError(error)) this.notifyUnauthorized()
         throw error
       }
       this.emit({ phase: 'finish', ...lifecycle })
@@ -589,6 +617,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isProtocolCode(value: unknown): value is `HTTP_${number}` {
   return typeof value === 'string' && /^HTTP_[1-5]\d{2}$/.test(value)
+}
+
+function isUnauthorizedError(error: RequestError): boolean {
+  return error.code === 'AUTH_REQUIRED' || error.code === 'HTTP_401' || error.httpStatus === 401
 }
 
 function isMessageId(value: unknown): value is string {

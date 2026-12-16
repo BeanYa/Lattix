@@ -38,6 +38,7 @@ var coreEventTopics = []string{
 const (
 	defaultMaxEventSubscribers = 32
 	defaultSSEKeepalive        = 25 * time.Second
+	sseWriteDeadline           = 15 * time.Second
 	presenceWatchInterval      = time.Second
 )
 
@@ -248,6 +249,13 @@ func (s *Server) sseKeepaliveInterval() time.Duration {
 	return defaultSSEKeepalive
 }
 
+func (s *Server) sseWriteTimeoutInterval() time.Duration {
+	if s.sseWriteTimeout > 0 {
+		return s.sseWriteTimeout
+	}
+	return sseWriteDeadline
+}
+
 // handleEvents 实现需鉴权的 GET /api/events SSE 端点：
 // 建连即回发当前版本快照并 flush，随后按订阅推送精简版本事件，每 25s 注释心跳，
 // 客户端断开即退订。循环内不持 broker 锁，写失败立即退出，无额外 goroutine 泄漏。
@@ -272,14 +280,20 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	header.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	// 生产 http.Server 设置了全局 WriteTimeout=2m，会截断 SSE 长连接；建连后立即清除，
+	// 改为每次写出前设置短滚动写期限（防慢客户端阻塞），写出并 flush 后再次清除。
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	snapshotJSON, err := json.Marshal(snapshot)
 	if err != nil {
 		return
 	}
-	if err := writeSSEFrame(w, "snapshot", snapshotJSON); err != nil {
+	if !writeSSEWithDeadline(rc, flusher, s.sseWriteTimeoutInterval(), func() error {
+		return writeSSEFrame(w, "snapshot", snapshotJSON)
+	}) {
 		return
 	}
-	flusher.Flush()
 
 	ticker := time.NewTicker(s.sseKeepaliveInterval())
 	defer ticker.Stop()
@@ -294,20 +308,38 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return
 				}
-				if err := writeSSEFrame(w, "version", payload); err != nil {
+				if !writeSSEWithDeadline(rc, flusher, s.sseWriteTimeoutInterval(), func() error {
+					return writeSSEFrame(w, "version", payload)
+				}) {
 					return
 				}
 			}
-			if len(events) > 0 {
-				flusher.Flush()
-			}
 		case <-ticker.C:
-			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+			if !writeSSEWithDeadline(rc, flusher, s.sseWriteTimeoutInterval(), func() error {
+				_, err := io.WriteString(w, ": keepalive\n\n")
+				return err
+			}) {
 				return
 			}
-			flusher.Flush()
 		}
 	}
+}
+
+// writeSSEWithDeadline 在短滚动写期限内写出并 flush，随后清除写期限（避免期限残留到
+// 下一次心跳间隙）；写期限不可用的 ResponseWriter（如 httptest.ResponseRecorder）上忽略错误。
+func writeSSEWithDeadline(
+	rc *http.ResponseController,
+	flusher http.Flusher,
+	timeout time.Duration,
+	write func() error,
+) bool {
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+	err := write()
+	if err == nil {
+		flusher.Flush()
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+	return err == nil
 }
 
 func writeSSEFrame(w io.Writer, event string, data []byte) error {

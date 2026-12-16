@@ -357,6 +357,10 @@ describe('usePolling', () => {
 
   it('falls back to the original short interval when SSE disconnects', async () => {
     vi.stubGlobal('EventSource', FakeEventSource)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.reject(new TypeError('network unreachable'))),
+    )
     const load = vi.fn<PollingLoad>(async () => true)
     startRealtimeEvents()
     const source = FakeEventSource.instances[0]!

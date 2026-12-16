@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -818,5 +819,132 @@ func TestRegisterRPCWriteHookWithIdempotencyAndReplayDoesNotDoublePublish(t *tes
 	}
 	if got := srv.eventBroker().Version(topic); got != 1 {
 		t.Fatalf("users version after business failure = %d, want 1", got)
+	}
+}
+
+func TestEventsEndpointSurvivesServerWriteTimeout(t *testing.T) {
+	srv, cookie, _ := newEventTestPanel(t)
+	// 心跳间隔（80ms）大于滚动写期限（30ms）：若写完未清除写期限，下一次心跳前就会超时断流；
+	// 同时 http.Server.WriteTimeout=150ms 若未在建连后清除也会在 2 倍超时前断流。
+	srv.sseKeepalive = 80 * time.Millisecond
+	srv.sseWriteTimeout = 30 * time.Millisecond
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+
+	const writeTimeout = 150 * time.Millisecond
+	server := httptest.NewUnstartedServer(mux)
+	server.Config.WriteTimeout = writeTimeout
+	server.Start()
+	defer server.Close()
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true, DisableKeepAlives: true}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(cookie)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	type stampedFrame struct {
+		frame testSSEFrame
+		at    time.Time
+	}
+	frames := make(chan stampedFrame, 256)
+	readErr := make(chan error, 1)
+	go func() {
+		reader := bufio.NewReader(resp.Body)
+		for {
+			frame, err := readTestSSEFrame(reader)
+			if err != nil {
+				readErr <- err
+				return
+			}
+			frames <- stampedFrame{frame: frame, at: time.Now()}
+		}
+	}()
+	nextFrame := func() stampedFrame {
+		t.Helper()
+		select {
+		case stamped := <-frames:
+			return stamped
+		case err := <-readErr:
+			t.Fatalf("SSE stream ended early (WriteTimeout not cleared?): %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSE frame")
+		}
+		return stampedFrame{}
+	}
+
+	snapshot := nextFrame()
+	if snapshot.frame.event != "snapshot" {
+		t.Fatalf("first SSE frame = %+v, want snapshot", snapshot.frame)
+	}
+	// 连接必须存活超过 2 倍 http.Server.WriteTimeout 并持续收到心跳。
+	surviveUntil := time.Now().Add(2 * writeTimeout)
+	for {
+		stamped := nextFrame()
+		if stamped.at.After(surviveUntil) && stamped.frame.comment == "keepalive" {
+			break
+		}
+	}
+	if time.Since(snapshot.at) <= 2*writeTimeout {
+		t.Fatalf("connection did not survive 2x WriteTimeout: elapsed=%s", time.Since(snapshot.at))
+	}
+
+	// 存活期之后仍能实时收到版本事件（滚动写期限生效且未永久截断连接）。
+	started := time.Now()
+	srv.eventBroker().Publish(EventTopicServers)
+	for {
+		stamped := nextFrame()
+		if stamped.frame.event != "version" {
+			continue
+		}
+		var event Event
+		if err := json.Unmarshal([]byte(stamped.frame.data), &event); err != nil {
+			t.Fatalf("decode version event: %v", err)
+		}
+		if event.Topic != EventTopicServers || event.Version != 1 {
+			t.Fatalf("version event = %+v, want servers@1", event)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("version event delayed %s", elapsed)
+		}
+		break
+	}
+}
+
+func TestWriteHookDoesNotPublishWhenRPCEncodingFails(t *testing.T) {
+	srv := &Server{
+		routePolicies:   make(map[string]logging.LogPolicy),
+		debugRoutes:     make(map[string]bool),
+		methodFallbacks: make(map[string]bool),
+	}
+	mux := http.NewServeMux()
+	srv.registerRPC(mux, http.MethodPost, "/api/server/create", rpcRouteOptions{},
+		func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"bad": math.NaN()})
+		})
+	req := httptest.NewRequest(http.MethodPost, "/api/server/create", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "HTTP_500") {
+		t.Fatalf("body = %s, want HTTP_500 protocol envelope", rec.Body.String())
+	}
+	if got := srv.eventBroker().Version(EventTopicServers); got != 0 {
+		t.Fatalf("servers version after encoding failure = %d, want 0 (no SSE broadcast)", got)
 	}
 }
