@@ -31,6 +31,7 @@ func runLatencyProbeRound(targets []shared.LatencyProbeTarget, roundTimeout time
 		wg.Add(1)
 		go func(i int, target shared.LatencyProbeTarget) {
 			defer wg.Done()
+			defer recoverGoroutine("latency probe target")
 			results[i] = shared.LatencyProbeResult{ServerID: target.ServerID, Kind: target.Kind, Port: target.Port, Key: target.Key}
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -59,6 +60,7 @@ func runLatencyProbeRound(targets []shared.LatencyProbeTarget, roundTimeout time
 	// 整轮硬截止：全部完成或到达 deadline 即返回（未完成的目标保持失败样本）。
 	done := make(chan struct{})
 	go func() {
+		defer recoverGoroutine("latency probe round wait")
 		wg.Wait()
 		close(done)
 	}()

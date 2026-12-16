@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"lattix/shared"
@@ -34,8 +35,9 @@ type workerMessage struct {
 
 func WorkerMain(stdin io.Reader, stdout io.Writer) error {
 	var input workerInput
+	// Tolerant decode: ignore fields added by newer Agent versions instead of
+	// rejecting the worker protocol on version skew.
 	decoder := json.NewDecoder(io.LimitReader(stdin, 16<<20))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&input); err != nil {
 		return fmt.Errorf("decode worker input: %w", err)
 	}
@@ -89,6 +91,11 @@ func capFileSize() {
 // is denied, it retries with process/temp-dir/rlimit isolation and reports the
 // degraded sandbox in the final result.
 func RunWorker(ctx context.Context, dataDir, agentVersion string, payload shared.ServerTestRunPayload, progress ProgressFunc) (shared.ServerTestReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, taskTimeout+time.Minute)
+	defer cancel()
 	executable, err := os.Executable()
 	if err != nil {
 		return shared.ServerTestReport{}, err

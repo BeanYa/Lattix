@@ -74,6 +74,7 @@ func (r *Runner) runLargePacket(ctx context.Context, category shared.ServerTestC
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recoverTestPanic("server test large-packet worker")
 			for index := range jobs {
 				results[index] = runLargePacketTarget(ctx, targets[index])
 				completedMu.Lock()

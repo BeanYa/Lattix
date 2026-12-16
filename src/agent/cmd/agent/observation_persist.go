@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -46,6 +47,14 @@ func (p *panelObservationPersister) Schedule(snapshot shared.PanelLifecycleSnaps
 }
 
 func (p *panelObservationPersister) run() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in panel observation persister: %v\n%s", r, debug.Stack())
+			p.mu.Lock()
+			p.running = false
+			p.mu.Unlock()
+		}
+	}()
 	for {
 		delay := p.delay
 		if delay > 0 {

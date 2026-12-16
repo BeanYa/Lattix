@@ -63,6 +63,7 @@ func (r *Runner) runRoute(parent context.Context, category shared.ServerTestCate
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recoverTestPanic("server test route worker")
 			for index := range jobs {
 				results[index] = runRouteTarget(ctx, targets[index])
 				completedMu.Lock()

@@ -130,6 +130,10 @@ func (r *SystemdRunner) InstanceID(ctx context.Context) string {
 	return processInstanceID(pid)
 }
 
+// execRunnerStartupObservation bounds how long ExecRunner waits after Start to
+// detect a start-then-crash configuration error. Variable for tests.
+var execRunnerStartupObservation = 500 * time.Millisecond
+
 // ExecRunner 直接拉起 xray 子进程（dev 联调用，输出并入 agent 日志）。
 type ExecRunner struct {
 	bin        string
@@ -191,8 +195,11 @@ func (r *ExecRunner) Restart(ctx context.Context) error {
 		close(done)
 	}()
 	// 短暂观察，尽早发现"启动即崩"（如配置实际不可用）。
-	time.Sleep(500 * time.Millisecond)
+	if delay := execRunnerStartupObservation; delay > 0 {
+		time.Sleep(delay)
+	}
 	if !r.running.Load() {
+		r.stopLocked()
 		return fmt.Errorf("xray 启动后立即退出")
 	}
 	return nil

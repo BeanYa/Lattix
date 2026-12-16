@@ -2,7 +2,9 @@ package state
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -76,6 +78,78 @@ func TestUpdatingConnectionTransitions(t *testing.T) {
 	if ValidConnectionTransition("auth_rejected", "updating") {
 		t.Fatal("terminal rejected credentials cannot start updating")
 	}
+}
+
+func assertCorruptBackup(t *testing.T, path, wantContent string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt file %s still present: %v", path, err)
+	}
+	matches, err := filepath.Glob(path + ".corrupt.*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("corrupt backups = %v, want exactly one", matches)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != wantContent {
+		t.Fatalf("backup content = %q, want %q", raw, wantContent)
+	}
+	if !strings.HasPrefix(filepath.Base(matches[0]), filepath.Base(path)+".corrupt.") {
+		t.Fatalf("backup name = %q", matches[0])
+	}
+}
+
+func TestLoadCorruptStateBacksUpAndReturnsCleanState(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	corrupt := `{"token":"long-lived-token","server_id":42,`
+	if err := os.WriteFile(path, []byte(corrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load returned error for corrupt JSON: %v", err)
+	}
+	if st == nil || st.Token != "" || st.ServerID != 0 || len(st.ChainPieces) != 0 {
+		t.Fatalf("state after corrupt load = %+v, want clean zero state", st)
+	}
+	assertCorruptBackup(t, path, corrupt)
+}
+
+func TestLoadCorruptSettingsBackUpAndUseDefaults(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "settings.json")
+	settingsCorrupt := `{"schema_version":1,"agent":`
+	if err := os.WriteFile(settingsPath, []byte(settingsCorrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := LoadSettings(settingsPath)
+	if err != nil {
+		t.Fatalf("LoadSettings returned error for corrupt JSON: %v", err)
+	}
+	if doc.SchemaVersion != 0 || doc.Agent.Revision != 0 {
+		t.Fatalf("settings after corrupt load = %+v, want zero defaults", doc)
+	}
+	assertCorruptBackup(t, settingsPath, settingsCorrupt)
+
+	serverPath := filepath.Join(dir, "server-settings.json")
+	serverCorrupt := `{"not":"valid`
+	if err := os.WriteFile(serverPath, []byte(serverCorrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	serverDoc, err := LoadServerSettings(serverPath)
+	if err != nil {
+		t.Fatalf("LoadServerSettings returned error for corrupt JSON: %v", err)
+	}
+	if serverDoc.SchemaVersion != 0 || serverDoc.Revision != 0 {
+		t.Fatalf("server settings after corrupt load = %+v, want zero defaults", serverDoc)
+	}
+	assertCorruptBackup(t, serverPath, serverCorrupt)
 }
 
 // The upgrade executor can publish connection.json while the session loop

@@ -67,6 +67,7 @@ func (r *Runner) runConnectivity(ctx context.Context, category shared.ServerTest
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer recoverTestPanic("server test connectivity worker")
 			for index := range jobs {
 				results[index] = runConnectivityTarget(ctx, targets[index], client)
 				completedMu.Lock()

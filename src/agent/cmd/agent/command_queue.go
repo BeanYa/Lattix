@@ -66,6 +66,10 @@ type commandQueueJournal struct {
 // 重放命令时，只在窗口结束时合并写一次完整日志，避免每条命令同步 MarshalIndent（RC6）。
 var commandQueuePersistDelay = 5 * time.Millisecond
 
+// commandQueueBatchDelay 是连续用户增删命令的短暂聚合窗口：让面板批量扇出的
+// add_user/remove_user 合并为一次配置校验/落盘，而不是逐条改写整份 xray.json。
+var commandQueueBatchDelay = 5 * time.Millisecond
+
 // commandQueueWriteFile 便于测试观察/注入队列落盘行为。
 var commandQueueWriteFile = fileutil.WriteFileAtomic
 
@@ -74,14 +78,18 @@ type persistentCommandQueue struct {
 	path     string
 	commands []queuedAgentCommand
 	execute  func(shared.Envelope)
-	after    func(shared.Envelope)
-	attachID uint64
-	wake     chan struct{}
+	// executeBatch 可选：把队列头部连续的纯用户增删命令合并为一批执行，
+	// 由调用方在一次配置提交中完成多用户变更；nil 时退回逐条 execute。
+	executeBatch func([]shared.Envelope)
+	after        func(shared.Envelope)
+	attachID     uint64
+	wake         chan struct{}
 
 	dirty        bool
 	persistWake  chan struct{}
 	persistReq   chan chan error
 	persistDelay time.Duration
+	batchDelay   time.Duration
 	writeFile    func(string, []byte, os.FileMode) error
 }
 
@@ -89,10 +97,11 @@ func newPersistentCommandQueue(path string, after func(shared.Envelope)) (*persi
 	queue := &persistentCommandQueue{
 		path: path, after: after, wake: make(chan struct{}, 1),
 		persistWake: make(chan struct{}, 1), persistReq: make(chan chan error),
-		persistDelay: commandQueuePersistDelay, writeFile: commandQueueWriteFile,
+		persistDelay: commandQueuePersistDelay, batchDelay: commandQueueBatchDelay,
+		writeFile: commandQueueWriteFile,
 	}
 	if err := queue.load(); err != nil {
-		return nil, err
+		log.Printf("load command queue: %v (starting with empty queue)", err)
 	}
 	go queue.loop()
 	go queue.persistLoop()
@@ -100,10 +109,18 @@ func newPersistentCommandQueue(path string, after func(shared.Envelope)) (*persi
 }
 
 func (q *persistentCommandQueue) Attach(execute func(shared.Envelope)) uint64 {
+	return q.AttachBatch(execute, nil)
+}
+
+// AttachBatch binds the single-command executor and an optional coalescing
+// executor for contiguous pure user add/remove commands. Passing batch=nil
+// keeps the original one-command-at-a-time behavior.
+func (q *persistentCommandQueue) AttachBatch(execute func(shared.Envelope), batch func([]shared.Envelope)) uint64 {
 	q.mu.Lock()
 	q.attachID++
 	id := q.attachID
 	q.execute = execute
+	q.executeBatch = batch
 	q.mu.Unlock()
 	q.signal()
 	return id
@@ -113,6 +130,7 @@ func (q *persistentCommandQueue) Detach(id uint64) {
 	q.mu.Lock()
 	if q.attachID == id {
 		q.execute = nil
+		q.executeBatch = nil
 	}
 	q.mu.Unlock()
 }
@@ -127,7 +145,10 @@ func (q *persistentCommandQueue) Submit(envelope shared.Envelope) error {
 			// A resent running test command needs a fresh ACCEPTED response on the
 			// new connection. Manager.Accept is idempotent for the same task.
 			if isTest && execute != nil {
-				go execute(envelope)
+				go func() {
+					defer recoverGoroutine("command queue test dispatch")
+					execute(envelope)
+				}()
 			}
 			return nil
 		}
@@ -149,27 +170,55 @@ func (q *persistentCommandQueue) signalPersist() {
 	}
 }
 
-// persistLoop 合并并异步落盘：Submit 只标记 dirty 并唤醒，磁盘 I/O 与 JSON
-// 序列化发生在独立 goroutine，不阻塞 WS 读循环（RC6）。
+// persistLoop 合并并异步落盘：Submit/执行进度只标记 dirty 并唤醒，磁盘 I/O 与
+// JSON 序列化发生在独立 goroutine，不阻塞 WS 读循环（RC6）；批量执行/移除在
+// 同一防抖窗口内合并为一次写盘，消除逐条全量落盘的 O(n²) 写放大。
 func (q *persistentCommandQueue) persistLoop() {
 	for {
-		select {
-		case <-q.persistWake:
-			timer := time.NewTimer(q.persistDelay)
-			select {
-			case <-timer.C:
-			case req := <-q.persistReq:
-				timer.Stop()
-				req <- q.flushDirty()
-				continue
-			}
-			if err := q.flushDirty(); err != nil {
+		q.persistOnce()
+	}
+}
+
+func (q *persistentCommandQueue) persistOnce() {
+	defer recoverGoroutine("command queue persist loop")
+	select {
+	case <-q.persistWake:
+		if q.waitPersistWindow() {
+			if err := q.flushDirtySafe(); err != nil {
 				log.Printf("persist command queue: %v", err)
 			}
-		case req := <-q.persistReq:
-			req <- q.flushDirty()
 		}
+	case req := <-q.persistReq:
+		req <- q.flushDirtySafe()
 	}
+}
+
+// waitPersistWindow 等待防抖窗口结束；期间若收到同步 Flush 请求则立即落盘并
+// 返回 false（外层循环继续等待下一次唤醒）。
+func (q *persistentCommandQueue) waitPersistWindow() bool {
+	delay := q.persistDelay
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case req := <-q.persistReq:
+		req <- q.flushDirtySafe()
+		return false
+	}
+}
+
+func (q *persistentCommandQueue) flushDirtySafe() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in command queue persist: %v", r)
+			err = fmt.Errorf("command queue persist panic: %v", r)
+		}
+	}()
+	return q.flushDirty()
 }
 
 func (q *persistentCommandQueue) flushDirty() error {
@@ -181,15 +230,11 @@ func (q *persistentCommandQueue) flushDirty() error {
 	return q.saveLocked()
 }
 
-// Flush 等待当前待落盘变更写入磁盘（测试/关停收尾用）。
+// Flush 等待当前待落盘变更写入磁盘（测试/关停收尾/关键命令完成前用）。
 func (q *persistentCommandQueue) Flush() error {
 	done := make(chan error, 1)
 	q.persistReq <- done
 	return <-done
-}
-
-func (q *persistentCommandQueue) saveAndClearDirtyLocked() {
-	_ = q.saveLocked()
 }
 
 func commandPriority(commandType string) int {
@@ -207,41 +252,224 @@ func commandPriority(commandType string) int {
 	}
 }
 
+func isBatchableUserCommand(commandType string) bool {
+	return commandType == shared.TypeAddUser || commandType == shared.TypeRemoveUser
+}
+
+// isCriticalQueuedCommand identifies process-exit / long-running commands whose
+// queue removal must be durably flushed synchronously.
+func isCriticalQueuedCommand(commandType string) bool {
+	switch commandType {
+	case shared.TypeUpgradeAgent, shared.TypeUninstall, shared.TypeUpgradeXray:
+		return true
+	default:
+		return false
+	}
+}
+
 func (q *persistentCommandQueue) loop() {
 	for {
-		<-q.wake
-		for {
-			q.mu.Lock()
-			index := q.nextLocked()
-			if index < 0 || q.execute == nil {
-				q.mu.Unlock()
-				break
-			}
-			from := q.commands[index].State
-			if !validCommandTransition(from, commandStateRunning) {
-				q.mu.Unlock()
-				panic(fmt.Sprintf("invalid command queue transition %q → %q", from, commandStateRunning))
-			}
-			q.commands[index].State = commandStateRunning
-			q.saveAndClearDirtyLocked()
-			command := q.commands[index]
-			execute := q.execute
-			q.mu.Unlock()
+		q.runLoopCycle()
+	}
+}
 
-			execute(command.Envelope)
-			if q.after != nil {
-				q.after(command.Envelope)
-			}
-
-			q.mu.Lock()
-			for current := range q.commands {
-				if q.commands[current].Envelope.RequestID == command.Envelope.RequestID {
-					q.commands = append(q.commands[:current], q.commands[current+1:]...)
-					break
-				}
-			}
-			q.saveAndClearDirtyLocked()
+// runLoopCycle 执行一轮队列唤醒后的排空循环；panic 会被记录并重新唤醒，
+// 保证单个异常命令/边界 bug 不会击穿 Agent 进程或静默停掉命令队列。
+func (q *persistentCommandQueue) runLoopCycle() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in command queue loop: %v", r)
+			q.signal()
+		}
+	}()
+	<-q.wake
+	for {
+		q.mu.Lock()
+		index := q.nextLocked()
+		execute := q.execute
+		batch := q.executeBatch
+		if index < 0 || execute == nil {
 			q.mu.Unlock()
+			return
+		}
+		headType := q.commands[index].Envelope.Type
+		q.mu.Unlock()
+
+		if batch != nil && isBatchableUserCommand(headType) {
+			if q.batchDelay > 0 {
+				time.Sleep(q.batchDelay)
+			}
+			if q.stepBatch() {
+				continue
+			}
+			// No batch progress: a higher-priority/non-user command may have
+			// arrived during the aggregation window, or execute detached.
+			if q.stepSingle() {
+				continue
+			}
+			q.mu.Lock()
+			idle := q.nextLocked() < 0 || q.execute == nil
+			q.mu.Unlock()
+			if idle {
+				return
+			}
+			continue
+		}
+		if q.stepSingle() {
+			continue
+		}
+		// Re-check whether the queue really has work left; if execute detached
+		// or the queue emptied, go back to sleep until the next wake.
+		q.mu.Lock()
+		idle := q.nextLocked() < 0 || q.execute == nil
+		q.mu.Unlock()
+		if idle {
+			return
+		}
+	}
+}
+
+func (q *persistentCommandQueue) runExecutor(fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic recovered in command queue executor: %v", r)
+		}
+	}()
+	fn()
+}
+
+func (q *persistentCommandQueue) stepSingle() bool {
+	q.mu.Lock()
+	index := q.nextLocked()
+	if index < 0 || q.execute == nil {
+		q.mu.Unlock()
+		return false
+	}
+	from := q.commands[index].State
+	if !validCommandTransition(from, commandStateRunning) {
+		command := q.commands[index]
+		q.mu.Unlock()
+		log.Printf("command queue: invalid transition %q → %q for request_id=%s (dropping entry)", from, commandStateRunning, command.Envelope.RequestID)
+		q.mu.Lock()
+		q.removeRequestLocked(command.Envelope.RequestID)
+		q.dirty = true
+		q.mu.Unlock()
+		q.signalPersist()
+		return true
+	}
+	q.commands[index].State = commandStateRunning
+	command := q.commands[index]
+	q.dirty = true
+	execute := q.execute
+	q.mu.Unlock()
+	q.signalPersist()
+
+	critical := isCriticalQueuedCommand(command.Envelope.Type)
+	if critical {
+		if err := q.Flush(); err != nil {
+			log.Printf("persist command queue before %s: %v", command.Envelope.Type, err)
+		}
+	}
+	q.runExecutor(func() { execute(command.Envelope) })
+	if q.after != nil {
+		q.runExecutor(func() { q.after(command.Envelope) })
+	}
+
+	q.mu.Lock()
+	q.removeRequestLocked(command.Envelope.RequestID)
+	q.dirty = true
+	q.mu.Unlock()
+	if critical {
+		if err := q.Flush(); err != nil {
+			log.Printf("persist command queue after %s: %v", command.Envelope.Type, err)
+		}
+	} else {
+		q.signalPersist()
+	}
+	return true
+}
+
+func (q *persistentCommandQueue) stepBatch() bool {
+	q.mu.Lock()
+	index := q.nextLocked()
+	if index < 0 || q.execute == nil || q.executeBatch == nil {
+		q.mu.Unlock()
+		return false
+	}
+	if !isBatchableUserCommand(q.commands[index].Envelope.Type) {
+		q.mu.Unlock()
+		return false
+	}
+	order := q.executionOrderLocked()
+	var selected []int
+	for _, idx := range order {
+		if q.commands[idx].State == commandStateRunning {
+			// A running command must finish alone; let the single path handle it.
+			selected = nil
+			break
+		}
+		if !isBatchableUserCommand(q.commands[idx].Envelope.Type) {
+			break
+		}
+		selected = append(selected, idx)
+	}
+	if len(selected) == 0 {
+		q.mu.Unlock()
+		return false
+	}
+	batchFn := q.executeBatch
+	envelopes := make([]shared.Envelope, 0, len(selected))
+	for _, idx := range selected {
+		q.commands[idx].State = commandStateRunning
+		envelopes = append(envelopes, q.commands[idx].Envelope)
+	}
+	q.dirty = true
+	q.mu.Unlock()
+	q.signalPersist()
+
+	q.runExecutor(func() { batchFn(envelopes) })
+	if q.after != nil {
+		for _, env := range envelopes {
+			env := env
+			q.runExecutor(func() { q.after(env) })
+		}
+	}
+
+	q.mu.Lock()
+	for _, env := range envelopes {
+		q.removeRequestLocked(env.RequestID)
+	}
+	q.dirty = true
+	q.mu.Unlock()
+	q.signalPersist()
+	return true
+}
+
+// executionOrderLocked returns queue indexes ordered exactly like nextLocked:
+// running entries first, then priority descending, then creation time ascending.
+func (q *persistentCommandQueue) executionOrderLocked() []int {
+	order := make([]int, len(q.commands))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		ca, cb := q.commands[order[a]], q.commands[order[b]]
+		if (ca.State == commandStateRunning) != (cb.State == commandStateRunning) {
+			return ca.State == commandStateRunning
+		}
+		if ca.Priority != cb.Priority {
+			return ca.Priority > cb.Priority
+		}
+		return ca.CreatedAt.Before(cb.CreatedAt)
+	})
+	return order
+}
+
+func (q *persistentCommandQueue) removeRequestLocked(requestID string) {
+	for current := range q.commands {
+		if q.commands[current].Envelope.RequestID == requestID {
+			q.commands = append(q.commands[:current], q.commands[current+1:]...)
+			return
 		}
 	}
 }
@@ -260,39 +488,62 @@ func (q *persistentCommandQueue) nextLocked() int {
 	return best
 }
 
+// load 读取持久化队列。截断/损坏/非法 JSON 会被原子备份为
+// <file>.corrupt.<timestamp> 并以干净空队列继续，绝不因半写文件让 Agent
+// 启动即 fatal 砖化（控制面重连后会重新下发/reconcile）。
 func (q *persistentCommandQueue) load() error {
 	raw, err := os.ReadFile(q.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return err
+		q.recoverCorrupt(fmt.Errorf("read command queue: %w", err))
+		return nil
 	}
 	var journal commandQueueJournal
 	if err := json.Unmarshal(raw, &journal); err != nil {
-		return fmt.Errorf("decode command queue: %w", err)
+		q.recoverCorrupt(fmt.Errorf("decode command queue: %w", err))
+		return nil
 	}
 	if journal.Version != 1 {
-		return fmt.Errorf("unsupported command queue version %d", journal.Version)
+		q.recoverCorrupt(fmt.Errorf("unsupported command queue version %d", journal.Version))
+		return nil
 	}
 	seen := make(map[string]struct{}, len(journal.Commands))
 	for index := range journal.Commands {
 		command := &journal.Commands[index]
 		if err := command.Envelope.Validate(); err != nil || command.Envelope.Kind != shared.KindRequest {
-			return fmt.Errorf("invalid queued command: %w", err)
+			q.recoverCorrupt(fmt.Errorf("invalid queued command request_id=%q: %v", command.Envelope.RequestID, err))
+			return nil
 		}
 		if _, exists := seen[command.Envelope.RequestID]; exists {
-			return errors.New("duplicate request in command queue")
+			q.recoverCorrupt(fmt.Errorf("duplicate request in command queue: %s", command.Envelope.RequestID))
+			return nil
 		}
 		seen[command.Envelope.RequestID] = struct{}{}
 		if !command.State.Valid() {
-			return fmt.Errorf("invalid queued command state %q", command.State)
+			q.recoverCorrupt(fmt.Errorf("invalid queued command state %q", command.State))
+			return nil
 		}
 		command.State = commandStateQueued
 		command.Priority = commandPriority(command.Envelope.Type)
 	}
 	q.commands = journal.Commands
-	return q.saveLocked()
+	if err := q.saveLocked(); err != nil {
+		log.Printf("persist normalized command queue: %v", err)
+	}
+	return nil
+}
+
+func (q *persistentCommandQueue) recoverCorrupt(cause error) {
+	q.commands = nil
+	q.dirty = false
+	backup, err := fileutil.BackupCorruptFile(q.path)
+	if err != nil {
+		log.Printf("command queue: %s corrupted (%v); backup failed: %v (starting with empty queue)", q.path, cause, err)
+		return
+	}
+	log.Printf("command queue: %s corrupted (%v); backed up to %s and starting with empty queue", q.path, cause, backup)
 }
 
 func (q *persistentCommandQueue) saveLocked() error {

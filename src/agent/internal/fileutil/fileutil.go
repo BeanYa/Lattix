@@ -3,8 +3,11 @@
 package fileutil
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 // WriteFileAtomic 将 data 原子写入 path（先写 path+".tmp" 再 rename），
@@ -58,4 +61,26 @@ func CopyFileAtomic(src, dest string, perm os.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+// BackupCorruptFile atomically moves a corrupt state/journal file aside to
+// <path>.corrupt.<timestamp> so startup can continue from a clean state while
+// preserving the damaged file for operators. The rename itself is atomic on the
+// same filesystem and the backup keeps private permissions.
+func BackupCorruptFile(path string) (string, error) {
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+	backup := path + ".corrupt." + stamp
+	for attempt := 1; attempt < 1000; attempt++ {
+		if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		backup = fmt.Sprintf("%s.corrupt.%s.%d", path, stamp, attempt)
+	}
+	if err := os.Rename(path, backup); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(backup, 0o600); err != nil {
+		return backup, err
+	}
+	return backup, nil
 }
