@@ -517,8 +517,8 @@ func TestPublishOutboxCleanupOldWaitsForPendingApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, err := st.PublishOutboxPending(ctx, 10)
-	if err != nil || len(pending) != 1 || pending[0].Attempts != 1 || pending[0].LastError == "" {
-		t.Fatalf("cleanup_old must retry while old apply pending: %+v, %v", pending, err)
+	if err != nil || len(pending) != 1 || pending[0].Attempts != 0 || pending[0].LastError == "" {
+		t.Fatalf("cleanup_old must defer/retry without consuming attempts while old apply pending: %+v, %v", pending, err)
 	}
 	if _, err := st.SharedEndpointByID(ctx, oldEndpoint.ID); err != nil {
 		t.Fatalf("cleanup_old ran before pending apply finished: %v", err)
@@ -593,8 +593,8 @@ func TestPublishOutboxReconcileRetriesWhenPendingPayloadStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, err := st.PublishOutboxPending(ctx, 10)
-	if err != nil || len(pending) != 1 || pending[0].Attempts != 1 || pending[0].LastError == "" {
-		t.Fatalf("reconcile with stale pending payload must retry: %+v, %v", pending, err)
+	if err != nil || len(pending) != 1 || pending[0].Attempts != 0 || pending[0].LastError == "" {
+		t.Fatalf("reconcile with stale pending payload must defer/retry without consuming attempts: %+v, %v", pending, err)
 	}
 	if got := len(mustCommandsByType(t, st, shared.TypeApplySharedEndpoint)); got != 1 {
 		t.Fatalf("stale reconcile enqueued extra apply command: %d", got)

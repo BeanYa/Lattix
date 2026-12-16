@@ -231,6 +231,22 @@ func TestReconcileStaleEndpointsSingleFlightDedupe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Q1 更新：自愈只处理仍被有效链引用的端点，构造有效链 desired 快照引用该端点。
+	chainID, err := st.InsertChain(ctx, "endpoint-self-heal-chain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hopID, err := st.InsertChainHop(ctx, chainID, 0, serverID, store.HopRoleExit, 0, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateChainRevision(ctx, chainID, store.ChainRevisionSnapshot{
+		Name: "endpoint-self-heal-chain", ServiceServerID: serverID, ServiceConfig: config,
+		EndpointID: endpoint.ID, TrafficMultiplierMilli: 1000,
+		Hops: []store.ChainRevisionHop{{HopID: hopID, ServerID: serverID, Role: store.HopRoleExit}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	req := &fakeRequester{online: map[int64]bool{serverID: true}}
 	d := New(st, req, Options{}, Events{})
 	applyCount := func() int {

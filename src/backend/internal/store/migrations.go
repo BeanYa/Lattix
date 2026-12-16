@@ -202,6 +202,9 @@ func migrateSchema(tx sqlTx) error {
 		"chain_hops": {
 			{"address", "TEXT NOT NULL DEFAULT ''"},
 		},
+		"chain_revision_tasks": {
+			{"attempts", "INTEGER NOT NULL DEFAULT 0"},
+		},
 		"server_metrics": {
 			{"load5", "REAL NOT NULL DEFAULT 0"},
 			{"load15", "REAL NOT NULL DEFAULT 0"},

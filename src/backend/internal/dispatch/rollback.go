@@ -201,12 +201,17 @@ func (d *Dispatcher) appliedRevisionPieces(ctx context.Context, revision *store.
 // rollbackPublishedChain 是 failChain 的自动 LKG 回滚入口（幂等）。
 func (d *Dispatcher) rollbackPublishedChain(ctx context.Context, chainID int64, reason string) error {
 	effects := newRollbackEffects()
-	d.rollbackMu.Lock()
-	chain, err := d.st.ChainByID(ctx, chainID)
-	if err == nil {
+	var err error
+	func() {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		chain, loadErr := d.st.ChainByID(ctx, chainID)
+		if loadErr != nil {
+			err = loadErr
+			return
+		}
 		err = d.performLKGRegressionLocked(ctx, chain, reason, effects)
-	}
-	d.rollbackMu.Unlock()
+	}()
 	if err != nil {
 		return err
 	}
@@ -216,9 +221,12 @@ func (d *Dispatcher) rollbackPublishedChain(ctx context.Context, chainID int64, 
 
 func (d *Dispatcher) performLKGRegression(ctx context.Context, chain *store.Chain, reason string) error {
 	effects := newRollbackEffects()
-	d.rollbackMu.Lock()
-	err := d.performLKGRegressionLocked(ctx, chain, reason, effects)
-	d.rollbackMu.Unlock()
+	var err error
+	func() {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		err = d.performLKGRegressionLocked(ctx, chain, reason, effects)
+	}()
 	if err != nil {
 		return err
 	}
@@ -976,14 +984,6 @@ func hasRollbackCleanupTask(tasks []store.ChainRevisionTask, endpointID int64) b
 	return false
 }
 
-func (d *Dispatcher) cleanupEndpointRetryAllowed(ctx context.Context, endpointID int64) (bool, error) {
-	count, err := d.st.CountEndpointCleanupCommands(ctx, endpointID)
-	if err != nil {
-		return false, err
-	}
-	return count < rollbackEndpointCleanupMaxAttempts, nil
-}
-
 func (d *Dispatcher) reconcileRollbackTasks(ctx context.Context, desired *store.ChainRevision, state *store.ChainRollbackState, effects *rollbackEffects) {
 	tasks, err := d.st.RevisionTasks(ctx, desired.ID)
 	if err != nil {
@@ -1057,15 +1057,7 @@ func (d *Dispatcher) reconcileRollbackTasks(ctx context.Context, desired *store.
 			if task.Action != "cleanup_endpoint" {
 				continue
 			}
-			allowed, allowErr := d.cleanupEndpointRetryAllowed(ctx, task.HopID)
-			if allowErr != nil {
-				log.Printf("dispatch: cleanup endpoint retry check %d: %v", task.HopID, allowErr)
-				continue
-			}
-			if !allowed {
-				continue
-			}
-			reset, resetErr := d.st.ResetFailedRollbackTask(ctx, task.ID, task.CommandID)
+			reset, resetErr := d.st.RetryFailedRollbackTask(ctx, task.ID, task.CommandID, rollbackEndpointCleanupMaxAttempts)
 			if resetErr != nil {
 				log.Printf("dispatch: reset failed cleanup task %d: %v", task.ID, resetErr)
 				continue

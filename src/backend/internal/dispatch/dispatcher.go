@@ -1313,7 +1313,11 @@ func (d *Dispatcher) prepareAgentUpgrade(ctx context.Context, serverID int64, ta
 		case store.CommandStatusQueued:
 			return reconcile, nil // session.ready will flush for a new connection
 		case store.CommandStatusSent:
-			if reconcile && commandDeliveryTimedOut(&command, versionUpgradeRetryInterval) {
+			timeout := versionUpgradeRetryInterval
+			if effective := d.effectiveSentTimeout(ctx, &command); effective > timeout {
+				timeout = effective
+			}
+			if reconcile && commandDeliveryTimedOut(&command, timeout) {
 				return d.st.RequeueSentCommand(ctx, command.ID, command.Attempts)
 			}
 			return false, nil
@@ -1406,14 +1410,14 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 		log.Printf("dispatch: list shared endpoints for server %d: %v", serverID, err)
 		return
 	}
-	rollbackExcluded, exclErr := d.st.RollbackExclusiveEndpointIDs(ctx, serverID)
-	if exclErr != nil {
-		log.Printf("dispatch: rollback cleanup endpoints for server %d: %v", serverID, exclErr)
-		rollbackExcluded = map[int64]bool{}
+	referenced, refErr := d.st.ReferencedEndpointIDs(ctx, serverID)
+	if refErr != nil {
+		log.Printf("dispatch: referenced endpoints for server %d: %v", serverID, refErr)
+		referenced = map[int64]bool{}
 	}
 	for _, ep := range endpoints {
-		if rollbackExcluded[ep.ID] {
-			log.Printf("dispatch: reconcile shared endpoint %d on connect skipped: exclusive rollback cleanup endpoint", ep.ID)
+		if !referenced[ep.ID] {
+			log.Printf("dispatch: reconcile shared endpoint %d on connect skipped: not referenced by any valid chain", ep.ID)
 			continue
 		}
 		if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
@@ -1457,14 +1461,14 @@ func (d *Dispatcher) ReconcileStaleEndpoints(ctx context.Context) {
 			log.Printf("dispatch: reconcile stale endpoints server %d: %v", srv.ID, err)
 			continue
 		}
-		rollbackExcluded, exclErr := d.st.RollbackExclusiveEndpointIDs(ctx, srv.ID)
-		if exclErr != nil {
-			log.Printf("dispatch: rollback cleanup endpoints for server %d: %v", srv.ID, exclErr)
-			rollbackExcluded = map[int64]bool{}
+		referenced, refErr := d.st.ReferencedEndpointIDs(ctx, srv.ID)
+		if refErr != nil {
+			log.Printf("dispatch: referenced endpoints for server %d: %v", srv.ID, refErr)
+			referenced = map[int64]bool{}
 		}
 		for _, ep := range endpoints {
-			if rollbackExcluded[ep.ID] {
-				log.Printf("dispatch: reconcile stale endpoint %d skipped: exclusive rollback cleanup endpoint", ep.ID)
+			if !referenced[ep.ID] {
+				log.Printf("dispatch: reconcile stale endpoint %d skipped: not referenced by any valid chain", ep.ID)
 				continue
 			}
 			if d.pendingEndpointApplyExists(ctx, srv.ID, ep.ID) {

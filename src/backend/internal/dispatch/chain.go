@@ -1153,35 +1153,37 @@ func (d *Dispatcher) failHop(ctx context.Context, hop *store.ChainHop, errMsg st
 func (d *Dispatcher) failChain(ctx context.Context, chainID int64, hop *store.ChainHop, errMsg string) {
 	locate := fmt.Sprintf("跳 %d（%s，server %d）: %s", hop.ID, hop.Role, hop.ServerID, errMsg)
 	effects := newRollbackEffects()
-	d.rollbackMu.Lock()
-	status := store.ChainStatusFailed
-	hasPublished := false
-	if chain, err := d.st.ChainByID(ctx, chainID); err == nil && chain.PublishedRevisionID != 0 {
-		status = store.ChainStatusActiveFailed
-		hasPublished = true
-	}
-	if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
-		revisionStatus := store.RevisionStatusFailed
-		if revision.Forced {
-			revisionStatus = store.RevisionStatusActiveFailed
+	func() {
+		d.rollbackMu.Lock()
+		defer d.rollbackMu.Unlock()
+		status := store.ChainStatusFailed
+		hasPublished := false
+		if chain, err := d.st.ChainByID(ctx, chainID); err == nil && chain.PublishedRevisionID != 0 {
+			status = store.ChainStatusActiveFailed
+			hasPublished = true
 		}
-		if err := d.st.SetChainRevisionStatus(ctx, revision.ID, revisionStatus, locate); err != nil {
-			log.Printf("dispatch: chain %d revision %d status %s: %v", chainID, revision.ID, revisionStatus, err)
+		if revision, err := d.st.DesiredChainRevision(ctx, chainID); err == nil {
+			revisionStatus := store.RevisionStatusFailed
+			if revision.Forced {
+				revisionStatus = store.RevisionStatusActiveFailed
+			}
+			if err := d.st.SetChainRevisionStatus(ctx, revision.ID, revisionStatus, locate); err != nil {
+				log.Printf("dispatch: chain %d revision %d status %s: %v", chainID, revision.ID, revisionStatus, err)
+			}
 		}
-	}
-	if err := d.fsm.Transition(ctx, chainID, status, locate); err != nil {
-		log.Printf("dispatch: chain %d failed: %v", chainID, err)
-	}
-	// 已发布链的编辑/升级失败：自动回滚到健康的 Last-Known-Good revision，
-	// 清理/恢复本次新 revision 已下发的 piece，消灭数据面混合态（锁内仅入队）。
-	if hasPublished {
-		if chain, err := d.st.ChainByID(ctx, chainID); err != nil {
-			log.Printf("dispatch: chain %d LKG rollback load chain: %v", chainID, err)
-		} else if rbErr := d.performLKGRegressionLocked(ctx, chain, locate, effects); rbErr != nil {
-			log.Printf("dispatch: chain %d LKG rollback: %v", chainID, rbErr)
+		if err := d.fsm.Transition(ctx, chainID, status, locate); err != nil {
+			log.Printf("dispatch: chain %d failed: %v", chainID, err)
 		}
-	}
-	d.rollbackMu.Unlock()
+		// 已发布链的编辑/升级失败：自动回滚到健康的 Last-Known-Good revision，
+		// 清理/恢复本次新 revision 已下发的 piece，消灭数据面混合态（锁内仅入队）。
+		if hasPublished {
+			if chain, err := d.st.ChainByID(ctx, chainID); err != nil {
+				log.Printf("dispatch: chain %d LKG rollback load chain: %v", chainID, err)
+			} else if rbErr := d.performLKGRegressionLocked(ctx, chain, locate, effects); rbErr != nil {
+				log.Printf("dispatch: chain %d LKG rollback: %v", chainID, rbErr)
+			}
+		}
+	}()
 	log.Printf("dispatch: chain %d failed: %s", chainID, locate)
 	d.recordOperation(logging.OperationEvent{
 		Severity: logging.SeverityError, Category: logging.CategoryChain, Action: "chain.failed",

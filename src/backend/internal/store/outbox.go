@@ -306,6 +306,23 @@ func (s *Store) AbandonPublishOutbox(ctx context.Context, id int64, reason strin
 	return n > 0, nil
 }
 
+// DeferPublishOutbox 延后 pending 条目的下一次可消费时间但不递增 attempts（用于等待
+// 在途端点命令终态/共享端点载荷匹配等可预期的延迟场景，避免消耗死信预算）。
+func (s *Store) DeferPublishOutbox(ctx context.Context, id int64, attempts int, errMsg string, availableAt time.Time) (bool, error) {
+	result, err := s.conn.ExecContext(ctx,
+		`UPDATE publish_outbox SET last_error=?, available_at=?, updated_at=CURRENT_TIMESTAMP
+		 WHERE id=? AND status=? AND attempts=?`,
+		errMsg, availableAt.UTC().Format(sqliteTimestampLayout), id, OutboxStatusPending, attempts)
+	if err != nil {
+		return false, fmt.Errorf("defer publish outbox %d: %w", id, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // PublishOutboxEntryByID 按主键读取（测试/诊断）。
 func (s *Store) PublishOutboxEntryByID(ctx context.Context, id int64) (*PublishOutboxEntry, error) {
 	entry, err := scanPublishOutbox(s.conn.QueryRowContext(ctx,

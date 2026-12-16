@@ -1460,10 +1460,12 @@ func (s *Store) PrepareChainRollback(
 				hop_id=excluded.hop_id, server_id=excluded.server_id,
 				status=CASE WHEN chain_revision_tasks.status IN (?, ?) THEN chain_revision_tasks.status ELSE ? END,
 				command_id=CASE WHEN chain_revision_tasks.status IN (?, ?) THEN chain_revision_tasks.command_id ELSE 0 END,
+				attempts=CASE WHEN chain_revision_tasks.status IN (?, ?) THEN chain_revision_tasks.attempts ELSE 0 END,
 				error=CASE WHEN chain_revision_tasks.status IN (?, ?) THEN chain_revision_tasks.error ELSE '' END,
 				updated_at=CURRENT_TIMESTAMP`,
 			revisionID, task.TaskKey, task.Action, task.Kind, task.HopID, task.ServerID, RevisionTaskPending,
 			RevisionTaskPending, RevisionTaskQueued, RevisionTaskPending,
+			RevisionTaskPending, RevisionTaskQueued,
 			RevisionTaskPending, RevisionTaskQueued,
 			RevisionTaskPending, RevisionTaskQueued); err != nil {
 			return err
@@ -1543,6 +1545,24 @@ func (s *Store) ResetFailedRollbackTask(ctx context.Context, taskID, commandID i
 	result, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET status=?, command_id=0, error='',
 		updated_at=CURRENT_TIMESTAMP WHERE id=? AND phase='rollback' AND status=? AND command_id=?`,
 		RevisionTaskPending, taskID, RevisionTaskFailed, commandID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// RetryFailedRollbackTask 仅按当前 rollback 任务自身失败次数（attempts 列）有界重试：
+// 复位 failed→pending 并递增 attempts，CAS 校验 command_id 防并发覆盖；历史复用端点的
+// 正常 apply/remove 命令不会消耗重试预算。maxRetries 为最大重试次数（失败后再次入队的次数）。
+func (s *Store) RetryFailedRollbackTask(ctx context.Context, taskID, commandID int64, maxRetries int) (bool, error) {
+	result, err := s.conn.ExecContext(ctx, `UPDATE chain_revision_tasks SET attempts=attempts+1,
+		status=?, command_id=0, error='', updated_at=CURRENT_TIMESTAMP
+		WHERE id=? AND phase='rollback' AND status=? AND command_id=? AND attempts < ?`,
+		RevisionTaskPending, taskID, RevisionTaskFailed, commandID, maxRetries)
 	if err != nil {
 		return false, err
 	}

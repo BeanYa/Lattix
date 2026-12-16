@@ -12,6 +12,14 @@ import (
 	"lattix/backend/internal/store"
 )
 
+// errOutboxDeferPendingApply 表示 outbox 端点条目在等待在途 apply_shared_endpoint
+// 命令终态（或确认其载荷是否已覆盖期望状态），属于可预期延迟而非真正失败：
+// 只延后 available_at，不递增 attempts，避免服务器长时间离线时耗尽死信预算。
+var errOutboxDeferPendingApply = errors.New("publish outbox deferred: endpoint apply pending")
+
+// publishOutboxDeferDelay 是等待在途端点 apply 的固定退避（var 便于测试）。
+var publishOutboxDeferDelay = 30 * time.Second
+
 // 发布副作用持久化 Outbox 消费器（Phase 3A）。
 //
 // store 在同一次发布写事务内把后续副作用写入 publish_outbox；dispatch 在正常
@@ -105,6 +113,15 @@ func (d *Dispatcher) ProcessPublishOutboxOnce(ctx context.Context) error {
 				return err
 			}
 			if err := d.dispatchPublishOutboxEntry(ctx, entry); err != nil {
+				if errors.Is(err, errOutboxDeferPendingApply) {
+					availableAt := time.Now().Add(publishOutboxDeferDelay)
+					if _, deferErr := d.st.DeferPublishOutbox(ctx, entry.ID, entry.Attempts, err.Error(), availableAt); deferErr != nil {
+						log.Printf("dispatch: defer publish outbox %d: %v", entry.ID, deferErr)
+					}
+					log.Printf("dispatch: publish outbox %s/%d (id=%d) deferred without consuming attempts: %v",
+						entry.Kind, entry.TargetID, entry.ID, err)
+					continue
+				}
 				nextAttempt := entry.Attempts + 1
 				if nextAttempt >= publishOutboxMaxAttempts {
 					dead, deadErr := d.st.DeadPublishOutbox(ctx, entry.ID, entry.Attempts, err.Error())
@@ -199,7 +216,8 @@ func (d *Dispatcher) dispatchPublishOutboxEntry(ctx context.Context, entry store
 			// cleanup_old 必须始终完成清理：不得因旧端点存在在途 apply 就提前标 done；
 			// 返回可重试错误等待旧命令终态后下一轮再清理。
 			if d.pendingEndpointApplyExists(ctx, ep.ServerID, ep.ID) {
-				return fmt.Errorf("cleanup_old endpoint %d still has pending apply command", ep.ID)
+				return fmt.Errorf("%w: cleanup_old endpoint %d still has pending apply command",
+					errOutboxDeferPendingApply, ep.ID)
 			}
 			if cleanupErr := d.reconcileOrCleanupReplacedEndpoint(ctx, ep.ID); cleanupErr != nil {
 				if errors.Is(cleanupErr, store.ErrNotFound) {
@@ -231,7 +249,8 @@ func (d *Dispatcher) dispatchPublishOutboxEntry(ctx context.Context, entry store
 				return marshalErr
 			}
 			if !sameJSONPayload(desiredRaw, pendingCmd.Data) {
-				return fmt.Errorf("endpoint %d pending apply command %d payload differs from desired state", ep.ID, pendingCmd.ID)
+				return fmt.Errorf("%w: endpoint %d pending apply command %d payload differs from desired state",
+					errOutboxDeferPendingApply, ep.ID, pendingCmd.ID)
 			}
 			log.Printf("dispatch: publish outbox endpoint_reconcile %d skipped: pending apply command %d already covers desired state",
 				ep.ID, pendingCmd.ID)

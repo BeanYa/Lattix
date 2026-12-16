@@ -741,10 +741,59 @@ func (s *Store) SharedEndpointsByServer(ctx context.Context, serverID int64) ([]
 	return endpoints, rows.Err()
 }
 
-// NonActiveEndpointsByServer 返回指定服务器上状态非 active 且不属于回滚清理独占集合的
-// 共享端点（自愈补发用）：避免已回滚清理的失败 revision 新端点被 60s/重连自愈复活。
+// ReferencedEndpointIDs 返回指定服务器上仍被至少一条有效链引用的共享端点 ID 集合：
+// 有效链 = 未删除且非 invalid/exchange_failed；引用来源 = 链的 published revision 快照、
+// 未取消且无 rollback 记录的 desired revision 快照，或链表当前 endpoint/service_endpoint。
+// 未被任何有效链引用的孤儿 Pending/Failed 端点（如回滚清理后被新编辑/删链/失效删除
+// rollback 行的失败 revision 新端点）不得被 60s/重连自愈重新部署成空监听。
+func (s *Store) ReferencedEndpointIDs(ctx context.Context, serverID int64) (map[int64]bool, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT CAST(je.value AS INTEGER)
+		FROM chains c
+		JOIN chain_revisions r ON json_valid(r.snapshot) AND (
+			r.id = c.published_revision_id
+			OR (
+				r.id = c.desired_revision_id AND r.status <> ?
+				AND NOT EXISTS (SELECT 1 FROM chain_revision_rollbacks rb WHERE rb.revision_id = r.id)
+			)
+		), json_each(json_array(
+			COALESCE(CAST(json_extract(r.snapshot, '$.endpoint_id') AS INTEGER), 0),
+			COALESCE(CAST(json_extract(r.snapshot, '$.service_endpoint_id') AS INTEGER), 0)
+		)) je
+		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?)
+		  AND CAST(je.value AS INTEGER) IN (SELECT id FROM shared_endpoints WHERE server_id = ?)
+		UNION
+		SELECT c.endpoint_id FROM chains c
+		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?)
+		  AND c.endpoint_id IN (SELECT id FROM shared_endpoints WHERE server_id = ?)
+		UNION
+		SELECT c.service_endpoint_id FROM chains c
+		WHERE c.deleted_at IS NULL AND c.status NOT IN (?, ?, ?)
+		  AND c.service_endpoint_id IN (SELECT id FROM shared_endpoints WHERE server_id = ?)`,
+		RevisionStatusCancelled,
+		ChainStatusDeleted, ChainStatusInvalid, ChainStatusExchangeFailed, serverID,
+		ChainStatusDeleted, ChainStatusInvalid, ChainStatusExchangeFailed, serverID,
+		ChainStatusDeleted, ChainStatusInvalid, ChainStatusExchangeFailed, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("query referenced endpoints: %w", err)
+	}
+	defer rows.Close()
+	referenced := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id > 0 {
+			referenced[id] = true
+		}
+	}
+	return referenced, rows.Err()
+}
+
+// NonActiveEndpointsByServer 返回指定服务器上状态非 active 且仍被有效链引用的共享端点
+// （自愈补发用）：未被引用的孤儿 Pending/Failed 端点不会被 60s/重连自愈复活。
 func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) ([]SharedEndpoint, error) {
-	excluded, err := s.RollbackExclusiveEndpointIDs(ctx, serverID)
+	referenced, err := s.ReferencedEndpointIDs(ctx, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -760,7 +809,7 @@ func (s *Store) NonActiveEndpointsByServer(ctx context.Context, serverID int64) 
 		if err != nil {
 			return nil, err
 		}
-		if excluded[ep.ID] {
+		if !referenced[ep.ID] {
 			continue
 		}
 		endpoints = append(endpoints, *ep)

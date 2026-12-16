@@ -153,6 +153,20 @@ func TestRollbackEndpointCleanupRemoveFailureRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Q7：预置超过重试上限的历史端点命令（复用端口/端点的正常 apply 历史），
+	// 新的按当前 rollback task attempts 计数不得被这些历史命令误耗尽。
+	for i := 0; i < rollbackEndpointCleanupMaxAttempts+2; i++ {
+		historyReq := shared.NewMessageID()
+		historyPayload, _ := json.Marshal(shared.ApplySharedEndpointPayload{EndpointID: newEndpoint.ID})
+		historyID, err := f.st.EnqueueCommand(ctx, historyReq, historyReq, f.serverID, shared.TypeApplySharedEndpoint, historyPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.MarkCommandFailedWithError(ctx, historyID, "historical apply"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applyBaseline := countApplyCommandsForEndpoint(t, f.st, newEndpoint.ID)
 	newRev := f.failNewEndpoint(t, newEndpoint)
 	oldRemove := latestPendingCommand(t, f.st, f.serverID, shared.TypeRemoveSharedEndpoint)
 	respondPendingCommand(t, f.st, f.d, f.serverID, shared.TypeRemoveSharedEndpoint, shared.CodeInternalError, "remove failed", shared.ApplyResultPayload{})
@@ -189,9 +203,9 @@ func TestRollbackEndpointCleanupRemoveFailureRetries(t *testing.T) {
 	if err != nil || state.Status != store.RollbackStatusCompleted {
 		t.Fatalf("rollback state after retry success = %+v, %v", state, err)
 	}
-	if applyCount := countApplyCommandsForEndpoint(t, f.st, newEndpoint.ID); applyCount != 1 {
+	if applyCount := countApplyCommandsForEndpoint(t, f.st, newEndpoint.ID); applyCount != applyBaseline+1 {
 		// 仅失败 revision 新端点最初失败的那条 apply（无新增 revive）。
-		t.Fatalf("cleanup retry revived endpoint apply commands: %d", applyCount)
+		t.Fatalf("cleanup retry revived endpoint apply commands: %d -> %d (baseline %d)", applyBaseline, applyCount, applyBaseline)
 	}
 }
 

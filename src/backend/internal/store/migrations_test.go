@@ -135,7 +135,7 @@ func TestOpenMigratesLegacySchemaAndPreservesData(t *testing.T) {
 	assertColumns(t, st.db, "server_metric_history", "latency_probe_active")
 	assertColumns(t, st.db, "chains", "service_node_id", "published_revision_id", "desired_revision_id", "traffic_multiplier_milli", "deleted_at", "updated_at")
 	assertColumns(t, st.db, "chain_traffic_daily", "revision_id", "timezone", "effective_up", "effective_down")
-	assertColumns(t, st.db, "chain_revision_tasks", "phase", "action", "kind", "command_id")
+	assertColumns(t, st.db, "chain_revision_tasks", "phase", "action", "kind", "command_id", "attempts")
 	assertColumns(t, st.db, "subscription_templates", "content_sha256", "last_attempt_at", "last_error")
 	assertColumns(t, st.db, "subscription_template_rules", "template_sha256", "source_url", "content_sha256")
 	assertColumns(t, st.db, "subscription_snapshots", "revision", "source_sha256", "generated_at", "warnings")
@@ -732,7 +732,8 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 	if err := st.SetSetting(ctx, "upgrade_marker", "keep-me"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.Exec(`DROP TABLE publish_outbox; DROP TABLE chain_revision_rollbacks; PRAGMA user_version = 39;`); err != nil {
+	if _, err := st.db.Exec(`DROP TABLE publish_outbox; DROP TABLE chain_revision_rollbacks;
+		ALTER TABLE chain_revision_tasks DROP COLUMN attempts; PRAGMA user_version = 39;`); err != nil {
 		t.Fatalf("prepare v39 schema: %v", err)
 	}
 	if err := st.Close(); err != nil {
@@ -757,6 +758,7 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 		"revision_id", "target_revision_id", "status", "reason",
 		"dirty_pieces", "restored_pieces", "reset_pieces", "endpoint_id",
 		"service_endpoint_id", "cleanup_endpoint_ids", "error", "updated_at")
+	assertColumns(t, st.db, "chain_revision_tasks", "attempts")
 	for _, index := range []string{
 		"idx_publish_outbox_status_available",
 		"idx_publish_outbox_kind_target",
