@@ -2,6 +2,8 @@ package ws
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
@@ -13,14 +15,24 @@ import (
 	"lattix/shared"
 )
 
-// writeTimeout 是单次写 WS 连接的超时；超时即判定连接死亡。
+// writeTimeout 是单次写 WS 控制帧/普通帧的基础超时；大帧按体积适度放宽，
+// 超时即判定连接死亡。
 const writeTimeout = 10 * time.Second
+
+// maxWriteTimeout 是大帧写超时的上限，避免慢链路正常大帧被 10s 硬杀。
+const maxWriteTimeout = 60 * time.Second
+
+// closeControlTimeout 是发送 Close 控制帧的短超时（排空阶段不能长时间阻塞）。
+const closeControlTimeout = 2 * time.Second
 
 // Agent 每 30s 主动 Ping；Panel 90s 未收到任何字节即判定连接死亡。
 const pongTimeoutDefault = 90 * time.Second
 
-// sendBuffer 是每连接发送队列长度。MVP 命令量极小，写满即视为慢连接并断开（重连后补发）。
+// sendBuffer 是每连接发送队列长度。队列满时按背压返回可重试错误，不再踢断连接（RC1）。
 const sendBuffer = 256
+
+// sendBackpressureDefault 是 Send 在发送队列满时的短背压等待上限。
+const sendBackpressureDefault = 500 * time.Millisecond
 
 // inboundBuffer 是每连接上行消息处理队列长度（读循环 → handlerPump），与发送队列
 // 同量级：写满即视为慢处理并按慢连接策略断开，未处理消息由 agent 重连后补发。
@@ -50,8 +62,9 @@ type Hub struct {
 	// 被新连接顶替的旧连接注销不触发，session 重连不重复报，§19 告警挂点）。
 	OnDisconnect func(serverID int64)
 
-	pongTimeout   time.Duration
-	updateTimeout time.Duration
+	pongTimeout             time.Duration
+	updateTimeout           time.Duration
+	sendBackpressureTimeout time.Duration
 
 	mu       sync.RWMutex
 	conns    map[int64]*agentConn
@@ -62,10 +75,11 @@ type Hub struct {
 
 func NewHub() *Hub {
 	return &Hub{
-		conns:         make(map[int64]*agentConn),
-		states:        make(map[int64]ConnectionSnapshot),
-		pongTimeout:   pongTimeoutDefault,
-		updateTimeout: 10 * time.Minute,
+		conns:                   make(map[int64]*agentConn),
+		states:                  make(map[int64]ConnectionSnapshot),
+		pongTimeout:             pongTimeoutDefault,
+		updateTimeout:           10 * time.Minute,
+		sendBackpressureTimeout: sendBackpressureDefault,
 	}
 }
 
@@ -161,6 +175,10 @@ func (h *Hub) ConnectionState(serverID int64, everConnected bool) ConnectionSnap
 func (h *Hub) setConnectionState(serverID int64, state, sessionID, sessionKind string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.setConnectionStateLocked(serverID, state, sessionID, sessionKind)
+}
+
+func (h *Hub) setConnectionStateLocked(serverID int64, state, sessionID, sessionKind string) {
 	if prev := h.states[serverID]; prev.State == shared.ConnectionStateUpdating && time.Now().Before(prev.updateDeadline) &&
 		(state == shared.ConnectionStateConnecting || state == shared.ConnectionStateReconnecting) {
 		return
@@ -172,6 +190,51 @@ func (h *Hub) setConnectionState(serverID int64, state, sessionID, sessionKind s
 	h.states[serverID] = ConnectionSnapshot{
 		State: state, SessionID: sessionID, SessionKind: sessionKind, ChangedAt: time.Now().UTC(),
 	}
+}
+
+// beginHandshake 记录新握手的展示状态，但已有活跃连接时保持其 online 展示，
+// 不把状态覆盖为 reconnecting（RC5）。
+func (h *Hub) beginHandshake(serverID int64, state, sessionID, sessionKind string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, online := h.conns[serverID]; online {
+		return
+	}
+	h.setConnectionStateLocked(serverID, state, sessionID, sessionKind)
+}
+
+// restoreAfterHandshakeFailure 在握手失败时按当前真实连接恢复展示状态：
+// 有活跃连接则恢复 online（除非仍在 updating 窗口或 auth_rejected），
+// 否则回写 offline/never_connected，绝不卡在 reconnecting（RC5）。
+func (h *Hub) restoreAfterHandshakeFailure(serverID int64, reconnect bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if conn, online := h.conns[serverID]; online {
+		prev := h.states[serverID]
+		if prev.State == shared.ConnectionStateOnline {
+			return
+		}
+		if prev.State == shared.ConnectionStateUpdating && time.Now().Before(prev.updateDeadline) {
+			return
+		}
+		if prev.State == shared.ConnectionStateAuthRejected {
+			return
+		}
+		h.states[serverID] = ConnectionSnapshot{
+			State: shared.ConnectionStateOnline, SessionID: conn.sessionID,
+			SessionKind: conn.sessionKind, ChangedAt: time.Now().UTC(),
+		}
+		return
+	}
+	state := disconnectedState(reconnect)
+	if prev := h.states[serverID]; prev.State == shared.ConnectionStateUpdating && time.Now().Before(prev.updateDeadline) {
+		return
+	}
+	if prev, ok := h.states[serverID]; ok && !validConnectionTransition(prev.State, state) {
+		log.Printf("ws: server %d: illegal connection state transition %s → %s (ignored)", serverID, prev.State, state)
+		return
+	}
+	h.states[serverID] = ConnectionSnapshot{State: state, ChangedAt: time.Now().UTC()}
 }
 
 // setDisconnectedIfIdle 仅当服务器当前没有已登记连接时才回写断开状态：
@@ -208,6 +271,8 @@ func (h *Hub) IsOnline(serverID int64) bool {
 }
 
 // Send 实现 Requester：投递到连接的发送队列（由 writePump 串行写出）。
+// 队列满时在短超时/context 内等待背压释放，仍满则返回 ErrBackpressure，
+// 由调用方停止本轮并在收到回执或下次触发时续发，不再直接断开连接（RC1）。
 func (h *Hub) Send(ctx context.Context, serverID int64, env shared.Envelope) error {
 	h.mu.RLock()
 	c, ok := h.conns[serverID]
@@ -219,6 +284,22 @@ func (h *Hub) Send(ctx context.Context, serverID int64, env shared.Envelope) err
 	if !ok {
 		return ErrOffline
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 发送端在入队前校验帧体积（RC2）：超限帧直接返回可诊断错误，避免对端触发
+	// ErrReadLimit 断开后进入反复重放循环。writePump 仍保留写前校验兜底直接投递路径。
+	if payload, err := json.Marshal(env); err != nil {
+		return fmt.Errorf("ws: encode outbound envelope type=%s: %w", env.Type, err)
+	} else if len(payload) > maxMessageBytes {
+		return frameTooLargeError(len(payload), maxMessageBytes)
+	}
+	timeout := h.sendBackpressureTimeout
+	if timeout <= 0 {
+		timeout = sendBackpressureDefault
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case c.send <- env:
 		return nil
@@ -226,11 +307,8 @@ func (h *Hub) Send(ctx context.Context, serverID int64, env shared.Envelope) err
 		return ErrOffline
 	case <-ctx.Done():
 		return ctx.Err()
-	default:
-		// 发送队列满：慢连接，断开（ queued 命令会在重连后补发）。
-		log.Printf("ws: server %d send buffer full, closing connection", serverID)
-		c.close()
-		return ErrOffline
+	case <-timer.C:
+		return ErrBackpressure
 	}
 }
 
@@ -248,9 +326,15 @@ func (h *Hub) BeginDrain() {
 		conns = append(conns, conn)
 	}
 	h.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, conn := range conns {
-		conn.closeWithCode(websocket.CloseServiceRestart, "service restart")
+		wg.Add(1)
+		go func(conn *agentConn) {
+			defer wg.Done()
+			conn.closeWithCode(websocket.CloseServiceRestart, "service restart")
+		}(conn)
 	}
+	wg.Wait()
 }
 
 func (h *Hub) Wait(ctx context.Context) error {
@@ -487,19 +571,41 @@ func (c *agentConn) closeWithCode(code int, reason string) {
 		close(c.done)
 		if c.ws != nil {
 			_ = c.ws.WriteControl(websocket.CloseMessage,
-				websocket.FormatCloseMessage(code, reason), time.Now().Add(writeTimeout))
+				websocket.FormatCloseMessage(code, reason), time.Now().Add(closeControlTimeout))
 			_ = c.ws.Close()
 		}
 	})
 }
 
+// writeTimeoutForSize 按帧体积适度放宽写超时，避免慢链路正常大帧被固定 10s 硬杀。
+func writeTimeoutForSize(size int) time.Duration {
+	extra := time.Duration(size/(64*1024)) * time.Second
+	timeout := writeTimeout + extra
+	if timeout > maxWriteTimeout {
+		return maxWriteTimeout
+	}
+	return timeout
+}
+
 // writePump 串行消费业务发送队列；心跳由 Agent 主动 Ping，不在此额外发请求。
+// 发送前序列化并校验帧体积，超限帧记录诊断日志后丢弃，绝不把对端打到读上限（RC2）。
 func (c *agentConn) writePump() {
 	for {
 		select {
 		case env := <-c.send:
-			c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if err := c.ws.WriteJSON(env); err != nil {
+			payload, err := json.Marshal(env)
+			if err != nil {
+				log.Printf("ws: server %d encode outbound frame type=%s: %v", c.serverID, env.Type, err)
+				continue
+			}
+			if len(payload) > maxMessageBytes {
+				log.Printf("ws: server %d drop oversized outbound frame type=%s request_id=%s size=%d limit=%d: %v",
+					c.serverID, env.Type, env.RequestID, len(payload), maxMessageBytes,
+					frameTooLargeError(len(payload), maxMessageBytes))
+				continue
+			}
+			c.ws.SetWriteDeadline(time.Now().Add(writeTimeoutForSize(len(payload))))
+			if err := c.ws.WriteMessage(websocket.TextMessage, payload); err != nil {
 				c.close()
 				return
 			}

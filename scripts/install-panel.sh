@@ -226,6 +226,7 @@ services:
     image: __LATTIX_IMAGE_REPO__:${LATTIX_VERSION}
     container_name: lattix-panel
     restart: unless-stopped
+    stop_grace_period: 20s
     env_file:
       - config/.env
     ports:

@@ -3,8 +3,10 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -30,24 +32,85 @@ const rpcTimeout = 5 * time.Second
 // HotClient 是 xray gRPC API 客户端（§6 热操作主路径）：
 // AddInbound / AlterInbound（AddUser/RemoveUserOperation，零重启增删用户）/ RemoveInbound，
 // 以及 StatsService 流量计数器查询（§13 遥测）。
+// gRPC ClientConn 为单例长连接：懒建连、跨越多次 RPC 复用，出错时重建，Close 清理（RC3）。
 type HotClient struct {
 	addr string
+
+	mu   sync.Mutex
+	conn *grpc.ClientConn
 }
+
+// newGRPCClient 便于测试统计/注入连接创建行为。
+var newGRPCClient = grpc.NewClient
 
 // NewHotClient 创建指向 api inbound（dokodemo-door）的客户端。
 func NewHotClient(addr string) *HotClient {
 	return &HotClient{addr: addr}
 }
 
+func (c *HotClient) getConn() (*grpc.ClientConn, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		return c.conn, nil
+	}
+	conn, err := newGRPCClient(c.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	c.conn = conn
+	return conn, nil
+}
+
+func (c *HotClient) resetConn(bad *grpc.ClientConn) {
+	c.mu.Lock()
+	if c.conn == bad {
+		c.conn = nil
+	}
+	c.mu.Unlock()
+	if bad != nil {
+		_ = bad.Close()
+	}
+}
+
+// Close 关闭并清理持久化 gRPC 连接（可重复调用）。
+func (c *HotClient) Close() error {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	return conn.Close()
+}
+
 func (c *HotClient) callConn(fn func(ctx context.Context, conn *grpc.ClientConn) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 	defer cancel()
-	conn, err := grpc.NewClient(c.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := c.getConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	return fn(ctx, conn)
+	err = fn(ctx, conn)
+	if err != nil && shouldResetHotConn(err) {
+		c.resetConn(conn)
+	}
+	return err
+}
+
+// shouldResetHotConn 在传输/连接类错误后重建持久化连接；业务/兼容性错误保留连接。
+func shouldResetHotConn(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unimplemented, codes.InvalidArgument, codes.NotFound,
+		codes.AlreadyExists, codes.FailedPrecondition, codes.PermissionDenied:
+		return false
+	default:
+		return true
+	}
 }
 
 func (c *HotClient) call(fn func(ctx context.Context, h command.HandlerServiceClient) error) error {

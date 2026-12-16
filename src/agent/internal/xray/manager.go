@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"lattix/agent/internal/state"
 	"lattix/shared"
@@ -37,7 +39,35 @@ type Manager struct {
 	chainPieces []state.ChainPiece // 链跳配置件落盘记录（§21.1，重启重建与重发幂等）
 
 	mu sync.Mutex // 串行化一切配置变更，避免并发写坏 config.json
+
+	// 状态缓存（RC3）：Version/StatsInstanceID 只读缓存，绝不直接 fork；由
+	// RefreshStatus（初始、升级/重启后、main 周期刷新、过期时后台刷新）更新。
+	statusMu          sync.RWMutex
+	status            statusSnapshot
+	refreshMu         sync.Mutex
+	refreshRunning    atomic.Bool
+	upgradeMu         sync.Mutex // 串行化升级流程（下载/校验在 m.mu 之外）
+	telemetryEnsure   atomic.Bool
+	statusExecTimeout time.Duration
 }
+
+type statusSnapshot struct {
+	version     string
+	running     bool
+	instanceID  string
+	refreshedAt time.Time
+	initialized bool
+}
+
+// 状态刷新相关超时/周期。var 便于测试压缩。
+var (
+	statusRefreshInterval = 30 * time.Second
+	statusRefreshTTL      = 2 * statusRefreshInterval
+	xrayStatusExecTimeout = 5 * time.Second
+	xrayConfigTestTimeout = 15 * time.Second
+	runnerRestartTimeout  = 15 * time.Second
+	runnerShortTimeout    = 5 * time.Second
+)
 
 // defaultReleaseBase 是 xray 官方 release 下载基址。
 const defaultReleaseBase = "https://github.com/XTLS/Xray-core/releases/download"
@@ -45,12 +75,13 @@ const defaultReleaseBase = "https://github.com/XTLS/Xray-core/releases/download"
 // NewManager 创建 xray 管理器。
 func NewManager(bin, configPath, apiAddr string, runner Runner) *Manager {
 	return &Manager{
-		bin:         bin,
-		configPath:  configPath,
-		apiAddr:     apiAddr,
-		hot:         NewHotClient(apiAddr),
-		runner:      runner,
-		releaseBase: defaultReleaseBase,
+		bin:               bin,
+		configPath:        configPath,
+		apiAddr:           apiAddr,
+		hot:               NewHotClient(apiAddr),
+		runner:            runner,
+		releaseBase:       defaultReleaseBase,
+		statusExecTimeout: xrayStatusExecTimeout,
 	}
 }
 
@@ -83,16 +114,115 @@ func (m *Manager) ResetForPanelRebind() error {
 	return nil
 }
 
-// Version 返回 xray 版本与运行状态（session.open 遥测，§13），尽力而为。
+// Version 返回 xray 版本与运行状态（session.open/遥测，§13）：读取内存缓存，
+// 缓存未初始化时才做一次有界同步刷新；过期则触发后台刷新并返回当前缓存值（RC3）。
 func (m *Manager) Version() (string, bool) {
-	out, err := exec.Command(m.bin, "version").Output()
-	ver := ""
-	if err == nil {
-		if f := strings.Fields(string(out)); len(f) >= 2 {
-			ver = f[1] // "Xray 25.8.3 ..."
+	status := m.cachedStatus()
+	if !status.initialized {
+		_ = m.RefreshStatus(context.Background())
+		status = m.cachedStatus()
+		return status.version, status.running
+	}
+	if time.Since(status.refreshedAt) >= statusRefreshTTL {
+		m.triggerAsyncStatusRefresh()
+	}
+	return status.version, status.running
+}
+
+func (m *Manager) cachedStatus() statusSnapshot {
+	m.statusMu.RLock()
+	defer m.statusMu.RUnlock()
+	return m.status
+}
+
+// RefreshStatus 执行一次带显式超时的状态刷新（版本、运行状态、实例 ID）。
+func (m *Manager) RefreshStatus(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	previous := m.cachedStatus()
+	timeout := m.statusExecTimeout
+	if timeout <= 0 {
+		timeout = xrayStatusExecTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	version, verErr := m.readVersion(ctx)
+	if verErr != nil && previous.initialized {
+		version = previous.version
+	}
+	running := false
+	if m.runner != nil {
+		running = m.runner.IsRunning(ctx)
+	}
+	if ctx.Err() != nil && previous.initialized {
+		running = previous.running
+	}
+	instanceID := ""
+	if provider, ok := m.runner.(interface{ InstanceID(context.Context) string }); ok && provider != nil {
+		instanceID = provider.InstanceID(ctx)
+	}
+	if ctx.Err() != nil && previous.initialized && instanceID == "" {
+		instanceID = previous.instanceID
+	}
+	m.statusMu.Lock()
+	m.status = statusSnapshot{
+		version: version, running: running, instanceID: instanceID,
+		refreshedAt: time.Now(), initialized: true,
+	}
+	m.statusMu.Unlock()
+	return nil
+}
+
+func (m *Manager) readVersion(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, m.bin, "version").Output()
+	if err != nil {
+		return "", err
+	}
+	if fields := strings.Fields(string(out)); len(fields) >= 2 {
+		return fields[1], nil // "Xray 25.8.3 ..."
+	}
+	return "", nil
+}
+
+// triggerAsyncStatusRefresh 在缓存过期时后台刷新一次（并发去重），不阻塞调用方。
+func (m *Manager) triggerAsyncStatusRefresh() {
+	if !m.refreshRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.refreshRunning.Store(false)
+		_ = m.RefreshStatus(context.Background())
+	}()
+}
+
+// RunStatusRefresh 周期刷新 xray 状态缓存，直到 ctx 取消。
+func (m *Manager) RunStatusRefresh(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = statusRefreshInterval
+	}
+	_ = m.RefreshStatus(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = m.RefreshStatus(ctx)
 		}
 	}
-	return ver, m.runner.IsRunning(context.Background())
+}
+
+// Close 释放 HotClient 持有的持久化 gRPC 连接。
+func (m *Manager) Close() error {
+	if m.hot != nil {
+		return m.hot.Close()
+	}
+	return nil
 }
 
 // xrayVersionAtLeast 三段数字版本比较（"26.3.27" ≥ min）；解析失败返回 false（门控拒绝）。
@@ -120,13 +250,13 @@ func xrayVersionAtLeast(version, min string) bool {
 
 // StatsInstanceID identifies the current Xray process for absolute traffic
 // counters. It remains stable across Agent/Panel reconnects and changes after
-// Xray restarts.
+// Xray restarts. Reads the status cache; stale cache triggers an async refresh.
 func (m *Manager) StatsInstanceID() string {
-	provider, ok := m.runner.(interface{ InstanceID(context.Context) string })
-	if !ok || provider == nil {
-		return ""
+	status := m.cachedStatus()
+	if !status.initialized || time.Since(status.refreshedAt) >= statusRefreshTTL {
+		m.triggerAsyncStatusRefresh()
 	}
-	return provider.InstanceID(context.Background())
+	return status.instanceID
 }
 
 // ApplyNode 落地一个节点（§6 流水线），成功返回实际生效值（§7）。
@@ -222,6 +352,9 @@ func (m *Manager) RemoveUser(uuid string, params map[string]shared.UserNodeParam
 // PurgeXray 停止并移除 agent 管理的 xray（uninstall purge_xray=true，§5）：
 // 停止运行中的 xray 后删除二进制（含升级备份 .bak）与 config.json。
 func (m *Manager) PurgeXray() {
+	if m.hot != nil {
+		_ = m.hot.Close()
+	}
 	if err := m.runner.Stop(context.Background()); err != nil {
 		log.Printf("xray: purge stop: %v", err)
 	}
@@ -278,9 +411,9 @@ func (m *Manager) withRestartFallback(hotOp func() error, logFmt, opDesc string,
 		return true, nil
 	}
 	log.Printf("xray: hot "+logFmt+" failed: %v (fallback to restart)", append(logArgs, hotErr)...)
-	if rerr := m.runner.Restart(context.Background()); rerr != nil {
+	if rerr := m.restartRunnerAndRefresh(context.Background()); rerr != nil {
 		m.restorePrev()
-		_ = m.runner.Restart(context.Background())
+		_ = m.restartRunnerAndRefresh(context.Background())
 		return false, fmt.Errorf("%s失败(%v)且重启失败(%v)，已回滚配置", opDesc, hotErr, rerr)
 	}
 	return false, nil
@@ -312,8 +445,11 @@ func (m *Manager) commitConfig(cand fullConfig) error {
 		return err
 	}
 
-	// 校验失败则丢弃（§6 步骤 3）。
-	if out, err := exec.Command(m.bin, "run", "-test", "-config", tmpPath).CombinedOutput(); err != nil {
+	// 校验失败则丢弃（§6 步骤 3）；显式超时避免坏配置/异常二进制永久卡住配置锁。
+	testCtx, cancelTest := context.WithTimeout(context.Background(), xrayConfigTestTimeout)
+	out, err := exec.CommandContext(testCtx, m.bin, "run", "-test", "-config", tmpPath).CombinedOutput()
+	cancelTest()
+	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("xray 配置校验失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -462,6 +598,51 @@ func (m *Manager) QueryOnlineUsers() ([]shared.OnlineUserStat, error) {
 	return m.hot.QueryOnlineUsers()
 }
 
+// TelemetryFeaturesSatisfied 是无锁快速判定（直接读取配置，不获取 m.mu）：
+// 仅检查当前配置文件是否已包含遥测所需的 stats/policy/StatsService 字段。
+func (m *Manager) TelemetryFeaturesSatisfied() bool {
+	raw, err := os.ReadFile(m.configPath)
+	if err != nil {
+		return false
+	}
+	var cand map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &cand); err != nil || cand == nil {
+		return false
+	}
+	if _, ok := cand["stats"]; !ok {
+		return false
+	}
+	if _, changed := ensureStatsPolicy(cand["policy"]); changed {
+		return false
+	}
+	if _, changed := ensureStatsAPI(cand["api"], m.apiAddr); changed {
+		return false
+	}
+	return true
+}
+
+// EnsureTelemetryFeaturesAsync 供握手路径调用：先做无锁快速判定，已满足直接
+// 返回；不满足时后台异步执行，绝不在 session.ready 之前阻塞等待 m.mu（RC3）。
+func (m *Manager) EnsureTelemetryFeaturesAsync() {
+	if m.TelemetryFeaturesSatisfied() {
+		return
+	}
+	if !m.telemetryEnsure.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.telemetryEnsure.Store(false)
+		if m.TelemetryFeaturesSatisfied() {
+			return
+		}
+		if err := m.EnsureTelemetryFeatures(); err != nil {
+			log.Printf("ensure telemetry features: %v (traffic stats may be unavailable)", err)
+			return
+		}
+		m.triggerAsyncStatusRefresh()
+	}()
+}
+
 // EnsureTelemetryFeatures 确保当前配置包含遥测所需的
 // stats/policy/StatsService（缺失则落盘并重启 xray 生效，尽力而为）。
 func (m *Manager) EnsureTelemetryFeatures() error {
@@ -495,7 +676,10 @@ func (m *Manager) EnsureTelemetryFeatures() error {
 		return err
 	}
 	// policy/services 变更需重启生效。
-	return m.runner.Restart(context.Background())
+	if err := m.restartRunnerAndRefresh(context.Background()); err != nil {
+		return err
+	}
+	return nil
 }
 
 func ensureStatsPolicy(raw json.RawMessage) (json.RawMessage, bool) {

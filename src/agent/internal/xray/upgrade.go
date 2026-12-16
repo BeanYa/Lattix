@@ -27,8 +27,9 @@ const upgradeHTTPTimeout = 120 * time.Second
 // 下载 release 包与 .dgst → 校验 SHA2-256 →
 // 备份旧二进制（.bak）→ 原子替换 → 重启 → 校验实际版本；任一步失败回滚并重启。
 func (m *Manager) UpgradeXray(version string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	// 升级流程互斥，但不占用配置锁 m.mu：下载/校验/解压全部在锁外完成（RC3）。
+	m.upgradeMu.Lock()
+	defer m.upgradeMu.Unlock()
 
 	if version == "" || version == "latest" {
 		if m.mirrorBase {
@@ -91,6 +92,10 @@ func (m *Manager) upgradeXray(expectVer, dlRef string) error {
 		return fmt.Errorf("解压 xray 包失败: %w", err)
 	}
 
+	// 仅在原子替换/重启/校验/回滚短临界区持有配置锁 m.mu（RC3）。
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	// 备份并原子替换（运行中的进程持有旧 inode，重启后生效）。
 	backup := m.bin + ".bak"
 	if err := fileutil.CopyFileAtomic(m.bin, backup, 0o755); err != nil {
@@ -100,7 +105,7 @@ func (m *Manager) upgradeXray(expectVer, dlRef string) error {
 		return fmt.Errorf("替换 xray 二进制失败: %w", err)
 	}
 
-	if err := m.runner.Restart(context.Background()); err != nil {
+	if err := m.restartRunnerAndRefresh(context.Background()); err != nil {
 		m.rollbackXray(backup)
 		return fmt.Errorf("重启 xray 失败(%v)，已回滚", err)
 	}
@@ -114,13 +119,31 @@ func (m *Manager) upgradeXray(expectVer, dlRef string) error {
 	return nil
 }
 
+func (m *Manager) restartRunner(ctx context.Context) error {
+	if m.runner == nil {
+		return fmt.Errorf("xray runner unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, runnerRestartTimeout)
+	defer cancel()
+	return m.runner.Restart(ctx)
+}
+
+// restartRunnerAndRefresh 重启 xray 并立即刷新状态缓存（版本/运行状态/实例 ID）。
+func (m *Manager) restartRunnerAndRefresh(ctx context.Context) error {
+	if err := m.restartRunner(ctx); err != nil {
+		return err
+	}
+	_ = m.RefreshStatus(context.Background())
+	return nil
+}
+
 // rollbackXray 从备份恢复旧二进制并尽力重启。
 func (m *Manager) rollbackXray(backup string) {
 	if err := fileutil.CopyFileAtomic(backup, m.bin, 0o755); err != nil {
 		log.Printf("xray rollback: 从 %s 恢复二进制失败: %v", backup, err)
 		return
 	}
-	if err := m.runner.Restart(context.Background()); err != nil {
+	if err := m.restartRunnerAndRefresh(context.Background()); err != nil {
 		log.Printf("xray rollback: 回滚后重启失败: %v", err)
 	}
 }

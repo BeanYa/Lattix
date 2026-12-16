@@ -110,7 +110,9 @@ func applyTo(version, releaseBase, currentVersion, defaultRepo, executable strin
 	if err := os.Chmod(binPath, 0o755); err != nil {
 		return false, fmt.Errorf("新 agent 二进制赋可执行权限失败: %w", err)
 	}
-	out, err := exec.Command(binPath, "-version").CombinedOutput()
+	versionCtx, cancelVersion := context.WithTimeout(context.Background(), 15*time.Second)
+	out, err := exec.CommandContext(versionCtx, binPath, "-version").CombinedOutput()
+	cancelVersion()
 	if err != nil || strings.TrimSpace(string(out)) == "" {
 		return false, fmt.Errorf("新 agent 二进制自检失败(-version): %v: %s", err, strings.TrimSpace(string(out)))
 	}

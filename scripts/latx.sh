@@ -124,6 +124,52 @@ panel_version() {
     fi
 }
 
+# sqlite_user_version 读取 SQLite 数据库的 PRAGMA user_version（schema 版本）。
+# 优先 sqlite3 / python3（可正确读取 WAL 中的最新页），都不可用时回退读取
+# SQLite 文件头第 60-63 字节（大端 4 字节 user_version）。
+sqlite_user_version() {
+    local db="$1" version=""
+    [[ -f "$db" ]] || { printf '0\n'; return 0; }
+    if command -v sqlite3 >/dev/null 2>&1; then
+        version="$(sqlite3 "$db" 'PRAGMA user_version;' 2>/dev/null || true)"
+    fi
+    if [[ ! "$version" =~ ^[0-9]+$ ]] && command -v python3 >/dev/null 2>&1; then
+        version="$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$db" 2>/dev/null || true)"
+    fi
+    if [[ ! "$version" =~ ^[0-9]+$ ]]; then
+        local bytes
+        bytes="$(od -An -tu1 -j 60 -N 4 "$db" 2>/dev/null || true)"
+        local b=()
+        read -r -a b <<<"$bytes" || true
+        if [[ ${#b[@]} -eq 4 ]]; then
+            version=$(( b[0] * 16777216 + b[1] * 65536 + b[2] * 256 + b[3] ))
+        fi
+    fi
+    if [[ "$version" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$version"
+    else
+        printf '0\n'
+    fi
+}
+
+# rollback_panel_update 回滚面板更新到 .bak 并重启。回滚前检查 SQLite schema
+# 版本：若新二进制已升级 user_version，旧二进制无法打开新库，严禁盲目回滚，
+# 保留新二进制与 .bak 并给出清晰处理指引。
+rollback_panel_update() {
+    local reason="$1" old_schema="$2" current_schema
+    current_schema="$(sqlite_user_version "$DB_PATH")"
+    if [[ "$current_schema" =~ ^[0-9]+$ && "$old_schema" =~ ^[0-9]+$ && "$current_schema" -gt "$old_schema" ]]; then
+        echo "latx: 警告：${reason}；但数据库 schema 已由新版本从 user_version ${old_schema} 升级到 ${current_schema}。" >&2
+        echo "latx: 旧面板二进制无法打开已升级的数据库，已禁止自动回滚；旧二进制备份保留在 ${BACKEND}.bak。" >&2
+        echo "latx: 请先执行 'latx log -n 100' 定位新版本启动失败原因；如需降级，请用升级前数据库备份恢复 ${DB_PATH}，再手工将 ${BACKEND}.bak 还原为 ${BACKEND} 并重启服务。" >&2
+        die "更新未完成，且因数据库 schema 已升级未执行自动回滚，请按上述提示处理"
+    fi
+    mv "$BACKEND.bak" "$BACKEND"
+    [[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
+    systemctl restart "$UNIT" || true
+    die "${reason}，已回滚 .bak 并重启（详情见 latx log -n 100）"
+}
+
 panel_pid() { pgrep -f "$BACKEND" 2>/dev/null | head -1 || true; }
 
 PANEL_SESSION_JAR=""
@@ -336,27 +382,25 @@ cmd_update() {
 		|| die "预检失败：新 latx 版本不符（期望 ${version}，实际 ${packaged_cli_version:-unknown}）"
 
 	systemctl stop "$UNIT"
+	# 记录旧库 schema 版本，回滚前据此判断新二进制是否已经升级了数据库。
+	local old_schema
+	old_schema="$(sqlite_user_version "$DB_PATH")"
 	# 备份 → 替换 → 启动 → 版本与 ready 探测；失败回滚 .bak 并重启（同 latx-ag xray-update）。
 	cp -a "$BACKEND" "$BACKEND.bak"
 	[[ ! -f "$INSTALL_ROOT/latx" ]] || cp -a "$INSTALL_ROOT/latx" "$INSTALL_ROOT/latx.bak"
 	install -m 0755 "$tmp/lattix-panel/lattix-backend" "$BACKEND"
 	install -m 0755 "$tmp/lattix-panel/latx" "$INSTALL_ROOT/latx"
 	if ! systemctl start "$UNIT"; then
-		mv "$BACKEND.bak" "$BACKEND"
-		[[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
-		systemctl restart "$UNIT" || true
-		die "启动面板失败，已回滚 .bak 并重启"
+		rollback_panel_update "启动面板失败" "$old_schema"
 	fi
 
 	local new_version ready=0
 	new_version="$(panel_version)"
 	if [[ "$new_version" != "$version" ]]; then
-		mv "$BACKEND.bak" "$BACKEND"
-		[[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
-		systemctl restart "$UNIT" || true
-		die "更新后版本校验失败（期望 ${version}，实际 ${new_version}），已回滚 .bak 并重启"
+		rollback_panel_update "更新后版本校验失败（期望 ${version}，实际 ${new_version}）" "$old_schema"
 	fi
-	for _ in $(seq 1 30); do
+	local ready_timeout=60
+	for _ in $(seq 1 "$ready_timeout"); do
 		if systemctl is-active --quiet "$UNIT" && curl -fsS --max-time 2 "$PANEL_URL/readyz" >/dev/null 2>&1; then
 			ready=1
 			break
@@ -364,10 +408,7 @@ cmd_update() {
 		sleep 1
 	done
 	if [[ "$ready" -ne 1 ]]; then
-		mv "$BACKEND.bak" "$BACKEND"
-		[[ ! -f "$INSTALL_ROOT/latx.bak" ]] || mv "$INSTALL_ROOT/latx.bak" "$INSTALL_ROOT/latx"
-		systemctl restart "$UNIT" || true
-		die "面板已替换为 ${new_version}，但服务未在 30 秒内恢复就绪，已回滚 .bak 并重启（详情见 latx log -n 100）"
+		rollback_panel_update "面板已替换为 ${new_version}，但服务未在 ${ready_timeout} 秒内恢复就绪" "$old_schema"
 	fi
 	rm -f "$BACKEND.bak" "$INSTALL_ROOT/latx.bak"
 	echo ">> done. 面板与 latx 已更新至 ${new_version}；Agent 会自动重连。"

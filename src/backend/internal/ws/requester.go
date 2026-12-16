@@ -5,6 +5,7 @@ package ws
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"lattix/shared"
 )
@@ -13,6 +14,18 @@ import (
 var ErrOffline = errors.New("ws: agent offline")
 var ErrDraining = errors.New("ws: hub draining")
 var ErrAuthentication = errors.New("ws: authentication failed")
+
+// ErrBackpressure 表示目标连接发送队列暂满：调用方应保留待发内容并在收到
+// 回执或下一次触发时重试，而不是把连接直接踢断（RC1）。
+var ErrBackpressure = errors.New("ws: send queue busy")
+
+// ErrFrameTooLarge 表示序列化后的帧超过对端读上限，发送前即拒绝，避免对端
+// 触发 ErrReadLimit 后断开并反复重放（RC2）。
+var ErrFrameTooLarge = errors.New("ws: frame exceeds maximum message size")
+
+func frameTooLargeError(size, limit int) error {
+	return fmt.Errorf("%w: %d bytes > %d bytes", ErrFrameTooLarge, size, limit)
+}
 
 // AgentRequester 描述 Backend 通过 WebSocket 向 Agent 发起 RPC 的能力。
 type AgentRequester interface {

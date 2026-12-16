@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -346,6 +348,79 @@ func readCPUTicks() (idle, total uint64, ok bool) {
 		}
 	}
 	return idle, total, true
+}
+
+// telemetryFrameReserve 为信封字段（kind/type/request_id/trace_id 等）预留的空间。
+const telemetryFrameReserve = 1024
+
+// buildTelemetryEnvelope 组装可安全发出的遥测帧：超限时裁剪 traffic/online_users，
+// 避免接收端 ErrReadLimit 断开并反复重放（RC2）。
+func buildTelemetryEnvelope(payload shared.TelemetryPayload) shared.Envelope {
+	payload = fitTelemetryPayload(payload, maxWSMessageBytes-telemetryFrameReserve)
+	messageID := shared.NewMessageID()
+	return shared.Envelope{
+		Kind: shared.KindEvent, Type: shared.TypeTelemetry,
+		RequestID: messageID, TraceID: messageID,
+		Data: mustJSON(payload),
+	}
+}
+
+func telemetryPayloadBytes(payload shared.TelemetryPayload) int {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
+}
+
+// fitTelemetryPayload 将遥测载荷裁剪到 limit 字节以内：
+//  1. 先按确定性顺序保留可容纳的 traffic 计数器前缀；
+//  2. 仍超限则把 online_users 置 nil（语义为"本帧未知，保留面板旧快照"）；
+//  3. 仍超限则丢弃 host 指标。
+func fitTelemetryPayload(payload shared.TelemetryPayload, limit int) shared.TelemetryPayload {
+	if limit <= 0 || telemetryPayloadBytes(payload) <= limit {
+		return payload
+	}
+	original := payload
+	if len(payload.Traffic) > 0 {
+		sort.SliceStable(payload.Traffic, func(i, j int) bool {
+			a, b := payload.Traffic[i], payload.Traffic[j]
+			if a.NodeID != b.NodeID {
+				return a.NodeID < b.NodeID
+			}
+			if a.EndpointID != b.EndpointID {
+				return a.EndpointID < b.EndpointID
+			}
+			if a.HopID != b.HopID {
+				return a.HopID < b.HopID
+			}
+			return a.User < b.User
+		})
+		low, high := 0, len(payload.Traffic)
+		for low < high {
+			mid := (low + high + 1) / 2
+			candidate := payload
+			candidate.Traffic = payload.Traffic[:mid]
+			if telemetryPayloadBytes(candidate) <= limit {
+				low = mid
+			} else {
+				high = mid - 1
+			}
+		}
+		payload.Traffic = payload.Traffic[:low]
+		if low == 0 {
+			payload.Traffic = nil
+		}
+	}
+	if telemetryPayloadBytes(payload) > limit {
+		payload.OnlineUsers = nil
+	}
+	if telemetryPayloadBytes(payload) > limit {
+		payload.Host = nil
+	}
+	log.Printf("telemetry: payload trimmed from %d traffic to %d traffic (online_users=%v, host=%v) to fit %d bytes",
+		len(original.Traffic), len(payload.Traffic), payload.OnlineUsers != nil, payload.Host != nil, limit)
+	return payload
 }
 
 // logTelemetryError 记录遥测发送失败（连接断开时外层重连会重建遥测循环）。

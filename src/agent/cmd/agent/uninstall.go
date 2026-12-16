@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -17,10 +18,13 @@ import (
 var (
 	lookPathFn = exec.LookPath
 	runCmdFn   = func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, name, args...).CombinedOutput()
 	}
 	startSetsidFn = func(script string) (int, error) {
-		cmd := exec.Command("bash", "-c", script)
+		// cleaner 脚本需要脱离 agent 生命周期继续执行，故使用不随请求取消的后台 context。
+		cmd := exec.CommandContext(context.Background(), "bash", "-c", script)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
 			return 0, err
@@ -36,10 +40,10 @@ var (
 type cleanerSpawnMethod string
 
 const (
-	spawnSystemdRun    cleanerSpawnMethod = "systemd-run"
+	spawnSystemdRun     cleanerSpawnMethod = "systemd-run"
 	spawnSystemdOneshot cleanerSpawnMethod = "systemd-oneshot"
-	spawnSetsid        cleanerSpawnMethod = "setsid"
-	spawnFailed        cleanerSpawnMethod = "failed"
+	spawnSetsid         cleanerSpawnMethod = "setsid"
+	spawnFailed         cleanerSpawnMethod = "failed"
 )
 
 // scheduleUninstall 自我卸载（§5 uninstall）：调用方已先行回执，此处延迟自毁。

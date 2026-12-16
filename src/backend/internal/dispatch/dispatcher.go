@@ -78,6 +78,20 @@ type Dispatcher struct {
 	flushMu      sync.Mutex
 	flushPending map[int64]bool // 存在即有投递在运行，true 表示需要再次扫描
 
+	// 每服务器在途命令窗口（RC1）：限制同一连接上未回执命令数量，避免重连时把
+	// 数百条排队命令一次性打爆发送缓冲；收到回执后释放窗口并继续推进下一批。
+	sendWindowMu sync.Mutex
+	sendInFlight map[int64]map[int64]struct{}
+
+	// 每次 Agent 重连的 reset+flush 串行化（按 server），避免并发 OnAgentConnect
+	// 反复把刚发出的命令重置回 queued 形成全量喷发循环。
+	connectLocksMu sync.Mutex
+	connectLocks   map[int64]*sync.Mutex
+
+	// 背压重试定时器去重：队列暂满时延迟重新触发 Flush，而不是踢断连接。
+	backpressureMu     sync.Mutex
+	backpressureTimers map[int64]*time.Timer
+
 	// cleanupReconcileMu 清理任务自愈并发守卫：60s ticker 与 Agent 重连可能同时触发，
 	// 重叠运行无意义（单次运行已覆盖全部链），用 TryLock 抑制重入。
 	cleanupReconcileMu sync.Mutex
@@ -158,12 +172,15 @@ func New(st *store.Store, req ws.AgentRequester, opts Options, events Events) *D
 	}
 	d := &Dispatcher{
 		st: st, req: req, opts: opts, events: events, flushPending: make(map[int64]bool),
-		testProgress:      make(map[int64]shared.ServerTestProgressPayload),
-		latencyRounds:     make(map[int64]latencyRound),
-		versionRetry:      make(map[int64]versionRetryState),
-		cleanupWaiters:    newSyncWaiters[shared.CleanupXrayResult](),
-		rebuildWaiters:    newSyncWaiters[shared.RebuildXrayResult](),
-		endpointRetriedAt: make(map[int64]time.Time),
+		testProgress:       make(map[int64]shared.ServerTestProgressPayload),
+		latencyRounds:      make(map[int64]latencyRound),
+		versionRetry:       make(map[int64]versionRetryState),
+		cleanupWaiters:     newSyncWaiters[shared.CleanupXrayResult](),
+		rebuildWaiters:     newSyncWaiters[shared.RebuildXrayResult](),
+		endpointRetriedAt:  make(map[int64]time.Time),
+		sendInFlight:       make(map[int64]map[int64]struct{}),
+		connectLocks:       make(map[int64]*sync.Mutex),
+		backpressureTimers: make(map[int64]*time.Timer),
 	}
 	d.fsm = &chainFSM{d: d}
 	d.efsm = &endpointFSM{d: d}
@@ -478,6 +495,13 @@ func isBusinessCommand(env shared.Envelope) bool {
 // maxCommandAttempts 是命令投递次数上限；超过即死信（failed，§2）。
 const maxCommandAttempts = 10
 
+// commandSendWindow 是每服务器在途（已投递未回执）命令窗口上限（RC1）。
+// var 而非 const：测试可临时调小。
+var commandSendWindow = 32
+
+// backpressureRetryDelay 是 Hub 发送队列暂满时重新触发 Flush 的退避间隔。
+var backpressureRetryDelay = 250 * time.Millisecond
+
 // endpointAutoRetryMinInterval 端点自动重试最小间隔（抑制 failed 端点重复补发刷屏）。
 // var 而非 const：测试可临时调小。
 var endpointAutoRetryMinInterval = 60 * time.Second
@@ -515,6 +539,9 @@ func (d *Dispatcher) flushCommands(ctx context.Context, serverID int64) {
 		log.Printf("dispatch: flush server %d: %v", serverID, err)
 		return
 	}
+	if d.inFlightCount(serverID) >= commandSendWindow {
+		return // 在途窗口已满：等待回执释放后再推进
+	}
 	versionMismatch := d.commandGateBlocked(ctx, serverID)
 	target := strings.TrimSpace(d.opts.PanelVersion)
 	for _, c := range cmds {
@@ -523,7 +550,11 @@ func (d *Dispatcher) flushCommands(ctx context.Context, serverID int64) {
 		}
 		if c.Attempts >= maxCommandAttempts {
 			d.deadLetterCommand(ctx, serverID, c)
+			d.releaseInFlight(serverID, c.ID)
 			continue
+		}
+		if !d.reserveInFlight(serverID, c.ID) {
+			return // 窗口已满：剩余命令滞留 queued，收到回执后继续
 		}
 		env := shared.Envelope{
 			Kind:      shared.KindRequest,
@@ -534,6 +565,20 @@ func (d *Dispatcher) flushCommands(ctx context.Context, serverID int64) {
 		}
 		// 先投递后落 sent（Agent 回执可能先到，store 接受 queued 回执）。
 		if err := d.send(ctx, serverID, env); err != nil {
+			d.releaseInFlight(serverID, c.ID)
+			if errors.Is(err, ws.ErrBackpressure) {
+				// 发送队列暂满：本轮停止并延迟重试，连接保持不断开。
+				d.scheduleBackpressureRetry(serverID)
+				return
+			}
+			if errors.Is(err, ws.ErrFrameTooLarge) {
+				// 永久性超限帧：标记失败并继续后续命令，避免卡住队列/反复重放。
+				log.Printf("dispatch: command %d (%s) frame too large: %v", c.ID, c.Type, err)
+				if _, failErr := d.st.MarkCommandFailedWithError(ctx, c.ID, err.Error()); failErr != nil {
+					log.Printf("dispatch: fail oversized command %d: %v", c.ID, failErr)
+				}
+				continue
+			}
 			return // 离线或面板未就绪：剩余命令滞留 queued，待重连/就绪后补发
 		}
 		if err := d.st.MarkCommandSent(ctx, c.ID); err != nil {
@@ -542,7 +587,80 @@ func (d *Dispatcher) flushCommands(ctx context.Context, serverID int64) {
 	}
 }
 
+func (d *Dispatcher) inFlightCount(serverID int64) int {
+	d.sendWindowMu.Lock()
+	defer d.sendWindowMu.Unlock()
+	return len(d.sendInFlight[serverID])
+}
+
+// reserveInFlight 为服务器在途窗口预占一个命令槽；窗口满返回 false。
+func (d *Dispatcher) reserveInFlight(serverID, commandID int64) bool {
+	d.sendWindowMu.Lock()
+	defer d.sendWindowMu.Unlock()
+	inflight := d.sendInFlight[serverID]
+	if inflight == nil {
+		inflight = make(map[int64]struct{})
+		d.sendInFlight[serverID] = inflight
+	}
+	if _, exists := inflight[commandID]; exists {
+		return true
+	}
+	if len(inflight) >= commandSendWindow {
+		return false
+	}
+	inflight[commandID] = struct{}{}
+	return true
+}
+
+func (d *Dispatcher) releaseInFlight(serverID, commandID int64) {
+	d.sendWindowMu.Lock()
+	defer d.sendWindowMu.Unlock()
+	inflight := d.sendInFlight[serverID]
+	delete(inflight, commandID)
+	if len(inflight) == 0 {
+		delete(d.sendInFlight, serverID)
+	}
+}
+
+func (d *Dispatcher) releaseServerInFlight(serverID int64) {
+	d.sendWindowMu.Lock()
+	delete(d.sendInFlight, serverID)
+	d.sendWindowMu.Unlock()
+}
+
+// connectLock 返回服务器级重连串行锁。
+func (d *Dispatcher) connectLock(serverID int64) *sync.Mutex {
+	d.connectLocksMu.Lock()
+	defer d.connectLocksMu.Unlock()
+	lock := d.connectLocks[serverID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		d.connectLocks[serverID] = lock
+	}
+	return lock
+}
+
+// scheduleBackpressureRetry 在背压导致本轮 Flush 提前结束时延迟重新触发一次，
+// 已有待执行重试时去重。
+func (d *Dispatcher) scheduleBackpressureRetry(serverID int64) {
+	d.backpressureMu.Lock()
+	if _, pending := d.backpressureTimers[serverID]; pending {
+		d.backpressureMu.Unlock()
+		return
+	}
+	d.backpressureTimers[serverID] = time.AfterFunc(backpressureRetryDelay, func() {
+		d.backpressureMu.Lock()
+		delete(d.backpressureTimers, serverID)
+		d.backpressureMu.Unlock()
+		if d.req.IsOnline(serverID) {
+			d.Flush(d.baseCtx(), serverID)
+		}
+	})
+	d.backpressureMu.Unlock()
+}
+
 func (d *Dispatcher) deadLetterCommand(ctx context.Context, serverID int64, cmd store.Command) {
+	d.releaseInFlight(serverID, cmd.ID)
 	reason := fmt.Sprintf("command %d dead-lettered after %d attempts", cmd.ID, cmd.Attempts)
 	changed, err := d.st.DeadLetterCommand(ctx, cmd.ID, reason)
 	if err != nil {
@@ -818,10 +936,16 @@ func isPublicAgentIP(value string) bool {
 // 同时自愈该服务器上未 active 的共享端点（重新下发 apply_shared_endpoint）；
 // 恢复该服务器上处于编排中的链（覆盖 Agent 离线期间编排停滞场景）。
 func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
+	// 串行化同一服务器的重连复位与首轮补发：避免并发 OnConnect 把刚投递的命令
+	// 再次 Reset 回 queued 造成重复全量喷发。窗口上限由 flushCommands 保证。
+	lock := d.connectLock(serverID)
+	lock.Lock()
+	d.releaseServerInFlight(serverID)
 	if err := d.st.ResetSentCommands(ctx, serverID); err != nil {
 		log.Printf("dispatch: reset sent commands for server %d: %v", serverID, err)
 	}
 	d.Flush(ctx, serverID)
+	lock.Unlock()
 	// 自愈：服务器上有未生效的共享端点时重新 reconcile（覆盖命令丢失/死信场景）。
 	_, alreadySynced := d.catalogAccessSynced.LoadOrStore(serverID, true)
 	var endpoints []store.SharedEndpoint
@@ -1321,6 +1445,8 @@ func (d *Dispatcher) handleCommandResponse(serverID int64, env shared.Envelope) 
 		}
 		if !acked {
 			log.Printf("dispatch: server %d: response for command %d already terminal, ignored", serverID, cmdID)
+			d.releaseInFlight(serverID, cmdID)
+			d.Flush(ctx, serverID)
 			return
 		}
 		d.applyCommandOutcome(serverID, cmd, p, env, true, "")
@@ -1336,10 +1462,15 @@ func (d *Dispatcher) handleCommandResponse(serverID int64, env shared.Envelope) 
 		}
 		if !failed {
 			log.Printf("dispatch: server %d: response for command %d already terminal, ignored", serverID, cmdID)
+			d.releaseInFlight(serverID, cmdID)
+			d.Flush(ctx, serverID)
 			return
 		}
 		d.applyCommandOutcome(serverID, cmd, p, env, false, errorMessage)
 	}
+	// 回执释放一个在途窗口槽位，立即推进下一批排队命令（RC1）。
+	d.releaseInFlight(serverID, cmdID)
+	d.Flush(ctx, serverID)
 }
 
 // applyCommandOutcome 命令落终态后的收尾（成功/失败共用）：server_test_run 等接管型
