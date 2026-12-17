@@ -6,6 +6,11 @@ export type ConfirmOptions = {
   confirmLabel?: string
   cancelLabel?: string
   destructive?: boolean
+  /**
+   * 确认弹窗初始焦点。默认沿用确认按钮；破坏性操作调用方可显式指定取消，
+   * 避免回车误触。未指定时保持现有全局行为不变。
+   */
+  initialFocus?: 'confirm' | 'cancel'
 }
 
 export type NoticeOptions = {
