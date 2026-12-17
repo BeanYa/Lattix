@@ -24,15 +24,21 @@ type trafficQuotaSummaryDTO struct {
 // statsOverviewDTO 匿名嵌入 store 概览（JSON 打平），agents_online/agents_total
 // 与 runtime.go 的 services 快照同源（ListServers + AgentRequester.IsOnline）；
 // traffic_quota 为被控服务器流量额度汇总（与单机 traffic_plan 同口径）。
+// online_connections/online_connections_by_server 来自 OnlineUsersTracker 的遥测
+// 在线快照（只读派生，不落库）：前者跨节点去重，后者逐节点统计，供监控页
+// 「集群连接负载」计算节点连接分布与热点倾斜。
 type statsOverviewDTO struct {
 	*store.TrafficStatsOverview
-	AgentsOnline int                    `json:"agents_online"`
-	AgentsTotal  int                    `json:"agents_total"`
-	TrafficQuota trafficQuotaSummaryDTO `json:"traffic_quota"`
+	AgentsOnline              int                    `json:"agents_online"`
+	AgentsTotal               int                    `json:"agents_total"`
+	TrafficQuota              trafficQuotaSummaryDTO `json:"traffic_quota"`
+	OnlineConnections         int                    `json:"online_connections"`
+	OnlineConnectionsByServer map[int64]int          `json:"online_connections_by_server"`
 }
 
 // handleStatsTrafficOverview GET /api/stats/traffic/overview：今日/本月总量、
-// 环比与 Top 榜（store 内固定 Top 10）+ 被控在线/总数 + 被控服务器流量额度汇总。
+// 环比与 Top 榜（store 内固定 Top 10）+ 被控在线/总数 + 被控服务器流量额度汇总
+// + 集群在线连接概览（跨节点去重总数与逐节点连接数）。
 func (s *Server) handleStatsTrafficOverview(w http.ResponseWriter, r *http.Request) {
 	overview, err := s.st.TrafficStatsOverview(r.Context(), 10)
 	if err != nil {
@@ -59,6 +65,9 @@ func (s *Server) handleStatsTrafficOverview(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	dto.TrafficQuota = quota
+	connections := s.OnlineUsers().ConnectionSummary(time.Now().UTC())
+	dto.OnlineConnections = connections.Total
+	dto.OnlineConnectionsByServer = connections.ByServer
 	writeJSON(w, http.StatusOK, dto)
 }
 

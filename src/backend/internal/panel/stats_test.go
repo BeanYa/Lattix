@@ -11,6 +11,7 @@ import (
 
 	"lattix/backend/internal/logging"
 	"lattix/backend/internal/store"
+	"lattix/shared"
 )
 
 // statsFixture 构建内存 store + 两台服务器 + 一个用户的面板测试桩。
@@ -74,18 +75,29 @@ func callStatsHandler(t *testing.T, serverAPI *Server, handler http.HandlerFunc,
 func TestStatsTrafficOverviewReturnsVolumesTopsAndAgents(t *testing.T) {
 	_, serverAPI, aID, bID, userUUID := statsFixture(t)
 	seedStatsTraffic(t, serverAPI.st, aID, bID, userUUID)
+	// 在线连接快照：a 服务器 u1 两个 IP；b 服务器 u1 一个重复 IP + 一个独立 IP。
+	// 逐节点计数 a=2/b=2（节点间不去重），集群总数 3（跨节点按 用户+IP 去重）。
+	now := time.Now().UTC()
+	serverAPI.OnlineUsers().ApplySnapshot(aID, []shared.OnlineUserStat{
+		{User: userUUID, IPs: []string{"1.1.1.1", "1.1.1.2"}},
+	}, now)
+	serverAPI.OnlineUsers().ApplySnapshot(bID, []shared.OnlineUserStat{
+		{User: userUUID, IPs: []string{"1.1.1.2", "2.2.2.2"}},
+	}, now)
 
 	env := callStatsHandler(t, serverAPI, serverAPI.handleStatsTrafficOverview, "")
 	if env.Code != "OK" {
 		t.Fatalf("code = %q message = %q, want OK", env.Code, env.Message)
 	}
 	var data struct {
-		Today        store.TrafficVolume        `json:"today"`
-		Month        store.TrafficVolume        `json:"month"`
-		TopServers   []store.TrafficStatTopItem `json:"top_servers"`
-		TopUsers     []store.TrafficStatTopItem `json:"top_users"`
-		AgentsOnline int                        `json:"agents_online"`
-		AgentsTotal  int                        `json:"agents_total"`
+		Today                     store.TrafficVolume        `json:"today"`
+		Month                     store.TrafficVolume        `json:"month"`
+		TopServers                []store.TrafficStatTopItem `json:"top_servers"`
+		TopUsers                  []store.TrafficStatTopItem `json:"top_users"`
+		AgentsOnline              int                        `json:"agents_online"`
+		AgentsTotal               int                        `json:"agents_total"`
+		OnlineConnections         int                        `json:"online_connections"`
+		OnlineConnectionsByServer map[int64]int              `json:"online_connections_by_server"`
 	}
 	if err := json.Unmarshal(env.Data, &data); err != nil {
 		t.Fatalf("decode overview data: %v, data = %s", err, env.Data)
@@ -100,6 +112,12 @@ func TestStatsTrafficOverviewReturnsVolumesTopsAndAgents(t *testing.T) {
 	// agents_online/total 与 runtime.go 同源：ListServers + requester.IsOnline。
 	if data.AgentsOnline != 1 || data.AgentsTotal != 2 {
 		t.Fatalf("agents online/total = %d/%d, want 1/2", data.AgentsOnline, data.AgentsTotal)
+	}
+	if data.OnlineConnections != 3 {
+		t.Fatalf("online_connections = %d, want 3 (dedup across servers)", data.OnlineConnections)
+	}
+	if data.OnlineConnectionsByServer[aID] != 2 || data.OnlineConnectionsByServer[bID] != 2 {
+		t.Fatalf("online_connections_by_server = %+v, want a=2 b=2", data.OnlineConnectionsByServer)
 	}
 	// Top 服务器只计实体维度：a 的 endpoint 300/600；b 无实体维度流量不出榜。
 	if len(data.TopServers) != 1 || data.TopServers[0].ServerID != aID ||

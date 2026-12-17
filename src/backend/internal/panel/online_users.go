@@ -225,6 +225,54 @@ func (t *OnlineUsersTracker) ConnectionsByUser(userUUID string, now time.Time) i
 	return t.ConnectionsByUsers([]string{userUUID}, now)[userUUID]
 }
 
+// OnlineConnectionSummary 是在线连接汇总（监控页「集群连接负载」只读数据源）：
+// Total 为跨服务器按 用户+IP 去重后的连接数（与用户列表 online_connections 口径一致）；
+// ByServer 为各服务器内按 用户+IP 去重后的连接数（节点间不去重，用于观察单节点负载）。
+type OnlineConnectionSummary struct {
+	Total    int
+	ByServer map[int64]int
+}
+
+// ConnectionSummary 单次加锁汇总当前新鲜快照的在线连接：Total 跨服务器去重，
+// ByServer 逐节点计数（仅包含连接数 > 0 的服务器）。空 tracker 返回非 nil 空 map。
+func (t *OnlineUsersTracker) ConnectionSummary(now time.Time) OnlineConnectionSummary {
+	summary := OnlineConnectionSummary{ByServer: map[int64]int{}}
+	if t == nil {
+		return summary
+	}
+	seen := make(map[string]map[string]struct{})
+	t.mu.Lock()
+	for serverID, byUser := range t.servers {
+		updatedAt, ok := t.updatedAt[serverID]
+		if !ok || now.Sub(updatedAt) > FreshnessWindow {
+			continue
+		}
+		serverConnections := 0
+		for userUUID, ips := range byUser {
+			if len(ips) == 0 {
+				continue
+			}
+			serverConnections += len(ips)
+			set := seen[userUUID]
+			if set == nil {
+				set = make(map[string]struct{}, len(ips))
+				seen[userUUID] = set
+			}
+			for ip := range ips {
+				set[ip] = struct{}{}
+			}
+		}
+		if serverConnections > 0 {
+			summary.ByServer[serverID] = serverConnections
+		}
+	}
+	t.mu.Unlock()
+	for _, ips := range seen {
+		summary.Total += len(ips)
+	}
+	return summary
+}
+
 // ConnectionsByUsers 一次加锁批量返回多用户跨服务器去重后的在线连接数（O(S×U×IPs)
 // 替换用户列表逐用户重复扫锁/扫描全部服务器）。缺失用户计数为 0。
 func (t *OnlineUsersTracker) ConnectionsByUsers(userUUIDs []string, now time.Time) map[string]int {
