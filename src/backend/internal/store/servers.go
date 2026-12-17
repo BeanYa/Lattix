@@ -498,6 +498,66 @@ func ResolveServerAddress(srv *Server, selected string) string {
 	return srv.Address
 }
 
+// ResolveDialableAddress 解析「dialer 服务器拨向 target 服务器」时应使用的公网地址（§9）。
+// 首选 target 跳的地址引用（ResolveServerAddress）；若该地址族不在 dialer 自身的公网
+// 地址族内（例如仅 IPv4 的出口机执行反向链 bridge 拨 IPv6 入口机的 portal），则从
+// target 地址集合（默认地址优先，随后地址列表/学习地址）中挑选 dialer 可用族的地址。
+// dialer 无字面量地址（为空或仅域名）时无法静态判定可用族，保持首选地址不变。
+func ResolveDialableAddress(target, dialer *Server, selected string) string {
+	if target == nil {
+		return ""
+	}
+	preferred := ResolveServerAddress(target, selected)
+	if dialer == nil {
+		return preferred
+	}
+	families := dialerAddressFamilies(dialer)
+	if families == nil || dialerReachable(preferred, families) {
+		return preferred
+	}
+	candidates := make([]string, 0, len(ParseServerAddresses(target.Addresses))+2)
+	candidates = append(candidates, target.Address)
+	candidates = append(candidates, ParseServerAddresses(target.Addresses)...)
+	candidates = append(candidates, target.LearnedAddr)
+	for _, candidate := range shared.DedupeAddresses(candidates) {
+		if dialerReachable(candidate, families) {
+			return candidate
+		}
+	}
+	return preferred
+}
+
+// dialerAddressFamilies 返回服务器公网地址集合中字面量地址覆盖的地址族（ipv4/ipv6）。
+// 域名条目 DNS 记录族未知，不参与约束；完全没有字面量地址（无地址或仅域名）时返回
+// nil，表示不做地址族约束。
+func dialerAddressFamilies(srv *Server) map[string]bool {
+	families := map[string]bool{}
+	addrs := append([]string{srv.Address, srv.LearnedAddr}, ParseServerAddresses(srv.Addresses)...)
+	for _, addr := range addrs {
+		if addr == "" {
+			continue
+		}
+		family := shared.AddressFamily(addr)
+		if family == shared.AddressFamilyDomain {
+			continue
+		}
+		families[family] = true
+	}
+	if len(families) == 0 {
+		return nil
+	}
+	return families
+}
+
+// dialerReachable 报告拨号目标地址是否落在 dialer 可用族内；域名族未知，不因族约束改写。
+func dialerReachable(addr string, families map[string]bool) bool {
+	family := shared.AddressFamily(addr)
+	if family == shared.AddressFamilyDomain {
+		return true
+	}
+	return families[family]
+}
+
 // UpdateServerAddresses 由管理员整体更新地址列表与默认地址（§9）：
 // defaultAddr 必须 ∈ addrs（或 addrs 为空时 defaultAddr 亦为空）；
 // 默认地址非空切换 manual，空切换 auto（NAT 禁止置空由 panel 校验）。
