@@ -311,6 +311,9 @@ function ExpandedChain({
                   : chain.service_external
                     ? 0
                     : (exitNode?.realized_config?.port ?? exitNode?.port ?? hop.forward_port)
+            // 数据契约（panel/orchestration_graph.go 的 buildHopOrchestrationDTO）：
+            // ActiveServerID 即当前跳的 hop.server_id，node.Active 仅该服务器为 true。
+            // 当前跳前卡是唯一「当前运行」来源；候选列表排除它且不再重复标注当前运行。
             const currentBadge = hop.orchestration
               ? `${hop.server_id === hop.orchestration.root_server_id ? '主选' : '备选'} · 当前运行`
               : null
@@ -582,7 +585,6 @@ function ChainRowView({
             </button>
             <ChainStateMark status={chain.status} style={style} />
             <span className={cn('cg-status', statusTone(style.cg))}>{style.label}</span>
-            <span className="cg-chain-tag">{isDirect ? '直连' : '中转'}</span>
             {chain.service_external ? (
               <>
                 <span
@@ -606,12 +608,13 @@ function ChainRowView({
             ) : null}
           </div>
           <div className="cg-chain-row-path">
+            <span className="cg-chain-tag">{isDirect ? '直连' : '中转'}</span>
             <span className="cg-chain-path-text">{summarizeChainPath(chain)}</span>
             {backupCount > 0 ? (
               <span className="cg-chain-row-backup-count">备选 {backupCount}</span>
             ) : null}
           </div>
-          {reason ? (
+          {!open && reason ? (
             <p className="cg-chain-row-reason" data-tone={reason.tone} title={reason.text}>
               {reason.tone === 'danger' ? (
                 <TriangleAlertIcon aria-hidden="true" />
@@ -817,9 +820,6 @@ function NodeRowView({
             </button>
             <ChainStateMark status={node.status} style={style} />
             <span className={cn('cg-status', statusTone(style.cg))}>{style.label}</span>
-            <span className="cg-chain-tag" title="历史独立节点，无编辑与流量历史">
-              独立节点
-            </span>
             {unreachable ? (
               <span
                 className="cg-chain-tag is-unreachable"
@@ -830,12 +830,15 @@ function NodeRowView({
             ) : null}
           </div>
           <div className="cg-chain-row-path">
+            <span className="cg-chain-tag" title="历史独立节点，无编辑与流量历史">
+              独立节点
+            </span>
             <span className="cg-chain-path-text">
               {node.server_alias || `#${node.server_id}`}
               {displayPort ? <span className="cg-chain-node-port">:{displayPort}</span> : null}
             </span>
           </div>
-          {reason ? (
+          {!open && reason ? (
             <p className="cg-chain-row-reason" data-tone={reason.tone} title={reason.text}>
               {reason.tone === 'danger' ? (
                 <TriangleAlertIcon aria-hidden="true" />

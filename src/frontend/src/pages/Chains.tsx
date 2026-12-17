@@ -35,8 +35,9 @@ import {
 import { buildChainStatsIndex } from './chains/chain-stats'
 import {
   clearChainViewSession,
-  isReloadNavigation,
+  consumeChainViewRestore,
   readChainViewSession,
+  shouldRestoreChainViewOnLoad,
   writeChainViewSession,
   type ChainViewSession,
 } from './chains/chain-view-session'
@@ -84,11 +85,12 @@ export default function Chains() {
   const boardRef = useRef<HTMLElement>(null)
   const scrollParentRef = useRef<HTMLElement | null>(null)
 
-  // 普通新访问默认折叠；仅浏览器刷新时从有界会话状态恢复展开与阅读位置。
-  const bootRef = useRef<{ reload: boolean; session: ChainViewSession | null } | null>(null)
+  // 普通新访问默认折叠；仅「真实刷新了链路页」时从有界会话状态恢复展开与阅读位置。
+  // 普通 SPA 再进入时 navigation timing 仍可能保留 reload，因此由一次性恢复判定兜底。
+  const bootRef = useRef<{ restore: boolean; session: ChainViewSession | null } | null>(null)
   if (bootRef.current === null) {
-    const reload = isReloadNavigation()
-    bootRef.current = { reload, session: reload ? readChainViewSession() : null }
+    const restore = shouldRestoreChainViewOnLoad()
+    bootRef.current = { restore, session: restore ? readChainViewSession() : null }
   }
   const boot = bootRef.current
   const [openKeys, setOpenKeys] = useState<Set<string>>(() => new Set(boot?.session?.open ?? []))
@@ -162,7 +164,12 @@ export default function Chains() {
 
   // 会话滚动：监听 AppShell 的内层滚动容器，仅在刷新恢复完成后开始写入。
   useEffect(() => {
-    if (!boot?.reload) clearChainViewSession()
+    if (!boot?.restore) {
+      clearChainViewSession()
+    } else {
+      // 本次文档载入只恢复一次；SPA 离开后重新进入不会再次恢复旧状态。
+      consumeChainViewRestore()
+    }
     const parent = boardRef.current?.closest('.overflow-y-auto') as HTMLElement | null
     if (!parent) return
     scrollParentRef.current = parent
@@ -180,7 +187,7 @@ export default function Chains() {
       parent.removeEventListener('scroll', onScroll)
       if (raf) cancelAnimationFrame(raf)
     }
-  }, [boot?.reload])
+  }, [boot?.restore])
 
   useEffect(() => {
     writeChainViewSession(openKeys, scrollTopRef.current)
@@ -461,10 +468,11 @@ export default function Chains() {
               <input
                 type="search"
                 className="cg-search-input"
-                placeholder="搜索链路名称、跳点机器、线路编号 L0–L8…"
+                placeholder="搜名称、跳点或编号"
+                title="搜索链路名称、跳点机器、线路编号 L0–L8"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                aria-label="搜索链路"
+                aria-label="搜索链路名称、跳点机器、线路编号 L0–L8"
               />
             </div>
             <div className="cg-filter-pills" role="group" aria-label="链路筛选">

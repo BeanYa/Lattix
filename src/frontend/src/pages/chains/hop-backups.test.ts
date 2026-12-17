@@ -109,6 +109,20 @@ describe('hop-backups', () => {
     expect(activeLast.map((item) => item.backupIndex)).toEqual([null, 1, 2, 3])
     expect(activeLast.some((item) => item.node.server_id === 5)).toBe(false)
     expect(activeLast.every((item) => item.active === false)).toBe(true)
+    // 字段不一致（active 指向根服务器、当前跳是末位备选）也不在其余候选中标 active。
+    const inconsistent = buildHopBackupCandidates(
+      {
+        ...data,
+        active_server_id: 1,
+        nodes: data.nodes.map((node) => ({
+          ...node,
+          active: node.server_id === 1 || node.server_id === 5,
+        })),
+      },
+      5,
+    )
+    expect(inconsistent.map((item) => item.node.server_id)).toEqual([1, 2, 3, 4])
+    expect(inconsistent.every((item) => item.active === false)).toBe(true)
     // 主选运行时 4 台备选全部保留（不沿用旧 buildHopStack 的 4 台上限）。
     const rootActive = buildHopBackupCandidates({ ...data, active_server_id: 1 }, 1)
     expect(rootActive.map((item) => item.node.server_id)).toEqual([2, 3, 4, 5])

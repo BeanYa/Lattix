@@ -188,6 +188,8 @@ it('折叠态只渲染摘要；名称/箭头是唯一展开控件，读数和操
   expect(toggle.getAttribute('aria-controls')).toBeNull()
   expect(toggle.textContent).toContain(chain.name)
   expect(host.textContent).toContain('入口 A → 出口 B')
+  expect(host.querySelector('.cg-chain-row-path .cg-chain-tag')?.textContent).toBe('中转')
+  expect(host.querySelector('.cg-chain-row-title .cg-chain-tag')).toBeNull()
   expect(host.textContent).toContain('备选 1')
   expect(host.textContent).toContain('65 ms')
   expect(host.textContent).toContain('今日负载')
@@ -308,6 +310,10 @@ it('同号独立节点与链路隔离渲染：仅展示实际读数，展开结�
     (article) => article.getAttribute('data-kind') === 'node',
   ) as HTMLElement
   expect(nodeArticle.textContent).toContain('独立节点')
+  expect(nodeArticle.querySelector('.cg-chain-row-path .cg-chain-tag')?.textContent).toBe(
+    '独立节点',
+  )
+  expect(nodeArticle.querySelector('.cg-chain-row-title .cg-chain-tag')).toBeNull()
   expect(nodeArticle.textContent).toContain('直连服务器 E')
   expect(nodeArticle.textContent).toContain('累计上传 1.0 KB')
   expect(nodeArticle.textContent).toContain('累计下载 2.0 KB')
@@ -487,4 +493,147 @@ it('主选 + 4 台备选不截断；末位备选当前运行时前卡名称、�
   ]) {
     expect(topologyText.split(name).length - 1).toBe(1)
   }
+})
+
+it('展开后摘要错误/降级说明不重复：只在展开区出现一次', async () => {
+  const degraded: Chain = {
+    ...chain,
+    id: 56,
+    name: '降级说明不重复示例',
+    status: 'degraded',
+    endpoint_status: 'applying',
+  }
+  const base = props({
+    entry: {
+      kind: 'chain',
+      id: 56,
+      key: 'chain-56',
+      createdAt: degraded.created_at,
+      chain: degraded,
+    },
+    stats: undefined,
+  })
+  await act(async () => root.render(<ChainRow {...base} />))
+  expect(host.querySelectorAll('.cg-chain-row-reason')).toHaveLength(1)
+  expect(host.textContent?.split('共享入口部署中，已发布链路仍保留').length - 1).toBe(1)
+
+  await act(async () => root.render(<ChainRow {...base} open />))
+  expect(host.querySelectorAll('.cg-chain-row-reason')).toHaveLength(0)
+  expect(host.textContent?.split('共享入口部署中，已发布链路仍保留').length - 1).toBe(1)
+  const failed: Chain = {
+    ...chain,
+    id: 57,
+    status: 'failed',
+    error: '第 2 跳部署失败：示例错误：握手超时',
+    hops: [chain.hops[0], { ...chain.hops[1], status: 'failed', error: '示例错误：握手超时' }],
+  }
+  await act(async () =>
+    root.render(
+      <ChainRow
+        {...props({
+          entry: {
+            kind: 'chain',
+            id: 57,
+            key: 'chain-57',
+            createdAt: failed.created_at,
+            chain: failed,
+          },
+          open: true,
+          stats: undefined,
+        })}
+      />,
+    ),
+  )
+  expect(host.querySelectorAll('.cg-chain-row-reason')).toHaveLength(0)
+  expect(host.textContent?.split('第 2 跳部署失败：示例错误：握手超时').length - 1).toBe(1)
+})
+
+it('当前运行唯一：接口 active 字段与当前跳不一致时只在当前前卡标注一次', async () => {
+  const inconsistent: Chain = {
+    ...chain,
+    id: 58,
+    name: '当前运行唯一示例',
+    hops: [
+      hop({
+        id: 581,
+        seq: 0,
+        role: 'entry',
+        server_id: 52,
+        server_alias: '当前跳备选 52',
+        orchestration: {
+          root_server_id: 1,
+          // 模拟不一致：字段仍指向根服务器，但当前跳 server_id=52 才是数据契约的当前运行。
+          active_server_id: 1,
+          triggered: true,
+          nodes: [
+            {
+              id: 1,
+              kind: 'server',
+              server_id: 1,
+              alias: '主选节点 01',
+              priority: 0,
+              is_root: true,
+              online: true,
+              banned: false,
+              active: true,
+            },
+            {
+              id: 2,
+              kind: 'trigger',
+              subject: 'self',
+              action: 'ban_banned',
+              priority: 0,
+              online: false,
+              banned: false,
+            },
+            {
+              id: 3,
+              kind: 'server',
+              server_id: 52,
+              alias: '当前跳备选 52',
+              priority: 0,
+              online: true,
+              banned: false,
+              active: false,
+            },
+          ],
+          edges: [
+            { from: 1, to: 2 },
+            { from: 2, to: 3 },
+          ],
+        },
+      }),
+      hop({ id: 582, seq: 1, role: 'exit', server_id: 2, server_alias: '出口节点', node_id: 5 }),
+    ],
+  }
+  await act(async () =>
+    root.render(
+      <ChainRow
+        {...props({
+          entry: {
+            kind: 'chain',
+            id: 58,
+            key: 'chain-58',
+            createdAt: inconsistent.created_at,
+            chain: inconsistent,
+          },
+          open: true,
+          stats: undefined,
+          servers: [
+            ...servers,
+            { id: 52, connection_state: 'online', alias: '当前跳备选 52' },
+          ] as unknown as Server[],
+        })}
+      />,
+    ),
+  )
+  const topology = host.querySelector('.cg-hop-flow') as HTMLElement
+  expect(topology.textContent?.split('当前运行').length - 1).toBe(1)
+  const frontCard = host.querySelector('.cg-hop') as HTMLElement
+  expect(frontCard.textContent).toContain('当前跳备选 52')
+  expect(frontCard.textContent).toContain('备选 · 当前运行')
+  const candidates = [...host.querySelectorAll('.cg-hop-backup')]
+  expect(candidates).toHaveLength(1)
+  expect(candidates[0].textContent).toContain('主选节点 01')
+  expect(candidates[0].textContent).not.toContain('当前运行')
 })

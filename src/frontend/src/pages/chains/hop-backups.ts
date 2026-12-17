@@ -66,6 +66,11 @@ export function buildHopBackupCandidates(
   currentServerId?: number,
 ): HopBackupCandidate[] {
   if (!orchestration) return []
+  // 数据契约：当前跳 hop.server_id 是权威的当前运行服务器（后端
+  // buildHopOrchestrationDTO 将 ActiveServerID 设为 hop.ServerID、仅该 node.Active=true）。
+  // 调用方传入 currentServerId 时，它已被前卡承载并从候选中排除；其余候选一律不再
+  // 标 active，避免接口字段不一致时出现双「当前运行」。
+  const activeServerId = currentServerId ?? orchestration.active_server_id
   let backupIndex = 0
   const candidates = orderedHopServers(orchestration).map((node) => {
     const isRoot = node.is_root === true
@@ -73,9 +78,7 @@ export function buildHopBackupCandidates(
       node,
       isRoot,
       backupIndex: isRoot ? null : ++backupIndex,
-      active:
-        node.active === true ||
-        (node.server_id !== undefined && node.server_id === orchestration.active_server_id),
+      active: node.server_id !== undefined && node.server_id === activeServerId,
     }
   })
   return candidates.filter((candidate) => candidate.node.server_id !== currentServerId)

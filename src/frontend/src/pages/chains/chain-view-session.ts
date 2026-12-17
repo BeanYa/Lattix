@@ -66,12 +66,57 @@ export function serializeChainViewSession(
 }
 
 export function isReloadNavigation(): boolean {
+  return navigationEntry()?.type === 'reload'
+}
+
+function navigationEntry(): PerformanceNavigationTiming | null {
   if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
-    return false
+    return null
   }
   const entries = performance.getEntriesByType('navigation') as
     PerformanceNavigationTiming[] | undefined
-  return entries?.[0]?.type === 'reload'
+  return entries?.[0] ?? null
+}
+
+function isChainPagePath(pathname: string): boolean {
+  return (
+    pathname === '/network/chains' ||
+    pathname === '/chains' ||
+    /^\/network\/chains\/\d+$/.test(pathname) ||
+    /^\/network\/nodes\/\d+$/.test(pathname)
+  )
+}
+
+// 同一文档内的 SPA 跳转不会更新 navigation timing，type 会一直是首次载入时的值；
+// 用一次性消费标记保证刷新链路页后离开再进入、或刷新其它页后再进入都不恢复旧状态。
+let reloadRestoreConsumed = false
+
+/**
+ * 只有「当前文档本身就是刷新载入的链路页」才恢复会话状态：
+ * navigation timing 的 name 是文档最初 URL（不随 SPA pushState 改变），据此识别刷新的是链路页；
+ * 且每次文档载入只允许消费一次，避免 SPA 再进入时误恢复。
+ */
+export function shouldRestoreChainViewOnLoad(): boolean {
+  if (reloadRestoreConsumed) return false
+  const entry = navigationEntry()
+  if (!entry || entry.type !== 'reload') return false
+  if (typeof entry.name !== 'string' || !entry.name) return false
+  try {
+    const base = typeof window !== 'undefined' ? window.location.href : 'http://localhost/'
+    const pathname = new URL(entry.name, base).pathname
+    return isChainPagePath(pathname)
+  } catch {
+    return false
+  }
+}
+
+export function consumeChainViewRestore(): void {
+  reloadRestoreConsumed = true
+}
+
+/** 仅测试用：重置一次性刷新恢复标记（同一文档内多次挂载的回归测试需要独立起点）。 */
+export function resetChainViewRestoreStateForTests(): void {
+  reloadRestoreConsumed = false
 }
 
 export function readChainViewSession(now: number = Date.now()): ChainViewSession | null {

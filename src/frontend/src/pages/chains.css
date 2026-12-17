@@ -1591,7 +1591,15 @@
 
 .cg-chain-row .cg-hop-flow.is-column .cg-hop-link {
   flex: none;
+  width: min(100%, 340px);
   margin: 8px 0;
+  align-items: center;
+}
+
+/* 纵向连线与跳位卡等宽共用中心线，并给延迟标签留出足够高度。 */
+.cg-chain-row .cg-hop-flow.is-column .cg-hop-link-track {
+  flex: 0 0 72px;
+  height: 72px;
 }
 
 .cg-chain-row .cg-hop-name {
@@ -1756,6 +1764,7 @@
   /* 纵向拓扑在桌面同样保持竖线与箭头（覆盖其它页面共享的横向基线样式）。 */
   .cg-chain-row .cg-hop-flow.is-column .cg-hop-link {
     flex: none;
+    width: min(100%, 340px);
     min-width: 0;
     margin: 8px 0;
     align-items: center;
@@ -1764,7 +1773,7 @@
   .cg-chain-row .cg-hop-flow.is-column .cg-hop-link-track {
     flex-direction: column;
     width: 11px;
-    height: 64px;
+    height: 72px;
   }
 
   .cg-chain-row .cg-hop-flow.is-column .cg-hop-link-track i {

@@ -6,8 +6,9 @@ import type { ChainOrchestration, Server } from '@/lib/types'
 import { buildHopBackupCandidates } from './hop-backups'
 
 /**
- * 链路展开区的主备候选列表：当前跳服务器由前卡展示，其余候选按行列出，
- * 不再使用遮挡式叠卡；状态以文字表达（当前运行、主选/备选、Agent 状态、被 ban）。
+ * 链路展开区的主备候选列表：当前跳服务器由前卡展示（唯一「当前运行」标记），
+ * 其余候选按行列出，不再使用遮挡式叠卡或重复候选清单；状态以文字表达
+ * （主选/备选、Agent 状态、未托管、被 ban）。
  */
 export function HopBackups({
   orchestration,
@@ -27,24 +28,16 @@ export function HopBackups({
     <div className="cg-hop-group">
       {children}
       <ul className="cg-hop-backups" aria-label="该跳主备节点">
-        {candidates.map(({ node, isRoot, backupIndex, active }) => {
+        {candidates.map(({ node, isRoot, backupIndex }) => {
           const serverUpdating = node.server_id ? updatingIDs.has(node.server_id) : false
           const external = node.kind_of_server === 'external'
           const statusClass = serverUpdating ? 'is-blue' : node.online ? 'is-lime' : 'is-red'
           return (
-            <li
-              key={node.id}
-              className="cg-hop-backup"
-              data-root={isRoot || undefined}
-              data-active={active || undefined}
-            >
+            <li key={node.id} className="cg-hop-backup" data-root={isRoot || undefined}>
               <span className="cg-hop-backup-index" aria-hidden="true">
                 {isRoot ? 'R' : `B${backupIndex}`}
               </span>
-              <span className="cg-hop-backup-role">
-                {isRoot ? '主选' : '备选'}
-                {active ? ' · 当前运行' : ''}
-              </span>
+              <span className="cg-hop-backup-role">{isRoot ? '主选' : '备选'}</span>
               <strong className="cg-hop-backup-name" title={node.alias || undefined}>
                 {node.alias || `#${node.server_id}`}
               </strong>

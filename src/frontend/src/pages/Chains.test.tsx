@@ -7,6 +7,7 @@ import { api } from '@/lib/api'
 import type { Chain, ChainHop, ChainStatsResponse, Server, XrayNode } from '@/lib/types'
 
 import Chains from './Chains'
+import { resetChainViewRestoreStateForTests } from './chains/chain-view-session'
 
 const mocks = vi.hoisted(() => ({
   location: '/network/chains',
@@ -242,6 +243,7 @@ beforeEach(() => {
     value: scrollIntoView,
   })
   window.sessionStorage.clear()
+  resetChainViewRestoreStateForTests()
   mockData()
 })
 afterEach(async () => {
@@ -249,6 +251,7 @@ afterEach(async () => {
   host.remove()
   document.body.innerHTML = ''
   window.sessionStorage.clear()
+  resetChainViewRestoreStateForTests()
   vi.restoreAllMocks()
 })
 
@@ -396,7 +399,63 @@ it('深链首次有效载入只定位一次；手动收起后轮询不重开，�
   expect(stored.open).toEqual(['chain-8'])
 })
 
-it('仅刷新时从有界会话状态恢复展开；普通新访问默认折叠并清理会话状态', async () => {
+it('仅真实刷新链路页时从有界会话状态恢复展开；普通访问与 SPA 再进入不串状态', async () => {
+  const original = Object.getOwnPropertyDescriptor(performance, 'getEntriesByType')
+  const seedSession = () => {
+    window.sessionStorage.setItem(
+      'lattix.chains.view.v1',
+      JSON.stringify({ open: ['chain-7'], scrollTop: 0, savedAt: Date.now() }),
+    )
+  }
+  const setNavigation = (type: string, name: string) => {
+    Object.defineProperty(performance, 'getEntriesByType', {
+      configurable: true,
+      value: () => [{ type, name }],
+    })
+  }
+  const remount = async () => {
+    await act(async () => root.unmount())
+    root = createRoot(host)
+    host.innerHTML = ''
+  }
+  try {
+    // 1) 真实刷新链路页：恢复
+    setNavigation('reload', 'http://localhost/network/chains')
+    seedSession()
+    await renderChains()
+    expect(articleFor('chain', 7).dataset.open).toBe('true')
+
+    // 2) 同一文档内离开后再进入（navigation timing 仍是 reload，但一次性恢复已消费）：不恢复
+    await remount()
+    seedSession()
+    await renderChains()
+    expect(articleFor('chain', 7).dataset.open).toBeUndefined()
+    expect(window.sessionStorage.getItem('lattix.chains.view.v1')).not.toContain('chain-7')
+
+    // 3) 刷新其它页后再进入链路页：reload 的文档最初 URL 不是链路页 → 不恢复
+    resetChainViewRestoreStateForTests()
+    setNavigation('reload', 'http://localhost/network/servers')
+    await remount()
+    seedSession()
+    await renderChains()
+    expect(articleFor('chain', 7).dataset.open).toBeUndefined()
+    expect(window.sessionStorage.getItem('lattix.chains.view.v1')).not.toContain('chain-7')
+
+    // 4) 普通导航进入：不恢复
+    resetChainViewRestoreStateForTests()
+    setNavigation('navigate', 'http://localhost/network/chains')
+    await remount()
+    seedSession()
+    await renderChains()
+    expect(articleFor('chain', 7).dataset.open).toBeUndefined()
+    expect(window.sessionStorage.getItem('lattix.chains.view.v1')).not.toContain('chain-7')
+  } finally {
+    if (original) Object.defineProperty(performance, 'getEntriesByType', original)
+    else delete (performance as unknown as Record<string, unknown>).getEntriesByType
+  }
+})
+
+it('同一文档内 SPA 再进入链路页：真实刷新恢复过一次后不再重复恢复旧展开', async () => {
   const original = Object.getOwnPropertyDescriptor(performance, 'getEntriesByType')
   const seedSession = () => {
     window.sessionStorage.setItem(
@@ -407,16 +466,13 @@ it('仅刷新时从有界会话状态恢复展开；普通新访问默认折叠�
   try {
     Object.defineProperty(performance, 'getEntriesByType', {
       configurable: true,
-      value: () => [{ type: 'reload' }],
+      value: () => [{ type: 'reload', name: 'http://localhost/network/chains' }],
     })
     seedSession()
     await renderChains()
     expect(articleFor('chain', 7).dataset.open).toBe('true')
-
-    Object.defineProperty(performance, 'getEntriesByType', {
-      configurable: true,
-      value: () => [{ type: 'navigate' }],
-    })
+    // 手动收起后离开，再从导航 SPA 进入：不应恢复刚才的展开。
+    await act(async () => toggleFor('chain', 7).click())
     await act(async () => root.unmount())
     root = createRoot(host)
     host.innerHTML = ''
