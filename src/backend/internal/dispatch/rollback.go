@@ -634,6 +634,20 @@ func (d *Dispatcher) buildPublishedPieceRestoreSpec(ctx context.Context, publish
 		if err != nil {
 			return restoreCommandSpec{}, err
 		}
+		hopIndex := -1
+		for i, h := range snapshot.Hops {
+			if h.HopID == hop.HopID {
+				hopIndex = i
+				break
+			}
+		}
+		if hopIndex < 0 || hopIndex+1 >= len(snapshot.Hops) {
+			return restoreCommandSpec{}, fmt.Errorf("restore portal piece %s: downstream hop missing", ref.Key)
+		}
+		downSrv, err := d.st.ServerByID(ctx, snapshot.Hops[hopIndex+1].ServerID)
+		if err != nil {
+			return restoreCommandSpec{}, err
+		}
 		serverNames := []string{destHost(d.portalDest())}
 		if hop.PortalServerName != "" {
 			serverNames = []string{hop.PortalServerName}
@@ -643,7 +657,7 @@ func (d *Dispatcher) buildPublishedPieceRestoreSpec(ctx context.Context, publish
 			Port: hop.PortalPort, PortCandidates: listenCandidatesOf(srv), TunnelUUID: hop.TunnelUUID,
 			ShortID: tunnelShortID(hop.TunnelUUID), Dest: d.portalDest(),
 			ServerNames:  serverNames,
-			ListenFamily: listenFamilyOf(store.ResolveServerAddress(srv, hop.Address)),
+			ListenFamily: listenFamilyOf(store.ResolveDialableAddress(srv, downSrv, hop.Address)),
 		}
 		raw, err := json.Marshal(shared.ApplyChainHopPayload{
 			ChainID: published.ChainID, RevisionID: published.ID, HopID: hop.HopID,
@@ -669,13 +683,17 @@ func (d *Dispatcher) buildPublishedPieceRestoreSpec(ctx context.Context, publish
 		if err != nil {
 			return restoreCommandSpec{}, err
 		}
+		downSrv, err := d.st.ServerByID(ctx, snapshot.Hops[upIndex+1].ServerID)
+		if err != nil {
+			return restoreCommandSpec{}, err
+		}
 		serverName := up.PortalServerName
 		if serverName == "" {
 			serverName = destHost(d.portalDest())
 		}
 		spec := &shared.BridgeSpec{
 			TunnelDomain:  shared.TunnelDomain(published.ChainID, up.HopID),
-			PortalAddress: store.ResolveServerAddress(upSrv, up.Address),
+			PortalAddress: store.ResolveDialableAddress(upSrv, downSrv, up.Address),
 			PortalPort:    publicPortOf(upSrv, up.PortalPort), TunnelUUID: up.TunnelUUID,
 			PublicKey: up.PortalPublicKey, ShortID: tunnelShortID(up.TunnelUUID), ServerName: serverName,
 		}

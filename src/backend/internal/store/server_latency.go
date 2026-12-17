@@ -183,6 +183,15 @@ func (s *Store) PublishedLatencyEdges(ctx context.Context) ([]ServerLatencyEdge,
 				// hop 地址引用（§9）：目标跳所选公网地址可用则用之，否则跟随服务器默认地址。
 				addTarget(from, to, kind, port, ResolveServerAddress(toSrv, addrRef))
 			}
+			addDial := func(from, to int64, kind string, port int, addrRef string) {
+				toSrv := byID[to]
+				if toSrv == nil {
+					return
+				}
+				// 反向段由 from（下游 bridge）主动拨 to（上游 portal）：目标地址须是
+				// from 可达的地址族，与 dispatch 下发 bridge 的 portal_address 同源。
+				addTarget(from, to, kind, port, ResolveDialableAddress(toSrv, byID[from], addrRef))
+			}
 			if last && snapshot.ServiceExternal != nil {
 				// 外部直链出口没有 Agent，也没有托管出口 realized 端口：直接对
 				// 外部节点自身的 address:port 测 TCP 握手，并用同一地址 ICMP Ping。
@@ -199,9 +208,9 @@ func (s *Store) PublishedLatencyEdges(ctx context.Context) ([]ServerLatencyEdge,
 				// 反向段：物理路径为下游 bridge 拨上游 portal（方向反转到上游机），
 				// tcp 复用上游 portal 监听端口（公网侧按上游机 allowed_ports 换算）。
 				if up.PortalPort > 0 {
-					add(down.ServerID, up.ServerID, "tcp", natPublicPort(byID[up.ServerID], up.PortalPort), up.Address)
+					addDial(down.ServerID, up.ServerID, "tcp", natPublicPort(byID[up.ServerID], up.PortalPort), up.Address)
 				}
-				add(down.ServerID, up.ServerID, "icmp", 0, up.Address)
+				addDial(down.ServerID, up.ServerID, "icmp", 0, up.Address)
 			case "hy2":
 				// hy2 段 UDP/QUIC 无 TCP 端口可复用，仅 icmp。
 				add(up.ServerID, down.ServerID, "icmp", 0, down.Address)

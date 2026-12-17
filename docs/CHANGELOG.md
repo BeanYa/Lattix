@@ -88,6 +88,14 @@
 
 ### Fixed
 
+- 修复 IPv6 入口链路经反向中转（NAT 仅出口档出口机）连接时连线「超时」、有上传无下载：
+  反向段的 portal 监听族、bridge 拨入地址与链路段延迟探测目标此前都盲取入口跳所选地址，
+  而反向段实际由出口机的 bridge 主动拨入口机的 portal；出口机仅 IPv4 时拨向入口机 IPv6
+  地址永久不可达（tunnel 建不起来）。现在 `store.ResolveDialableAddress` 按执行 bridge 的
+  下游机可用地址族选择上游机地址（仅 IPv4 出口 → 入口机 IPv4、portal 监听 `0.0.0.0`，
+  下游含 IPv6 时保持入口跳所选 IPv6、portal 监听 `::`；对称覆盖仅 IPv6 出口），部署
+  （portal/bridge，含回滚恢复）与段延迟测速目标同源跟随；入口共享端点与订阅仍按入口跳
+  所选地址交付，客户端 IPv6 接入不受影响。
 - **外部直链出口延迟与展示修正**：外部直链节点没有 Agent，链路详情不再把其显示为
   「Agent 在线/离线」，改标「未托管」；末段延迟不再依赖托管出口 realized 端口，
   改由上游托管跳（两跳链即入口）对 `service_external.address:port` 测 TCP 握手，

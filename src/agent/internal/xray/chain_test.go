@@ -117,6 +117,41 @@ func TestRenderBridgeOutbound(t *testing.T) {
 	}
 }
 
+// TestRenderPortalInboundListenFamily 验证 portal interconn inbound 的监听族：
+// bridge 经 IPv6 拨入时 listen_family=ipv6 → 监听 "::"（双栈同听，IPv4 桥也可拨）；
+// 空值保持默认 0.0.0.0（仅 IPv4 bridge 拨入时由面板切回默认）。
+func TestRenderPortalInboundListenFamily(t *testing.T) {
+	spec := &shared.PortalSpec{
+		TunnelDomain: "c1h2.lx", TunnelUUID: "t-uuid", ShortID: "0123abcd",
+		Dest: "dl.google.com:443", ServerNames: []string{"dl.google.com"},
+	}
+	defaultInbound := renderPortalInbound(spec, shared.ChainPortalTag(2), 11001, "priv-key")
+	if defaultInbound["listen"] != "0.0.0.0" {
+		t.Fatalf("空 listen_family 应监听 0.0.0.0，实际 %v", defaultInbound["listen"])
+	}
+	spec.ListenFamily = shared.AddressFamilyIPv6
+	v6Inbound := renderPortalInbound(spec, shared.ChainPortalTag(2), 11001, "priv-key")
+	if v6Inbound["listen"] != "::" {
+		t.Fatalf("listen_family=ipv6 应监听 ::，实际 %v", v6Inbound["listen"])
+	}
+}
+
+// TestRenderBridgeOutboundIPv6Literal 验证 bridge 拨入地址为 IPv6 字面量时原样写入
+// vnext.address（不带方括号，xray 自行解析为 IPv6 目标），IPv4 字面量同理。
+func TestRenderBridgeOutboundIPv6Literal(t *testing.T) {
+	for _, address := range []string{"2001:db8:2a::10", "203.0.113.10"} {
+		spec := &shared.BridgeSpec{
+			TunnelDomain: "c1h2.lx", PortalAddress: address, PortalPort: 11001,
+			TunnelUUID: "t-uuid", PublicKey: "pub-key", ShortID: "0123abcd", ServerName: "dl.google.com",
+		}
+		ob := renderBridgeOutbound(spec, shared.ChainBridgeTag(3))
+		vnext, _ := nested(ob, "settings")["vnext"].([]map[string]any)
+		if len(vnext) != 1 || vnext[0]["address"] != address || vnext[0]["port"] != 11001 {
+			t.Fatalf("vnext address 应为 %q: %v", address, vnext)
+		}
+	}
+}
+
 // TestPinRealityMinClientVer 验证填充兜底：旧面板生成的 Reality 模板缺 minClientVer，
 // 26.7.11+ xray 缺省默认 26.3.27 会拒绝旧客户端，须注入显式 0；已显式声明的不覆盖。
 func TestPinRealityMinClientVer(t *testing.T) {

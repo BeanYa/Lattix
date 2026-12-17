@@ -328,13 +328,16 @@ func (d *Dispatcher) advanceChain(ctx context.Context, chainID int64) {
 
 	// 阶段 2：反向链 portal（出口→入口方向逐个；portal 在反向链上游机）。
 	for i := len(hops) - 2; i >= 0; i-- {
-		up := hops[i]
+		up, down := hops[i], hops[i+1]
 		if up.TunnelUUID == "" || (up.PortalPort != 0 && up.PortalPublicKey != "") {
 			continue // 直连段无 portal / 已完成
 		}
 		if up.Status == store.HopStatusFailed || pieceInFlight(pieces, up.ID, shared.HopKindPortal) {
 			return
 		}
+		// bridge 在下游机执行：拨入地址按下游机可达的地址族解析，portal 监听族随之派生
+		// （仅 IPv4 出口机反向拨 IPv6 入口机时取入口机 IPv4，避免 tunnel 永久建不起来）。
+		portalDialAddress := store.ResolveDialableAddress(servers[up.ServerID], servers[down.ServerID], up.Address)
 		spec := &shared.PortalSpec{
 			Tag:            shared.ChainPortalTag(up.ID),
 			TunnelDomain:   shared.TunnelDomain(chainID, up.ID),
@@ -344,7 +347,7 @@ func (d *Dispatcher) advanceChain(ctx context.Context, chainID int64) {
 			ShortID:        tunnelShortID(up.TunnelUUID),
 			Dest:           d.portalDest(),
 			ServerNames:    []string{destHost(d.portalDest())},
-			ListenFamily:   listenFamilyOf(store.ResolveServerAddress(servers[up.ServerID], up.Address)), // bridge 将拨入的地址族（§9）
+			ListenFamily:   listenFamilyOf(portalDialAddress), // bridge 将拨入的地址族（§9）
 		}
 		d.enqueueHop(ctx, chainID, revisionID, up, shared.HopKindPortal, shared.ApplyChainHopPayload{
 			ChainID:        chainID,
@@ -367,7 +370,9 @@ func (d *Dispatcher) advanceChain(ctx context.Context, chainID int64) {
 			return
 		}
 		upSrv := servers[up.ServerID]
-		portalAddress := store.ResolveServerAddress(upSrv, up.Address) // bridge 拨入地址：hop 引用实时解析，失效回退默认（§9）
+		// bridge 拨入地址：hop 引用实时解析，失效回退默认；再按执行 bridge 的下游机
+		// 可达地址族收敛（与上面 portal 的 listen_family 同一口径）。
+		portalAddress := store.ResolveDialableAddress(upSrv, servers[down.ServerID], up.Address)
 		serverName := up.PortalServerName
 		if serverName == "" {
 			serverName = destHost(d.portalDest()) // 回退白名单首位（旧回执无 server_name）
