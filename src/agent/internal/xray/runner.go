@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,10 +45,7 @@ type Runner interface {
 func NewRunner(kind, bin, configPath string) Runner {
 	if kind == "exec" {
 		// 固定启动目录，后续子进程不再携带有歧义的相对配置路径。
-		if abs, err := filepath.Abs(configPath); err == nil && configPath != "" {
-			configPath = abs
-		}
-		return &ExecRunner{bin: bin, configPath: configPath}
+		return &ExecRunner{bin: bin, configPath: absolutePathForPID(0, configPath)}
 	}
 	return &SystemdRunner{unit: "xray"}
 }

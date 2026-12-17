@@ -78,9 +78,14 @@ func waitForListener(t *testing.T, r *ExecRunner) (int, string) {
 	r.mu.Lock()
 	pid := r.cmd.Process.Pid
 	r.mu.Unlock()
+	return pid, waitForListenerAt(t, r.configPath, pid)
+}
+
+func waitForListenerAt(t *testing.T, config string, pid int) string {
+	t.Helper()
 	var addr string
 	waitForCondition(t, 5*time.Second, "listener ready", func() bool {
-		data, _ := os.ReadFile(fmt.Sprintf("%s.%d", r.configPath, pid))
+		data, _ := os.ReadFile(fmt.Sprintf("%s.%d", config, pid))
 		addr = string(data)
 		if addr == "" {
 			return false
@@ -92,7 +97,7 @@ func waitForListener(t *testing.T, r *ExecRunner) (int, string) {
 		_ = c.Close()
 		return true
 	})
-	return pid, addr
+	return addr
 }
 
 func assertListenerGone(t *testing.T, pid int, addr string) {
@@ -251,27 +256,97 @@ func TestExecRunnerGuardianRecoversWithoutPATH(t *testing.T) {
 	}
 }
 
-func TestLegacyRelativeConfigUsesTargetWorkingDirectory(t *testing.T) {
+func TestExecRunnerSymlinkBeforeDotDot(t *testing.T) {
 	ctx := context.Background()
-	a := listeningRunner(t)
-	dirA := filepath.Dir(a.configPath)
-	dirB := t.TempDir()
-	t.Chdir(dirB)
-	if err := os.WriteFile("xray.json", []byte("{}"), 0600); err != nil {
+	a, b := listeningRunner(t), listeningRunner(t)
+	child := filepath.Join(filepath.Dir(b.configPath), "child")
+	if err := os.Mkdir(child, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(a.bin, "run", "-config", "xray.json")
-	cmd.Dir = dirA
+	link := filepath.Join(filepath.Dir(a.configPath), "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*ExecRunner{a, b} {
+		if err := r.Restart(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pidA, _ := waitForListener(t, a)
+	pidB, addrB := waitForListener(t, b)
+	// 不用 filepath.Join 构造输入，它会提前折叠 link/..。
+	next := testExecRunner(t, a.bin, link+"/../xray.json")
+	if configIdentity(link+"/../new.json") != configIdentity(filepath.Join(filepath.Dir(b.configPath), "new.json")) {
+		t.Error("missing config must also resolve through link/..")
+	}
+	if next.InstanceID(ctx) != b.InstanceID(ctx) {
+		t.Error("link/.. must resolve to B")
+	}
+	if err := next.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if processInstanceID(pidA) == "" {
+		t.Fatal("stopped A instead of B")
+	}
+	waitForListenerAt(t, a.configPath, pidA)
+	assertListenerGone(t, pidB, addrB)
+}
+
+func startLegacyListener(t *testing.T, bin, config string) (int, string) {
+	t.Helper()
+	cmd := exec.Command(bin, "run", "-config", filepath.Base(config))
+	cmd.Dir = filepath.Dir(config)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
-	defer func() { _ = cmd.Process.Kill(); <-done }()
-	waitForCondition(t, 3*time.Second, "legacy child ready", func() bool {
-		_, err := os.Stat(fmt.Sprintf("%s.%d", a.configPath, cmd.Process.Pid))
-		return err == nil
-	})
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+	pid := cmd.Process.Pid
+	return pid, waitForListenerAt(t, config, pid)
+}
+
+func TestLegacyRelativeExecutableUsesTargetWorkingDirectory(t *testing.T) {
+	for _, mode := range []string{"no-record", "relative-record"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			a := listeningRunner(t)
+			t.Chdir(t.TempDir())
+			pid, addr := startLegacyListener(t, "./xray", a.configPath)
+			id := processInstanceID(pid)
+			if mode == "relative-record" {
+				exe, _, err := processArgs(pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := json.Marshal(execProcess{PID: pid, ID: id, Bin: "./xray", Config: "xray.json", Exe: exe})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(a.pidPath(), raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := a.InstanceID(ctx); got == "" || got != id {
+				t.Errorf("instance ID = %q, want %q", got, id)
+			}
+			if err := a.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertListenerGone(t, pid, addr)
+		})
+	}
+}
+
+func TestLegacyRelativeConfigUsesTargetWorkingDirectory(t *testing.T) {
+	ctx := context.Background()
+	a := listeningRunner(t)
+	dirB := t.TempDir()
+	t.Chdir(dirB)
+	if err := os.WriteFile("xray.json", []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := startLegacyListener(t, a.bin, a.configPath)
 	b := testExecRunner(t, a.bin, "xray.json")
 	if b.IsRunning(ctx) {
 		t.Error("matched same relative name in another directory")
@@ -279,7 +354,7 @@ func TestLegacyRelativeConfigUsesTargetWorkingDirectory(t *testing.T) {
 	if err := b.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.InstanceID(ctx); got == "" || got != processInstanceID(cmd.Process.Pid) {
+	if got := a.InstanceID(ctx); got == "" || got != processInstanceID(pid) {
 		t.Fatal("the original runner must still see its live instance")
 	}
 }

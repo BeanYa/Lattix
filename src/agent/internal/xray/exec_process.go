@@ -29,20 +29,37 @@ func processInstanceID(pid int) string {
 	return id
 }
 
-// 配置可能尚未落盘。尽量解析软链，否则至少统一为清理过的绝对路径。
-func configIdentity(path string) string {
-	if path == "" {
+// pid 为 0 时使用当前 Agent 的工作目录。Abs 和 Join 会在解析软链前
+// 折叠 link/..，因此这里只拼接目录，保留内核实际遍历的路径。
+func absolutePathForPID(pid int, path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	var dir string
+	var err error
+	if pid == 0 {
+		dir, err = os.Getwd()
+	} else {
+		dir, err = processCWD(pid)
+	}
+	if err != nil || !filepath.IsAbs(dir) {
 		return ""
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
+	return dir + string(filepath.Separator) + path
+}
+
+func configIdentity(path string) string {
+	abs := absolutePathForPID(0, path)
+	if abs == "" {
 		return ""
 	}
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		return real
 	}
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Join(dir, filepath.Base(abs))
+	// 配置可能尚未落盘。Split 会保留原始父目录中的软链与 ..。
+	parent, name := filepath.Split(abs)
+	if dir, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(dir, name)
 	}
 	return abs
 }
@@ -92,17 +109,8 @@ func matchesXrayArgs(pid int, args []string, bin, cfg string) bool {
 	if len(args) != 4 || args[0] != bin || args[1] != "run" || (args[2] != "-config" && args[2] != "-c") || args[3] == "" {
 		return false
 	}
-	path := args[3]
-	// 旧 Agent 可能以相对路径启动。只能用目标 PID 的 cwd 解释它，不能猜测为当前目录。
-	if !filepath.IsAbs(path) {
-		dir, err := processCWD(pid)
-		if err != nil || !filepath.IsAbs(dir) {
-			return false
-		}
-		path = filepath.Join(dir, path)
-	}
 	want := configIdentity(cfg)
-	return want != "" && configIdentity(path) == want
+	return want != "" && configIdentity(absolutePathForPID(pid, args[3])) == want
 }
 
 func (r *ExecRunner) readRecord() (execProcess, error) {
@@ -114,8 +122,17 @@ func (r *ExecRunner) readRecord() (execProcess, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return p, err
 	}
-	p.Config = configIdentity(p.Config)
-	if p.PID <= 1 || p.PID == os.Getpid() || p.ID == "" || p.Config == "" || p.Config != configIdentity(r.configPath) || p.Bin == "" || p.Exe == "" {
+	if p.PID <= 1 || p.PID == os.Getpid() || p.ID == "" || p.Config == "" || p.Bin == "" || p.Exe == "" {
+		return execProcess{}, fmt.Errorf("invalid xray process record %s", r.pidPath())
+	}
+	if !filepath.IsAbs(p.Config) {
+		// 已退出的旧实例没有 cwd，清理记录时只需核对启动标识。
+		if live, err := p.alive(); err != nil || !live {
+			return p, err
+		}
+	}
+	p.Config = configIdentity(absolutePathForPID(p.PID, p.Config))
+	if p.Config == "" || p.Config != configIdentity(r.configPath) {
 		return execProcess{}, fmt.Errorf("invalid xray process record %s", r.pidPath())
 	}
 	return p, nil
@@ -165,12 +182,12 @@ func (r *ExecRunner) discoverProcess(ctx context.Context) (execProcess, error) {
 		if err != nil || len(args) != 4 {
 			continue
 		}
-		file, err := os.Stat(exe)
+		file, err := os.Stat(absolutePathForPID(pid, exe))
 		if err != nil || !os.SameFile(target, file) || !matchesXrayArgs(pid, args, args[0], r.configPath) {
 			continue
 		}
 		if args[0] != r.bin {
-			original, err := os.Stat(args[0])
+			original, err := os.Stat(absolutePathForPID(pid, args[0]))
 			if err != nil || !os.SameFile(target, original) {
 				continue
 			}
