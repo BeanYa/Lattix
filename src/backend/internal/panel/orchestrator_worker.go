@@ -54,12 +54,12 @@ func (m *chainWorkerManager) Ensure(chainID int64) bool {
 		m.mu.Unlock()
 		return true
 	}
-	ctx := m.ctx
-	if ctx == nil {
+	if m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.Unlock()
 		return false
 	}
-	worker := &chainWorker{chainID: chainID, o: m.o, wakeCh: make(chan struct{}, 1), state: workerIdle}
+	ctx, cancel := context.WithCancel(m.ctx)
+	worker := &chainWorker{chainID: chainID, o: m.o, wakeCh: make(chan struct{}, 1), state: workerIdle, cancel: cancel}
 	m.workers[chainID] = worker
 	m.wg.Add(1)
 	m.mu.Unlock()
@@ -106,12 +106,10 @@ func (m *chainWorkerManager) Resume(chainID int64) {
 
 func (m *chainWorkerManager) Stop(chainID int64) {
 	m.mu.Lock()
-	w := m.workers[chainID]
-	delete(m.workers, chainID)
-	m.mu.Unlock()
-	if w != nil {
+	defer m.mu.Unlock()
+	if w := m.workers[chainID]; w != nil {
 		w.setState(workerStopped)
-		w.wake()
+		delete(m.workers, chainID)
 	}
 }
 
@@ -158,6 +156,7 @@ type chainWorker struct {
 	chainID int64
 	o       *AutoOrchestrator
 	wakeCh  chan struct{}
+	cancel  context.CancelFunc
 
 	mu    sync.Mutex
 	state chainWorkerState
@@ -170,10 +169,25 @@ func (w *chainWorker) stateOf() chainWorkerState {
 	return w.state
 }
 
-func (w *chainWorker) setState(state chainWorkerState) {
+func (w *chainWorker) setState(state chainWorkerState) bool {
+	return w.transition(state, "")
+}
+
+// stopped 是实例的终态。迟到的评估结果和恢复请求均不能复活已被替换的 worker。
+func (w *chainWorker) transition(state chainWorkerState, message string) bool {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == workerStopped {
+		return false
+	}
 	w.state = state
-	w.mu.Unlock()
+	if state == workerFailed || state == workerIdle {
+		w.err = message
+	}
+	if state == workerStopped && w.cancel != nil {
+		w.cancel()
+	}
+	return true
 }
 
 func (w *chainWorker) wake() {
@@ -184,10 +198,9 @@ func (w *chainWorker) wake() {
 }
 
 func (w *chainWorker) resume(ctx context.Context) {
-	w.mu.Lock()
-	w.state = workerIdle
-	w.err = ""
-	w.mu.Unlock()
+	if !w.setState(workerIdle) {
+		return
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -196,19 +209,20 @@ func (w *chainWorker) resume(ctx context.Context) {
 }
 
 func (w *chainWorker) run(ctx context.Context) {
+	defer w.setState(workerStopped)
 	ticker := time.NewTicker(w.o.workerTick)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil && w.stateOf() != workerStopped {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		case <-w.wakeCh:
 		}
-		w.step(ctx)
-		if w.stateOf() == workerStopped {
+		if ctx.Err() != nil {
 			return
 		}
+		w.step(ctx)
 	}
 }
 
@@ -238,7 +252,9 @@ func (w *chainWorker) step(ctx context.Context) {
 		w.setState(workerDeploying)
 		return
 	}
-	w.setState(workerEvaluating)
+	if !w.setState(workerEvaluating) {
+		return
+	}
 	if err := w.o.EvaluateChain(ctx, w.chainID); err != nil {
 		w.fail(ctx, err)
 		return
@@ -247,15 +263,16 @@ func (w *chainWorker) step(ctx context.Context) {
 }
 
 func (w *chainWorker) fail(ctx context.Context, err error) {
+	if ctx.Err() != nil || w.stateOf() == workerStopped {
+		return
+	}
 	message := err.Error()
 	// 先落库错误、再发布状态：面板与测试都以 state=failed 为信号去读错误，
 	// 反序会读到空错误（负载高的 CI 上偶发失败）。
 	if perr := w.o.s.st.SetChainOrchestrationError(ctx, w.chainID, message); perr != nil {
 		log.Printf("auto_orchestrator: chain %d persist orchestration error: %v", w.chainID, perr)
 	}
-	w.mu.Lock()
-	w.state = workerFailed
-	w.err = message
-	w.mu.Unlock()
-	log.Printf("auto_orchestrator: chain %d paused: %v", w.chainID, err)
+	if w.transition(workerFailed, message) {
+		log.Printf("auto_orchestrator: chain %d paused: %v", w.chainID, err)
+	}
 }

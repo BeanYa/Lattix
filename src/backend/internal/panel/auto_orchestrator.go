@@ -478,6 +478,10 @@ func (o *AutoOrchestrator) isCandidateHealthy(
 func (o *AutoOrchestrator) EvaluateChain(ctx context.Context, chainID int64) error {
 	o.s.orchestrationMu.RLock()
 	defer o.s.orchestrationMu.RUnlock()
+	// 等待读锁期间，保存方可能已删除编排图并停止本次评估所属的 worker。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	chain, err := o.s.st.ChainByID(ctx, chainID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

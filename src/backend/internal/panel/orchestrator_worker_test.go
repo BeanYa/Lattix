@@ -81,6 +81,72 @@ func TestChainWorkerOnlyForGraphChains(t *testing.T) {
 	}
 }
 
+func TestChainWorkerStoppedDuringGraphDeletionCannotSwitch(t *testing.T) {
+	srv, st, _, chainID, a1, a2, _, _ := setupAutoTestChain(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	o := srv.Orchestrator()
+	o.workerTick = time.Hour // 只由显式 Wake 驱动，避免依赖定时器调度。
+	o.workers.Start(ctx)
+	t.Cleanup(func() {
+		cancel()
+		if !o.workers.Wait(2 * time.Second) {
+			t.Error("workers did not exit after cancellation")
+		}
+	})
+	if err := st.UpsertServerBanWatch(ctx, store.ServerBanWatch{
+		ServerID: a1, LossStreak: 6, State: store.BanStateSuspected, UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !o.workers.Ensure(chainID) {
+		t.Fatal("initial worker missing")
+	}
+	old := o.workers.worker(chainID)
+	func() {
+		// 模拟保存方持写锁删除出口图，入口图仍满足切换条件。
+		srv.orchestrationMu.Lock()
+		defer srv.orchestrationMu.Unlock()
+		old.wake()
+		if !waitUntil(t, 2*time.Second, func() bool { return old.stateOf() == workerEvaluating }) {
+			t.Fatal("old worker did not reach evaluation")
+		}
+		if _, err := st.ReplaceChainHopGraph(ctx, chainID, 1, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		o.StopChain(chainID)
+		if !o.workers.Ensure(chainID) || o.workers.worker(chainID) == old {
+			t.Fatal("remaining graph needs a new worker")
+		}
+		o.PauseChain(chainID)
+		st.ResetQueryCount()
+	}()
+
+	// 不取消父 context，确保两个实例都能靠 Stop 自行退出。
+	o.StopChain(chainID)
+	if !o.workers.Wait(2 * time.Second) {
+		t.Error("stopped worker leaked after graph deletion")
+	}
+	// 旧实例即使收到迟到的失败和恢复请求，也不能再写入链路错误或重启。
+	old.fail(ctx, context.Canceled)
+	old.resume(ctx)
+	if state := old.stateOf(); state != workerStopped {
+		t.Errorf("old worker state = %s, want stopped", state)
+	}
+	if queries := st.QueryCount(); queries != 0 {
+		t.Errorf("stopped worker issued %d queries after lock release", queries)
+	}
+	if hops, err := st.ChainHops(ctx, chainID); err != nil || len(hops) != 2 || hops[0].ServerID != a1 {
+		t.Fatalf("stopped worker switched the entry: %+v, %v", hops, err)
+	}
+	// 正向对照：同一入口图由有效的评估执行时确实会切换。
+	if err := o.EvaluateChain(ctx, chainID); err != nil {
+		t.Fatal(err)
+	}
+	if hops, err := st.ChainHops(ctx, chainID); err != nil || len(hops) != 2 || hops[0].ServerID != a2 {
+		t.Fatalf("live evaluation did not switch the entry: %+v, %v", hops, err)
+	}
+}
+
 func TestChainWorkerFailsAndPreservesScene(t *testing.T) {
 	srv, st, req, chainID, a1, a2, _, b2 := setupAutoTestChain(t)
 	ctx, cancel := context.WithCancel(context.Background())
