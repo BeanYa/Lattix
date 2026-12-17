@@ -24,7 +24,7 @@ func TestChainWorkerOnlyForGraphChains(t *testing.T) {
 	srv, st, _, chainID, a1, a2, _, b2 := setupAutoTestChain(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	o := srv.Orchestrator()
-	o.workerTick = 20 * time.Millisecond
+	o.workerTick = time.Hour
 	o.workers.Start(ctx)
 	// worker goroutine 退出前不得关闭库：WAL 下仍存活的连接会在库文件删除后重建 -shm。
 	t.Cleanup(func() {
@@ -50,14 +50,34 @@ func TestChainWorkerOnlyForGraphChains(t *testing.T) {
 	if !o.workers.Has(chainID) {
 		t.Fatal("worker missing")
 	}
+	// 已有 worker 的内存快路径：再次 Ensure 不得查库。
+	st.ResetQueryCount()
+	if !o.workers.Ensure(chainID) {
+		t.Fatal("existing worker should hit fast path")
+	}
+	if got := st.QueryCount(); got != 0 {
+		t.Fatalf("Ensure existing worker issued %d queries, want 0", got)
+	}
+	// 自行停机的 worker 不应被当成可唤醒的实例。
+	previous := o.workers.worker(chainID)
+	previous.setState(workerStopped)
+	previous.wake()
+	if !o.workers.Ensure(chainID) || o.workers.worker(chainID) == previous {
+		t.Fatal("stopped worker was not replaced")
+	}
+	// 显式删图/删链路径会调用 Stop 回收 worker；无图链重新 Ensure 仍不建 worker。
 	if _, err := st.ReplaceChainHopGraph(context.Background(), chainID, 0, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if o.workers.Ensure(chainID) {
-		t.Fatal("deleting the last graph should stop the worker")
-	}
+	o.StopChain(chainID)
 	if o.workers.Has(chainID) {
 		t.Fatal("worker not reclaimed")
+	}
+	if o.workers.Ensure(chainID) {
+		t.Fatal("graph-less chain must not get a worker")
+	}
+	if !o.workers.Wait(2 * time.Second) {
+		t.Fatal("stopped workers should exit without waiting for the next tick")
 	}
 }
 

@@ -270,6 +270,22 @@ func TestSaveHopOrchestrationConfigRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSaveHopOrchestrationRejectsUnknownTriggerConfigField(t *testing.T) {
+	srv, st, chainID, ids := setupOrchestrationHandler(t)
+	body := fmt.Sprintf(`{"chain_id":%d,"seq":0,"nodes":[`+
+		`{"kind":"server","server_id":%d,"is_root":true},`+
+		`{"kind":"trigger","subject":"self","action":"agent_offline","config":{"timeout_vale":5}},`+
+		`{"kind":"server","server_id":%d}],`+
+		`"edges":[{"from":0,"to":1},{"from":1,"to":2}]}`, chainID, ids["A1"], ids["A2"])
+	rec := saveHopGraph(t, srv, body)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown config field should be rejected with 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if graph, err := st.ChainHopGraph(context.Background(), chainID, 0); err != nil || graph != nil {
+		t.Fatalf("rejected request must not persist graph: %+v, %v", graph, err)
+	}
+}
+
 func TestSwitchHopRejectsServerOutsideGraph(t *testing.T) {
 	srv, _, chainID, ids := setupOrchestrationHandler(t)
 	body := hopGraphBody(chainID, 0, ids["A1"], ids["A2"],

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 )
@@ -234,6 +235,27 @@ func TestReconcileChainHopGraphsTx(t *testing.T) {
 	_ = tx.Commit()
 	if g, _ := st.ChainHopGraph(ctx, chainID, 1); g != nil {
 		t.Fatalf("removed hop should clear graph: %+v", g)
+	}
+}
+
+func TestTriggerConfigStrictJSONDecode(t *testing.T) {
+	var ok TriggerConfig
+	if err := json.Unmarshal([]byte(`{"timeout_value":5,"timeout_unit":"minute"}`), &ok); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if ok.TimeoutValue == nil || *ok.TimeoutValue != 5 || ok.TimeoutUnit != TriggerTimeoutUnitMinute {
+		t.Fatalf("decoded config = %+v", ok)
+	}
+	for _, raw := range []string{
+		`{"timeout_vale":5}`,
+		`{"threshold_value":80,"threshold_unit":"percent","extra":1}`,
+		`{"Timeout_Value":5}`,
+	} {
+		var cfg TriggerConfig
+		err := json.Unmarshal([]byte(raw), &cfg)
+		if err == nil {
+			t.Fatalf("invalid config %s should be rejected", raw)
+		}
 	}
 }
 

@@ -455,7 +455,7 @@ func TestChainListBatchDTOMatchesPerChainDTO(t *testing.T) {
 	}
 }
 
-func TestOnTelemetryMetricsThrottlesAndChecksOnlyCurrentServer(t *testing.T) {
+func TestOnTelemetryMetricsThrottlesAndEmitsWakeEventOnly(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -471,7 +471,7 @@ func TestOnTelemetryMetricsThrottlesAndChecksOnlyCurrentServer(t *testing.T) {
 	}
 	quota := int64(100)
 	seedTrafficPlan(t, st, serverID, &quota, "outbound")
-	seedServerNetworkUsage(t, st, serverID, 500, 100) // outbound 500 >= 100 → 耗尽
+	seedServerNetworkUsage(t, st, serverID, 500, 100)
 	orch := newAutoOrchestrator(&Server{st: st})
 	orch.quotaCheckInterval = 10 * time.Second
 	orch.OnTelemetryMetrics(ctx, serverID)
@@ -481,29 +481,32 @@ func TestOnTelemetryMetricsThrottlesAndChecksOnlyCurrentServer(t *testing.T) {
 			t.Fatalf("event = %+v, want quota_check for server %d", ev, serverID)
 		}
 	default:
-		t.Fatal("exhausted quota did not emit quota_check event")
+		t.Fatal("telemetry callback did not emit wake event")
 	}
 	st.ResetQueryCount()
 	orch.OnTelemetryMetrics(ctx, serverID)
 	if got := st.QueryCount(); got != 0 {
 		t.Fatalf("throttled OnTelemetryMetrics issued %d queries, want 0", got)
 	}
-	// 关闭节流重新检查：只查当前 server 的 plan（新增多台服务器不应增加本机查询数）。
-	for i := 0; i < 20; i++ {
-		id, err := st.CreateServer(ctx, store.ServerDraft{
-			Alias: fmt.Sprintf("other-%02d", i), Address: fmt.Sprintf("other-%02d.example.com", i),
-			BootstrapToken: fmt.Sprintf("other-token-%02d", i), MachineType: store.MachineTypeDirect, CountryCode: "US",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		seedTrafficPlan(t, st, id, &quota, "outbound")
+	select {
+	case ev := <-orch.events:
+		t.Fatalf("throttled telemetry emitted an extra event: %+v", ev)
+	default:
 	}
+	// 关闭节流后仍只投递唤醒事件，判定由 worker 的 loadSnapshot 完成。
 	orch.quotaCheckInterval = 0
 	st.ResetQueryCount()
 	orch.OnTelemetryMetrics(ctx, serverID)
-	if got := st.QueryCount(); got == 0 || got > 6 {
-		t.Fatalf("OnTelemetryMetrics queries = %d, want <=6 (single server plan/usage only)", got)
+	if got := st.QueryCount(); got != 0 {
+		t.Fatalf("OnTelemetryMetrics queries = %d, want 0 (wake event only)", got)
+	}
+	select {
+	case ev := <-orch.events:
+		if ev.Kind != HealthEventQuotaCheck || ev.ServerID != serverID {
+			t.Fatalf("unthrottled event = %+v", ev)
+		}
+	default:
+		t.Fatal("unthrottled telemetry callback did not emit wake event")
 	}
 }
 

@@ -56,7 +56,6 @@ type AutoOrchestrator struct {
 
 	mu             sync.Mutex
 	offlineSince   map[int64]time.Time
-	quotaExhausted map[int64]bool
 	exhaustAlertAt map[string]time.Time
 	quotaCheckedAt map[int64]time.Time
 
@@ -72,7 +71,6 @@ func newAutoOrchestrator(s *Server) *AutoOrchestrator {
 		coalesceWindow:     defaultOrchestratorCoalesceWindow,
 		sweepInterval:      defaultOrchestratorSweepInterval,
 		offlineSince:       make(map[int64]time.Time),
-		quotaExhausted:     make(map[int64]bool),
 		exhaustAlertAt:     make(map[string]time.Time),
 		quotaCheckedAt:     make(map[int64]time.Time),
 		quotaCheckInterval: 10 * time.Second,
@@ -188,11 +186,10 @@ func (o *AutoOrchestrator) OnLatencyReport(ctx context.Context, fromServerID int
 	}
 }
 
-// OnTelemetryMetrics 在主机遥测更新网卡字节后检查当期流量配额是否耗尽，
-// 并在通过按服务器节流（默认 10s 一次）后投递评估事件，确保流量负载触发器
-// 跨过阈值时能及时唤醒编排 worker。无流量计划的服务器同样发出事件（GB/TB
-// 绝对阈值按自然月兜底计算，不依赖 quota_bytes）。
-func (o *AutoOrchestrator) OnTelemetryMetrics(ctx context.Context, serverID int64) {
+// OnTelemetryMetrics 在主机遥测落库后投递评估事件，确保流量负载触发器跨过
+// 阈值时能及时唤醒编排 worker。按服务器复用现有节流（默认 10s 一次）；
+// 实际配额/流量负载判定统一由 worker 的 loadSnapshot 按当前 DB 快照完成。
+func (o *AutoOrchestrator) OnTelemetryMetrics(_ context.Context, serverID int64) {
 	if o == nil {
 		return
 	}
@@ -209,32 +206,6 @@ func (o *AutoOrchestrator) OnTelemetryMetrics(ctx context.Context, serverID int6
 		o.quotaCheckedAt[serverID] = now
 	}
 	o.mu.Unlock()
-
-	plan, ok, err := o.s.st.ServerTrafficPlanByServerID(ctx, serverID)
-	if err != nil {
-		o.mu.Lock()
-		delete(o.quotaCheckedAt, serverID)
-		o.mu.Unlock()
-		return
-	}
-	if ok && plan.QuotaBytes != nil && *plan.QuotaBytes > 0 {
-		loc := o.s.inspectionLocation(ctx)
-		usage, err := o.s.serverTrafficUsageAt(ctx, serverID, plan, loc, time.Now().In(loc))
-		if err != nil {
-			o.mu.Lock()
-			delete(o.quotaCheckedAt, serverID)
-			o.mu.Unlock()
-			return
-		}
-		exhausted := usage.Used >= *plan.QuotaBytes
-		o.mu.Lock()
-		o.quotaExhausted[serverID] = exhausted
-		o.mu.Unlock()
-	} else {
-		o.mu.Lock()
-		delete(o.quotaExhausted, serverID)
-		o.mu.Unlock()
-	}
 	o.emit(HealthEvent{Kind: HealthEventQuotaCheck, ServerID: serverID})
 }
 
@@ -317,14 +288,12 @@ func (o *AutoOrchestrator) EvaluateAll(ctx context.Context) {
 		log.Printf("auto_orchestrator: list graph chains: %v", err)
 		return
 	}
-	graphSet := make(map[int64]bool, len(graphChains))
+
 	for _, chainID := range graphChains {
-		graphSet[chainID] = true
 		if o.workers != nil && o.workers.Ensure(chainID) {
 			o.workers.Wake(chainID)
 		}
 	}
-
 }
 
 // 供保存/删除等路径协调 worker 生命周期。
@@ -395,26 +364,14 @@ func (o *AutoOrchestrator) loadSnapshot(ctx context.Context) (*orchestratorSnaps
 	if err != nil {
 		return nil, err
 	}
-	loc := o.s.inspectionLocation(ctx)
-	today := time.Now().In(loc)
-	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, loc)
-	monthStartDate := monthStart.Format("2006-01-02")
-	todayDate := today.Format("2006-01-02")
-	earliest := earliestTrafficPeriodStart(plans, loc, today)
-	if earliest == "" || monthStartDate < earliest {
-		earliest = monthStartDate
-	}
-	var daily map[int64]map[string]store.NetworkUsageTotals
-	loaded, derr := o.s.st.NetworkUsageDailyRange(ctx, earliest, todayDate)
-	if derr != nil {
-		log.Printf("auto_orchestrator: load network usage: %v", derr)
-	} else {
-		daily = loaded
+	usages, err := o.s.currentTrafficUsages(ctx, plans)
+	if err != nil {
+		return nil, err
 	}
 	quotaExhausted := make(map[int64]bool)
 	trafficUsed := make(map[int64]int64)
 	trafficQuota := make(map[int64]int64)
-	usages := computeTrafficUsageBatch(plans, daily, loc, today)
+
 	for srvID, plan := range plans {
 		result, ok := usages[srvID]
 		if !ok || result.err != nil {
@@ -428,23 +385,6 @@ func (o *AutoOrchestrator) loadSnapshot(ctx context.Context) (*orchestratorSnaps
 				quotaExhausted[srvID] = true
 			}
 		}
-	}
-	// 未配置流量计划的服务器：流量负载触发器的 GB/TB 绝对阈值默认按自然月 1 日起算、
-	// bidirectional（上行 + 下行）累计主机网卡流量，与计费周期口径保持直观一致。
-	for i := range servers {
-		srvID := servers[i].ID
-		if _, hasPlan := plans[srvID]; hasPlan {
-			continue
-		}
-		var txBytes, rxBytes int64
-		for usageDate, totals := range daily[srvID] {
-			if usageDate < monthStartDate || usageDate > todayDate {
-				continue
-			}
-			txBytes += totals.TX
-			rxBytes += totals.RX
-		}
-		trafficUsed[srvID] = txBytes + rxBytes
 	}
 	return &orchestratorSnapshot{
 		servers:        srvMap,

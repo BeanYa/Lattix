@@ -676,7 +676,7 @@ function OrchestrationTriggerCard({
   const drag = useWorldDrag(node, toWorld, onMove)
   const label = triggerLabel(node)
   const isRecovery = node.subject === 'root'
-  const stopEditorKeys = (event: React.KeyboardEvent<HTMLInputElement>) => {
+  const stopEditorKeys = (event: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>) => {
     if (event.key === 'Enter' || event.key === 'Escape') {
       event.stopPropagation()
       event.currentTarget.blur()
@@ -734,6 +734,7 @@ function OrchestrationTriggerCard({
             disabled={structureLocked}
             aria-label={`${label}超时单位`}
             onChange={(event) => onTimeoutUnit(event.target.value as TriggerTimeoutUnit)}
+            onKeyDown={stopEditorKeys}
           >
             {TIMEOUT_UNIT_OPTIONS.map((item) => (
               <option key={item.value} value={item.value}>
@@ -764,6 +765,7 @@ function OrchestrationTriggerCard({
               disabled={structureLocked}
               aria-label={`${label}阈值单位`}
               onChange={(event) => onThresholdUnit(event.target.value as TrafficThresholdUnit)}
+              onKeyDown={stopEditorKeys}
             >
               {TRAFFIC_UNIT_OPTIONS.map((item) => (
                 <option key={item.value} value={item.value}>

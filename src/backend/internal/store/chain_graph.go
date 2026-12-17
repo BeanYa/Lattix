@@ -54,6 +54,36 @@ func (c TriggerConfig) IsEmpty() bool {
 	return c.TimeoutValue == nil && c.TimeoutUnit == "" && c.ThresholdValue == nil && c.ThresholdUnit == ""
 }
 
+// UnmarshalJSON 按 OpenAPI 的 additionalProperties: false 精确匹配字段名。
+// 直接解码到结构体时，即使启用 DisallowUnknownFields 仍会忽略大小写。
+func (c *TriggerConfig) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var decoded TriggerConfig
+	for name, raw := range fields {
+		var dst any
+		switch name {
+		case "timeout_value":
+			dst = &decoded.TimeoutValue
+		case "timeout_unit":
+			dst = &decoded.TimeoutUnit
+		case "threshold_value":
+			dst = &decoded.ThresholdValue
+		case "threshold_unit":
+			dst = &decoded.ThresholdUnit
+		default:
+			return fmt.Errorf("unknown trigger config field %q", name)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			return fmt.Errorf("trigger config %s: %w", name, err)
+		}
+	}
+	*c = decoded
+	return nil
+}
+
 func decodeTriggerConfig(raw string, dst *TriggerConfig) error {
 	*dst = TriggerConfig{}
 	if raw == "" || raw == "{}" {

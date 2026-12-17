@@ -40,15 +40,17 @@ func (m *chainWorkerManager) Start(ctx context.Context) {
 	m.mu.Unlock()
 }
 
-// Ensure 只为有编排图的链创建 worker；图被删空时停止并回收。
+// Ensure 仅在首次创建 worker 时查询编排图。删图/删链时由 Stop 回收。
 func (m *chainWorkerManager) Ensure(chainID int64) bool {
+	if m.State(chainID) != workerStopped {
+		return true
+	}
 	graphs, err := m.o.s.st.ChainHopGraphs(context.Background(), chainID)
 	if err != nil || len(graphs) == 0 {
-		m.Stop(chainID)
 		return false
 	}
 	m.mu.Lock()
-	if _, ok := m.workers[chainID]; ok {
+	if w := m.workers[chainID]; w != nil && w.stateOf() != workerStopped {
 		m.mu.Unlock()
 		return true
 	}
@@ -59,11 +61,17 @@ func (m *chainWorkerManager) Ensure(chainID int64) bool {
 	}
 	worker := &chainWorker{chainID: chainID, o: m.o, wakeCh: make(chan struct{}, 1), state: workerIdle}
 	m.workers[chainID] = worker
-	m.mu.Unlock()
 	m.wg.Add(1)
+	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
 		worker.run(ctx)
+		// 自行停机时只回收本实例，避免误删并发 Ensure 创建的替代 worker。
+		m.mu.Lock()
+		if m.workers[chainID] == worker {
+			delete(m.workers, chainID)
+		}
+		m.mu.Unlock()
 	}()
 	return true
 }
@@ -103,6 +111,7 @@ func (m *chainWorkerManager) Stop(chainID int64) {
 	m.mu.Unlock()
 	if w != nil {
 		w.setState(workerStopped)
+		w.wake()
 	}
 }
 
@@ -197,6 +206,9 @@ func (w *chainWorker) run(ctx context.Context) {
 		case <-w.wakeCh:
 		}
 		w.step(ctx)
+		if w.stateOf() == workerStopped {
+			return
+		}
 	}
 }
 

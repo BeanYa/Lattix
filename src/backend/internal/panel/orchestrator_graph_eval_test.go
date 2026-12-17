@@ -2,7 +2,9 @@ package panel
 
 import (
 	"context"
+	"database/sql"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -296,6 +298,148 @@ func TestGraphOrchestratorAgentOfflineUpdateExemption(t *testing.T) {
 	}
 }
 
+func TestGraphOrchestratorTrafficLoadUsesCreateServerWithPlansDefaultPlan(t *testing.T) {
+	srv, st, _, chainID, a1, a2, _, _ := setupAutoTestChain(t)
+	ctx := context.Background()
+	// 通过真实的面板创建路径：默认计划 quota_bytes=NULL / outbound / 月周期。
+	plan, ok, err := st.ServerTrafficPlanByServerID(ctx, a1)
+	if err != nil || !ok || plan.QuotaBytes != nil || plan.AccountingMode != "outbound" {
+		t.Fatalf("default production plan = %+v ok=%v err=%v", plan, ok, err)
+	}
+	seedServerNetworkUsage(t, st, a1, 512<<20, 2<<30) // tx 0.5GiB, rx 2GiB
+	srvObj, err := st.ServerByID(ctx, a1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dto, err := srv.toServerDTOWithPlans(ctx, *srvObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.TrafficPlan.PeriodStartedOn != plan.ResetAnchorOn || dto.TrafficPlan.AccountingMode != "outbound" || dto.TrafficPlan.UsedBytes != 512<<20 {
+		t.Fatalf("server card traffic plan = %+v, want outbound used=0.5GiB", dto.TrafficPlan)
+	}
+	setThreshold := func(value float64, unit string) {
+		t.Helper()
+		_, err := st.ReplaceChainHopGraph(ctx, chainID, 0, []store.ChainHopGraphNode{
+			{Kind: store.HopGraphKindServer, ServerID: a1, IsRoot: true},
+			gtc(store.TriggerSubjectSelf, store.TriggerActionTrafficLoad, 0, store.TriggerConfig{
+				ThresholdValue: floatPtr(value), ThresholdUnit: unit,
+			}),
+			{Kind: store.HopGraphKindServer, ServerID: a2},
+		}, []store.ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 1, ToNode: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 按计划 outbound 口径 used=0.5GiB：低于 1GB 不切换（若错误按 bidirectional=2.5GiB 会误切）。
+	setThreshold(1, store.TrafficThresholdUnitGB)
+	if err := srv.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
+		t.Fatal(err)
+	}
+	if hops, _ := st.ChainHops(ctx, chainID); hops[0].ServerID != a1 {
+		t.Fatalf("outbound 0.5GiB below 1GB plan threshold should not switch, got %+v", hops)
+	}
+	// 默认计划 quota_bytes 为 NULL：percent 阈值不触发。
+	setThreshold(1, store.TrafficThresholdUnitPercent)
+	if err := srv.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
+		t.Fatal(err)
+	}
+	if hops, _ := st.ChainHops(ctx, chainID); hops[0].ServerID != a1 {
+		t.Fatalf("percent without quota_bytes must not trigger, got %+v", hops)
+	}
+	// 0.5GiB >= 0.4GB，按 outbound 计划口径切换。
+	setThreshold(0.4, store.TrafficThresholdUnitGB)
+	if err := srv.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
+		t.Fatal(err)
+	}
+	if hops, _ := st.ChainHops(ctx, chainID); hops[0].ServerID != a2 {
+		t.Fatalf("outbound 0.5GiB over 0.4GB plan threshold should switch, got %+v", hops)
+	}
+}
+
+func TestGraphOrchestratorTrafficLoadAfterRestartBackfillUsesDefaultPlan(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart-backfill.db")
+	srv, st, req, chainID, a1, a2, _, _ := setupAutoTestChainAt(t, false, path)
+	ctx := context.Background()
+	seedServerNetworkUsage(t, st, a1, 512<<20, 2<<30) // tx 0.5GiB, rx 2GiB
+	_, err := st.ReplaceChainHopGraph(ctx, chainID, 0, []store.ChainHopGraphNode{
+		{Kind: store.HopGraphKindServer, ServerID: a1, IsRoot: true},
+		gtc(store.TriggerSubjectSelf, store.TriggerActionTrafficLoad, 0, store.TriggerConfig{
+			ThresholdValue: floatPtr(1), ThresholdUnit: store.TrafficThresholdUnitGB,
+		}),
+		{Kind: store.HopGraphKindServer, ServerID: a2},
+	}, []store.ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 1, ToNode: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 低层 CreateServer 也应立即有默认计划，不能等重启才按出站流量判断。
+	before, err := srv.Orchestrator().loadSnapshot(ctx)
+	if err != nil || before.trafficUsed[a1] != 512<<20 {
+		t.Fatalf("before restart: snapshot=%+v err=%v", before, err)
+	}
+	if err := srv.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
+		t.Fatal(err)
+	}
+	if hops, err := st.ChainHops(ctx, chainID); err != nil || len(hops) == 0 || hops[0].ServerID != a1 {
+		t.Fatalf("unexpected switch before restart: %+v, %v", hops, err)
+	}
+	// 模拟旧库缺计划记录，强制重启时实际执行回填。
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 回填日之前的出站流量即使超过阈值，也不属于本期。
+	if _, err := db.Exec(`INSERT INTO server_network_usage_daily (server_id, usage_date, tx_bytes, rx_bytes)
+  VALUES (?, date('now', '-1 day'), ?, 0)`, a1, 2<<30); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	result, err := db.Exec("DELETE FROM server_traffic_plans WHERE server_id = ?", a1)
+	if closeErr := db.Close(); closeErr != nil || err != nil {
+		t.Fatalf("remove plan: %v, close: %v", err, closeErr)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("deleted %d plans, want 1: %v", n, err)
+	}
+	st2, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	plan, ok, err := st2.ServerTrafficPlanByServerID(ctx, a1)
+	if err != nil || !ok || plan.QuotaBytes != nil || plan.AccountingMode != "outbound" {
+		t.Fatalf("restart backfilled default plan = %+v ok=%v err=%v", plan, ok, err)
+	}
+	srv2, err := New(st2, req, Config{AdminUser: "admin", AdminPass: "test-password-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvObj, err := st2.ServerByID(ctx, a1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dto, err := srv2.toServerDTOWithPlans(ctx, *srvObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.TrafficPlan.PeriodStartedOn != plan.ResetAnchorOn || dto.TrafficPlan.AccountingMode != "outbound" || dto.TrafficPlan.UsedBytes != 512<<20 {
+		t.Fatalf("server card after restart = %+v, want outbound used=0.5GiB", dto.TrafficPlan)
+	}
+	after, err := srv2.Orchestrator().loadSnapshot(ctx)
+	if err != nil || after.trafficUsed[a1] != dto.TrafficPlan.UsedBytes {
+		t.Fatalf("after restart: snapshot=%+v err=%v", after, err)
+	}
+	if err := srv2.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
+		t.Fatal(err)
+	}
+	if hops, _ := st2.ChainHops(ctx, chainID); hops[0].ServerID != a1 {
+		t.Fatalf("restart backfill should use outbound 0.5GiB (below 1GB) and not switch, got %+v", hops)
+	}
+}
+
 func TestGraphOrchestratorTrafficLoadPercentThreshold(t *testing.T) {
 	srv, st, _, chainID, a1, a2, _, _ := setupAutoTestChain(t)
 	ctx := context.Background()
@@ -340,40 +484,7 @@ func TestGraphOrchestratorTrafficLoadPercentThreshold(t *testing.T) {
 	}
 }
 
-func TestGraphOrchestratorTrafficLoadAbsoluteAndFallback(t *testing.T) {
-	t.Run("GB without plan uses natural-month bidirectional", func(t *testing.T) {
-		srv, st, _, chainID, a1, a2, _, _ := setupAutoTestChain(t)
-		ctx := context.Background()
-		seedServerNetworkUsage(t, st, a1, 1<<30, 512<<20) // tx 1GiB + rx 0.5GiB = 1.5GiB
-		setThreshold := func(value float64, unit string) {
-			t.Helper()
-			_, err := st.ReplaceChainHopGraph(ctx, chainID, 0, []store.ChainHopGraphNode{
-				{Kind: store.HopGraphKindServer, ServerID: a1, IsRoot: true},
-				gtc(store.TriggerSubjectSelf, store.TriggerActionTrafficLoad, 0, store.TriggerConfig{
-					ThresholdValue: floatPtr(value), ThresholdUnit: unit,
-				}),
-				{Kind: store.HopGraphKindServer, ServerID: a2},
-			}, []store.ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 1, ToNode: 2}})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		setThreshold(2, store.TrafficThresholdUnitGB)
-		if err := srv.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
-			t.Fatal(err)
-		}
-		if hops, _ := st.ChainHops(ctx, chainID); hops[0].ServerID != a1 {
-			t.Fatalf("1.5GiB below 2GB should not switch, got %+v", hops)
-		}
-		setThreshold(1, store.TrafficThresholdUnitGB)
-		if err := srv.Orchestrator().EvaluateChain(ctx, chainID); err != nil {
-			t.Fatal(err)
-		}
-		if hops, _ := st.ChainHops(ctx, chainID); hops[0].ServerID != a2 {
-			t.Fatalf("1.5GiB over 1GB should switch, got %+v", hops)
-		}
-	})
-
+func TestGraphOrchestratorTrafficLoadAbsolute(t *testing.T) {
 	t.Run("TB threshold", func(t *testing.T) {
 		srv, st, _, chainID, a1, a2, _, _ := setupAutoTestChain(t)
 		ctx := context.Background()
@@ -583,7 +694,7 @@ func TestGraphOrchestratorPriorityArbitration(t *testing.T) {
 	})
 }
 
-func TestOnTelemetryMetricsEmitsForNoPlanServer(t *testing.T) {
+func TestOnTelemetryMetricsEmitsForUnlimitedServer(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -591,7 +702,7 @@ func TestOnTelemetryMetricsEmitsForNoPlanServer(t *testing.T) {
 	}
 	defer st.Close()
 	serverID, err := st.CreateServer(ctx, store.ServerDraft{
-		Alias: "no-plan", Address: "no-plan.example.com", BootstrapToken: "no-plan-token",
+		Alias: "unlimited", Address: "unlimited.example.com", BootstrapToken: "unlimited-token",
 		MachineType: store.MachineTypeDirect, CountryCode: "US",
 	})
 	if err != nil {
@@ -606,7 +717,7 @@ func TestOnTelemetryMetricsEmitsForNoPlanServer(t *testing.T) {
 			t.Fatalf("event = %+v", ev)
 		}
 	default:
-		t.Fatal("no-plan telemetry should still emit wake event for GB/TB triggers")
+		t.Fatal("unlimited telemetry should still emit wake event for GB/TB triggers")
 	}
 }
 
