@@ -7,7 +7,6 @@ import {
   ArrowUpIcon,
   DatabaseIcon,
   GaugeIcon,
-  ServerIcon,
   UsersIcon,
   WaypointsIcon,
 } from 'lucide-react'
@@ -25,7 +24,13 @@ import { buildTrafficBarOption } from '@/pages/runtime/traffic-chart'
 import { useTrafficStats, type TrafficStatGranularity } from '@/pages/runtime/use-traffic-stats'
 
 import './agents-stats.css'
+import './cluster-load.css'
 import { quotaCardViews, type QuotaCardView } from './agents-quota'
+import { buildClusterLoad, type ClusterLoadOverview } from './cluster-load'
+import { ClusterLoadPanel } from './ClusterLoadPanel'
+import { RuntimeModuleHead } from './RuntimeModuleHead'
+import { buildTopServersView } from './top-servers'
+import { TopServersPanel } from './TopServersPanel'
 
 const GRANULARITY_ORDER: TrafficStatGranularity[] = ['5m', '15m', '1h', 'day', 'month']
 
@@ -109,31 +114,6 @@ function QuotaCard({ icon, label, view }: { icon: ReactNode; label: string; view
   )
 }
 
-function ModuleHead({
-  tab,
-  title,
-  id,
-  meta,
-  children,
-}: {
-  tab: string
-  title: string
-  id?: string
-  meta?: ReactNode
-  children?: ReactNode
-}) {
-  return (
-    <header className="rt-mod-head">
-      <span className="rt-tab">{tab}</span>
-      <h2 className="rt-mod-title" id={id}>
-        {title}
-      </h2>
-      {meta ? <span className="rt-mod-meta">{meta}</span> : null}
-      {children ? <div className="rt-head-actions">{children}</div> : null}
-    </header>
-  )
-}
-
 function TopList({
   title,
   icon,
@@ -149,7 +129,7 @@ function TopList({
 }) {
   return (
     <section className="rt-mod rt-top" aria-label={title}>
-      <ModuleHead tab="TOP" title={title} meta="BY VOLUME" />
+      <RuntimeModuleHead tab="TOP" title={title} meta="BY VOLUME" />
       <div className="rt-top-list">
         {items.length === 0 ? (
           <p className="rt-top-empty">暂无数据</p>
@@ -185,14 +165,17 @@ function TopList({
 /**
  * AgentsStatsTab 为「被控统计」Tab 的页面组装（纯展示层，数据全来自 hook）：
  * 概览六格（今日/本月 ↑↓、今日与本月环比、在线 Agent、今日错误→运营日志）→
- * 粒度 Tabs + 全网流量堆叠柱图 → Top 服务器 / Top 用户 双列（行点击开下钻弹窗）→ 口径页脚。
+ * 集群连接负载（综合指数/热点/节点分布）→ 服务器流量额度 →
+ * 粒度 Tabs + 全网流量堆叠柱图 → Top 服务器（图形化）→ Top 用户（行点击开下钻弹窗）→ 口径页脚。
  * onError 以 useCallback 固定引用，避免 useTrafficStats/useTrafficStatsDialog 因回调变化重拉。
  */
 export default function AgentsStatsTab() {
   const [error, setError] = useState('')
   const onError = useCallback((message: string) => setError(message), [])
 
-  const { overview, points, granularity, setGranularity, errors } = useTrafficStats({ onError })
+  const { overview, servers, points, granularity, setGranularity, errors } = useTrafficStats({
+    onError,
+  })
   const dialogController = useTrafficStatsDialog({ onError })
 
   // overview 引用在每次轮询成功后替换，用它清除上一轮的错误提示。
@@ -210,6 +193,25 @@ export default function AgentsStatsTab() {
   const chartOption = useMemo(
     () => buildTrafficBarOption(points, granularity, chartColors),
     [points, granularity, chartColors],
+  )
+
+  // 集群连接负载与图形化 Top 服务器：全部基于同一轮 overview/servers/points 数据派生，
+  // 仅在前端计算，不触发额外请求（servers 已并入 useTrafficStats 的 60s 轮询）。
+  // 后端 overview 在基础契约外附加了 online_connections / online_connections_by_server
+  // 只读字段，这里以扩展类型读取（字段可缺省，旧后端仍可正常渲染）。
+  const loadOverview: ClusterLoadOverview | null = overview
+  const clusterLoad = useMemo(
+    () => buildClusterLoad({ overview: loadOverview, points, granularity, servers }),
+    [loadOverview, points, granularity, servers],
+  )
+  const topServers = useMemo(
+    () =>
+      buildTopServersView(
+        loadOverview?.top_servers,
+        servers,
+        loadOverview?.online_connections_by_server,
+      ),
+    [loadOverview, servers],
   )
 
   if (overview === null) {
@@ -249,7 +251,7 @@ export default function AgentsStatsTab() {
 
       {/* 概览六格 */}
       <section className="rt-mod" aria-label="流量概览">
-        <ModuleHead tab="TRAFFIC" title="流量概览" meta="全网口径" />
+        <RuntimeModuleHead tab="TRAFFIC" title="流量概览" meta="全网口径" />
         <div className="rt-stat-grid">
           <VolumeCard label="今日流量" volume={overview.today} />
           <VolumeCard label="本月流量" volume={overview.month} />
@@ -279,9 +281,21 @@ export default function AgentsStatsTab() {
         </div>
       </section>
 
+      {/* 集群连接负载：综合指数 + 节点连接/流量分布 + 热点倾斜提示 */}
+      <ClusterLoadPanel
+        view={clusterLoad}
+        onOpenNode={(node) =>
+          dialogController.open({
+            kind: 'server',
+            serverId: node.serverId,
+            serverName: node.label,
+          })
+        }
+      />
+
       {/* 被控服务器流量额度：上限加总 / 当前可用 / 已用 */}
       <section className="rt-mod" aria-label="服务器流量额度">
-        <ModuleHead tab="QUOTA" title="服务器流量额度" meta="被控服务器口径" />
+        <RuntimeModuleHead tab="QUOTA" title="服务器流量额度" meta="被控服务器口径" />
         <div className="rt-quota-grid">
           <QuotaCard icon={<DatabaseIcon />} label="总可用流量" view={quotaCards.total} />
           <QuotaCard icon={<GaugeIcon />} label="当前可用流量" view={quotaCards.current} />
@@ -294,7 +308,7 @@ export default function AgentsStatsTab() {
 
       {/* 粒度 + 全网趋势 */}
       <section className="rt-mod" aria-labelledby="agents-stats-chart-heading">
-        <ModuleHead
+        <RuntimeModuleHead
           tab="FLEET"
           title="全网流量趋势"
           id="agents-stats-chart-heading"
@@ -312,7 +326,7 @@ export default function AgentsStatsTab() {
               ))}
             </TabsList>
           </Tabs>
-        </ModuleHead>
+        </RuntimeModuleHead>
         <div className="rt-chart-body">
           {points.length === 0 ? (
             <p className="rt-chart-empty">暂无流量记录</p>
@@ -322,35 +336,32 @@ export default function AgentsStatsTab() {
         </div>
       </section>
 
-      {/* Top 双列（行点击开下钻弹窗） */}
-      <div className="rt-top-grid">
-        <TopList
-          title="Top 服务器"
-          icon={<ServerIcon />}
-          items={overview.top_servers}
-          fallbackLabel={(item) => `服务器 #${item.server_id}`}
-          onOpen={(item) =>
-            dialogController.open({
-              kind: 'server',
-              serverId: item.server_id,
-              serverName: item.label || undefined,
-            })
-          }
-        />
-        <TopList
-          title="Top 用户"
-          icon={<UsersIcon />}
-          items={overview.top_users}
-          fallbackLabel={(item) => `用户 ${item.user_uuid.slice(0, 8)}`}
-          onOpen={(item) =>
-            dialogController.open({
-              kind: 'user',
-              userUuid: item.user_uuid,
-              userName: item.label || undefined,
-            })
-          }
-        />
-      </div>
+      {/* Top 服务器：图形化（上下行堆叠比例条 + 占比环图；行点击开下钻弹窗） */}
+      <TopServersPanel
+        view={topServers}
+        onOpenServer={(row) =>
+          dialogController.open({
+            kind: 'server',
+            serverId: row.serverId,
+            serverName: row.label || undefined,
+          })
+        }
+      />
+
+      {/* Top 用户（保持数字列表，行点击开下钻弹窗） */}
+      <TopList
+        title="Top 用户"
+        icon={<UsersIcon />}
+        items={overview.top_users}
+        fallbackLabel={(item) => `用户 ${item.user_uuid.slice(0, 8)}`}
+        onOpen={(item) =>
+          dialogController.open({
+            kind: 'user',
+            userUuid: item.user_uuid,
+            userName: item.label || undefined,
+          })
+        }
+      />
 
       <p className="rt-note">全网为用户端到端口径；单服务器为实体口径，两者含链路时不相等</p>
     </>

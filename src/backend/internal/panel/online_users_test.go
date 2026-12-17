@@ -339,6 +339,63 @@ func TestOnlineUsersTrackerNormalizesIPs(t *testing.T) {
 	}
 }
 
+func TestOnlineUsersTrackerConnectionSummaryPerServerAndDedupTotal(t *testing.T) {
+	var tracker OnlineUsersTracker
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "u1", IPs: []string{"1.1.1.1", "1.1.1.2"}},
+		{User: "u2", IPs: []string{"3.3.3.3"}},
+	}, now)
+	tracker.ApplySnapshot(2, []shared.OnlineUserStat{
+		{User: "u1", IPs: []string{"1.1.1.2", "2.2.2.2"}},
+	}, now)
+	summary := tracker.ConnectionSummary(now)
+	if summary.Total != 4 {
+		t.Fatalf("ConnectionSummary.Total = %d, want 4 (u1 dedup 1.1.1.2 across servers + u2)", summary.Total)
+	}
+	if summary.ByServer[1] != 3 {
+		t.Fatalf("ByServer[1] = %d, want 3", summary.ByServer[1])
+	}
+	if summary.ByServer[2] != 2 {
+		t.Fatalf("ByServer[2] = %d, want 2", summary.ByServer[2])
+	}
+	if _, ok := summary.ByServer[9]; ok {
+		t.Fatal("ByServer must omit servers without connections")
+	}
+}
+
+func TestOnlineUsersTrackerConnectionSummaryExcludesStaleAndEmptySnapshots(t *testing.T) {
+	var tracker OnlineUsersTracker
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "u1", IPs: []string{"1.1.1.1"}},
+	}, now.Add(-2*FreshnessWindow))
+	tracker.ApplySnapshot(2, []shared.OnlineUserStat{
+		{User: "u2", IPs: []string{"2.2.2.2"}},
+	}, now)
+	tracker.ApplySnapshot(3, []shared.OnlineUserStat{
+		{User: "u3", IPs: nil}, // telemetry 成功空 IP 列表：不产生连接
+	}, now)
+	summary := tracker.ConnectionSummary(now)
+	if summary.Total != 1 || len(summary.ByServer) != 1 || summary.ByServer[2] != 1 {
+		t.Fatalf("ConnectionSummary = %+v, want only fresh server 2 with 1 connection", summary)
+	}
+}
+
+func TestOnlineUsersTrackerConnectionSummaryEmptyAndNil(t *testing.T) {
+	now := testOnlineNow()
+	var nilTracker *OnlineUsersTracker
+	empty := nilTracker.ConnectionSummary(now)
+	if empty.Total != 0 || empty.ByServer == nil || len(empty.ByServer) != 0 {
+		t.Fatalf("nil tracker summary = %+v, want zero total and non-nil empty map", empty)
+	}
+	var tracker OnlineUsersTracker
+	got := tracker.ConnectionSummary(now)
+	if got.Total != 0 || got.ByServer == nil || len(got.ByServer) != 0 {
+		t.Fatalf("empty tracker summary = %+v, want zero total and non-nil empty map", got)
+	}
+}
+
 func TestServerRelayFilterMatchesServerAddresses(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")

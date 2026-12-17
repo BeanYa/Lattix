@@ -3,7 +3,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, errorMessage } from '@/lib/api'
 import { useContentState } from '@/lib/use-content-state'
 import { usePolling } from '@/lib/use-polling'
-import type { TrafficStatGranularity, TrafficStatPoint, TrafficStatsOverview } from '@/lib/types'
+import type {
+  Server,
+  TrafficStatGranularity,
+  TrafficStatPoint,
+  TrafficStatsOverview,
+} from '@/lib/types'
 
 // 粒度类型复用全局契约（预检裁定：不在本模块本地重定义）。
 export type { TrafficStatGranularity }
@@ -29,6 +34,8 @@ export function trafficSeriesWindow(
 
 export interface TrafficStatsController {
   overview: TrafficStatsOverview | null
+  /** 节点列表（同一次 60s 轮询顺带拉取，供集群连接负载/节点分布复用，不另起轮询）。 */
+  servers: Server[]
   points: TrafficStatPoint[]
   granularity: TrafficStatGranularity
   loading: boolean
@@ -38,8 +45,10 @@ export interface TrafficStatsController {
 
 /**
  * useTrafficStats 为流量统计页控制器：
- * overview+errors 由 usePolling 60s 轮询（挂载全量一次，随后静默刷新）；
+ * overview+errors+servers 由 usePolling 60s 轮询（挂载全量一次，随后静默刷新）；
  * series 随 granularity 变化由独立 useEffect 立即重拉，与轮询互不重启。
+ * servers 为尽力而为的附带数据：失败时保留上一次有效值，不影响 overview/errors
+ * 的错误语义；集群负载模块会按缺失指标优雅降级。
  */
 export function useTrafficStats({
   onError,
@@ -47,6 +56,7 @@ export function useTrafficStats({
   onError: (msg: string) => void
 }): TrafficStatsController {
   const [overview, setOverview] = useContentState<TrafficStatsOverview | null>(null)
+  const [servers, setServers] = useContentState<Server[]>([])
   const [points, setPoints] = useContentState<TrafficStatPoint[]>([])
   const [granularity, setGranularityState] = useState<TrafficStatGranularity>('1h')
   const [loading, setLoading] = useState(true)
@@ -63,13 +73,17 @@ export function useTrafficStats({
           signal,
           display: silent ? ('silent' as const) : ('foreground' as const),
         }
-        const [nextOverview, nextErrors] = await Promise.all([
+        const [overviewResult, errorsResult, serversResult] = await Promise.allSettled([
           api.statsTrafficOverview(options),
           api.statsErrorsSummary(options),
+          api.servers(options),
         ])
         if (signal?.aborted || current !== request.current) return true
-        setOverview(nextOverview)
-        setErrors(nextErrors)
+        if (overviewResult.status === 'rejected') throw overviewResult.reason
+        if (errorsResult.status === 'rejected') throw errorsResult.reason
+        setOverview(overviewResult.value)
+        setErrors(errorsResult.value)
+        if (serversResult.status === 'fulfilled') setServers(serversResult.value)
         return true
       } catch (err) {
         if (signal?.aborted || current !== request.current) return true
@@ -79,7 +93,7 @@ export function useTrafficStats({
         if (!signal?.aborted && current === request.current) setLoading(false)
       }
     },
-    [onError, setOverview, setErrors],
+    [onError, setOverview, setErrors, setServers],
   )
 
   usePolling(load, request, 60000)
@@ -103,5 +117,5 @@ export function useTrafficStats({
 
   const setGranularity = (g: TrafficStatGranularity) => setGranularityState(g)
 
-  return { overview, points, granularity, loading, setGranularity, errors }
+  return { overview, servers, points, granularity, loading, setGranularity, errors }
 }

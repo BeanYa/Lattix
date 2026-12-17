@@ -28,10 +28,25 @@ const h = vi.hoisted(() => {
     { ts: 1, up: 10, down: 20 },
     { ts: 2, up: 30, down: 40 },
   ]
+  const servers = [
+    {
+      id: 1,
+      alias: 'edge-a',
+      connection_state: 'online',
+      traffic_plan: { quota_bytes: 100, used_bytes: 40 },
+    },
+    {
+      id: 2,
+      alias: 'edge-b',
+      connection_state: 'offline',
+      traffic_plan: { quota_bytes: null, used_bytes: 10 },
+    },
+  ]
   return {
     states,
     overview,
     points,
+    serverList: servers,
     beginRender: () => {
       stateCursor = 0
       refCursor = 0
@@ -98,6 +113,7 @@ const h = vi.hoisted(() => {
       }) => points,
     ),
     statsErrorsSummary: vi.fn(async () => ({ today_error_count: 3 })),
+    servers: vi.fn(async () => servers),
   }
 })
 
@@ -113,6 +129,7 @@ vi.mock('@/lib/api', () => ({
     statsTrafficOverview: h.statsTrafficOverview,
     statsTrafficSeries: h.statsTrafficSeries,
     statsErrorsSummary: h.statsErrorsSummary,
+    servers: h.servers,
   },
   errorMessage: (err: unknown) => String(err),
 }))
@@ -132,6 +149,7 @@ function setup(onError: (msg: string) => void = () => {}) {
   h.statsTrafficOverview.mockClear()
   h.statsTrafficSeries.mockClear()
   h.statsErrorsSummary.mockClear()
+  h.servers.mockClear()
   let controller!: Controller
   const render = () => {
     h.beginRender()
@@ -179,15 +197,17 @@ describe('trafficSeriesWindow', () => {
 })
 
 describe('useTrafficStats', () => {
-  it('初始加载：overview+errors 各一次；series 取 fleet/1h 与 24h 窗口并落地状态', async () => {
+  it('初始加载：overview+errors+servers 各一次；series 取 fleet/1h 与 24h 窗口并落地状态', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW)
     const t = setup()
     expect(t.controller.overview).toBeNull()
     expect(t.controller.errors).toBeNull()
+    expect(t.controller.servers).toEqual([])
     expect(t.controller.loading).toBe(true)
     await t.settle()
     expect(h.statsTrafficOverview).toHaveBeenCalledOnce()
     expect(h.statsErrorsSummary).toHaveBeenCalledOnce()
+    expect(h.servers).toHaveBeenCalledOnce()
     expect(h.statsTrafficSeries).toHaveBeenCalledOnce()
     expect(h.statsTrafficSeries.mock.calls[0][0]).toEqual({
       dim: 'fleet',
@@ -197,6 +217,7 @@ describe('useTrafficStats', () => {
     })
     expect(t.controller.overview).toEqual(h.overview)
     expect(t.controller.errors).toEqual({ today_error_count: 3 })
+    expect(t.controller.servers).toEqual(h.serverList)
     expect(t.controller.points).toEqual(h.points)
     expect(t.controller.granularity).toBe('1h')
     expect(t.controller.loading).toBe(false)
@@ -231,6 +252,7 @@ describe('useTrafficStats', () => {
     )
     h.statsTrafficOverview.mockClear()
     h.statsErrorsSummary.mockClear()
+    h.servers.mockClear()
 
     const controller = new AbortController()
     const result = await h.runPolling(true, controller.signal)
@@ -241,8 +263,24 @@ describe('useTrafficStats', () => {
     expect(h.statsErrorsSummary).toHaveBeenCalledWith(
       expect.objectContaining({ display: 'silent', signal: controller.signal }),
     )
+    expect(h.servers).toHaveBeenCalledWith(
+      expect.objectContaining({ display: 'silent', signal: controller.signal }),
+    )
     // 保持状态引用，避免未使用变量告警；后端错误计数未变化时 setErrors 跳过重渲染。
     expect(t.controller.errors).toEqual({ today_error_count: 3 })
+  })
+
+  it('servers 失败不阻断 overview/errors 落地，也不向上报错（节点指标优雅降级）', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW)
+    h.servers.mockRejectedValueOnce(new Error('server list down'))
+    const onError = vi.fn()
+    const t = setup(onError)
+    await t.settle()
+    expect(t.controller.overview).toEqual(h.overview)
+    expect(t.controller.errors).toEqual({ today_error_count: 3 })
+    expect(t.controller.servers).toEqual([])
+    expect(t.controller.loading).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
   })
 
   it('wire 契约：series 查询 from/to 为 Unix 秒（Math.floor(ms/1000)，防毫秒回归）', async () => {
