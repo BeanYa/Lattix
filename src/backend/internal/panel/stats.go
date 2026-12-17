@@ -86,18 +86,10 @@ func (s *Server) trafficQuotaSummary(ctx context.Context, servers []store.Server
 	if err != nil {
 		return summary, err
 	}
-	loc := s.inspectionLocation(ctx)
-	today := time.Now().In(loc)
-	// 一次 GROUP BY server_id/usage_date 聚合全部服务器的日用量，再按各自计费周期
-	// 在内存中过滤求和（原实现每台服务器一次 SUM 查询）。
-	var daily map[int64]map[string]store.NetworkUsageTotals
-	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
-		daily, err = s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02"))
-		if err != nil {
-			return summary, err
-		}
+	usages, err := s.currentTrafficUsages(ctx, plans)
+	if err != nil {
+		return summary, err
 	}
-	usages := computeTrafficUsageBatch(plans, daily, loc, today)
 	for _, server := range servers {
 		plan, ok := plans[server.ID]
 		if !ok {

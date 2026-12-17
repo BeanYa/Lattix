@@ -3,6 +3,7 @@ import type { Server } from '@/lib/types'
 import { CARD_H, CARD_W } from '../chain-wizard/chain-canvas'
 import {
   COL_GAP,
+  TRIGGER_CONFIG_H,
   TRIGGER_H,
   TRIGGER_W,
   addServer,
@@ -12,12 +13,20 @@ import {
   clearGraph,
   connect,
   createEditorState,
+  editorTriggerConfig,
   moveNode,
   removeEdge,
   removeNode,
   serverEligibility,
   setServerListenPort,
+  setThresholdUnit,
+  setThresholdValue,
+  setTimeoutUnit,
+  setTimeoutValue,
   toSavePayload,
+  triggerHeight,
+  triggerLabel,
+  triggerSource,
   validateGraph,
   validateGraphIssues,
 } from './orchestration-graph'
@@ -143,7 +152,7 @@ describe('orchestration editor model', () => {
     loop = addServer(loop, 9)
     loop = addTrigger(loop, { subject: 'self', action: 'ban_banned' })
     loop = addTrigger(loop, { subject: 'self', action: 'ban_suspected' })
-    loop = addTrigger(loop, { subject: 'self', action: 'segment_timeout' })
+    loop = addTrigger(loop, { subject: 'self', action: 'agent_offline' })
     const lroot = loop.nodes[0]
     const [lt1, lt2, lt3] = loop.nodes.filter((node) => node.kind === 'trigger')
     const [la, lb] = loop.nodes.filter((node) => node.kind === 'server' && !node.isRoot)
@@ -212,16 +221,16 @@ describe('orchestration editor model', () => {
     state = setServerListenPort(state, 's0', '20000')
     state = addServer(state, 8)
     state = addTrigger(state, { subject: 'self', action: 'ban_suspected' })
-    state = addTrigger(state, { subject: 'prev', action: 'segment_timeout' })
-    const [tSelf, tPrev] = state.nodes.filter((n) => n.kind === 'trigger')
+    state = addTrigger(state, { subject: 'self', action: 'agent_offline' })
+    const [tSelf, tOffline] = state.nodes.filter((n) => n.kind === 'trigger')
     const backup = state.nodes.find((n) => n.serverId === 8)!
     state = connect(state, 's0', tSelf.key)
     state = connect(state, tSelf.key, backup.key)
-    state = connect(state, backup.key, tPrev.key)
-    state = connect(state, tPrev.key, 's0')
-
-    // 禁止外部/非直连节点连 self 触发器
+    // 非直连托管节点不允许 ban 触发器，但允许 Agent 离线/流量负载触发器。
     expect(canConnect(state, backup.key, tSelf.key, { serverMap }).ok).toBe(false)
+    expect(canConnect(state, backup.key, tOffline.key, { serverMap }).ok).toBe(true)
+    state = connect(state, backup.key, tOffline.key)
+    state = connect(state, tOffline.key, 's0')
 
     const issues = validateGraphIssues(state, {
       seq: 0,
@@ -235,11 +244,12 @@ describe('orchestration editor model', () => {
       true,
     )
     expect(
-      issues.some((i) => i.message.includes('上一跳') && i.nodeKeys?.includes(tPrev.key)),
-    ).toBe(true)
-    expect(
       issues.some((i) => i.message.includes('其他跳') && i.nodeKeys?.includes(backup.key)),
     ).toBe(true)
+    // 现有 graph 中 backup 仍通过 root 的 ban 触发器作为目标；非直连只影响 ban 的所有者校验。
+    expect(
+      issues.some((i) => i.message.includes('非直连') && i.nodeKeys?.includes(tSelf.key)),
+    ).toBe(false)
 
     // 列表资格检查
     expect(serverEligibility(serverMap.get(7)!, state, { hopRole: 'entry' })).toEqual({
@@ -275,5 +285,124 @@ describe('orchestration editor model', () => {
     const after = next.edges.filter((edge) => edge.to === trigger.key)
     expect(after).toHaveLength(1)
     expect(after[0].from).toBe(spare.key)
+  })
+
+  it('Agent 离线与流量负载触发器带默认配置并保持卡片高度/载荷透传', () => {
+    let state = createEditorState({ chainId: 1, seq: 0, activeServerId: 7 })
+    state = addServer(state, 8)
+    state = addTrigger(state, { subject: 'self', action: 'agent_offline' })
+    state = addTrigger(state, { subject: 'self', action: 'traffic_load' })
+    const [offline, traffic] = state.nodes.filter((n) => n.kind === 'trigger')
+    expect(offline).toMatchObject({
+      priority: '',
+      timeoutValue: '5',
+      timeoutUnit: 'minute',
+    })
+    expect(traffic).toMatchObject({
+      priority: '',
+      thresholdValue: '80',
+      thresholdUnit: 'percent',
+    })
+    expect(triggerHeight(offline)).toBe(TRIGGER_CONFIG_H)
+    expect(triggerHeight(traffic)).toBe(TRIGGER_CONFIG_H)
+    expect(triggerHeight({ kind: 'trigger', action: 'ban_banned' })).toBe(TRIGGER_H)
+    expect(triggerLabel(offline)).toBe('Agent 离线')
+    expect(triggerSource(offline)).toBe('本机')
+    const root = state.nodes[0]
+    const backup = state.nodes.find((n) => n.serverId === 8)!
+    state = connect(state, root.key, offline.key)
+    state = connect(state, offline.key, backup.key)
+    state = connect(state, root.key, traffic.key)
+    state = connect(state, traffic.key, backup.key)
+    const payload = toSavePayload(state)
+    const triggerPayloads = payload.nodes.filter((n) => n.kind === 'trigger')
+    expect(triggerPayloads[0].config).toEqual({ timeout_value: 5, timeout_unit: 'minute' })
+    expect(triggerPayloads[1].config).toEqual({ threshold_value: 80, threshold_unit: 'percent' })
+    expect(editorTriggerConfig(offline)).toEqual({ timeout_value: 5, timeout_unit: 'minute' })
+  })
+
+  it('Agent 离线/流量负载配置校验范围与小数/单位', () => {
+    const base = () => {
+      let state = createEditorState({ chainId: 1, seq: 0, activeServerId: 7 })
+      state = addServer(state, 8)
+      state = addTrigger(state, { subject: 'self', action: 'agent_offline' })
+      state = addTrigger(state, { subject: 'self', action: 'traffic_load' })
+      const [offline, traffic] = state.nodes.filter((n) => n.kind === 'trigger')
+      const root = state.nodes[0]
+      const backup = state.nodes.find((n) => n.serverId === 8)!
+      state = connect(state, root.key, offline.key)
+      state = connect(state, offline.key, backup.key)
+      state = connect(state, root.key, traffic.key)
+      state = connect(state, traffic.key, backup.key)
+      return { state, offline, traffic, backup }
+    }
+    const { state, offline, traffic, backup } = base()
+    // 默认有效。
+    expect(validateGraph(state)).toEqual([])
+    // 9 秒低于 10 秒下限。
+    let invalid = setTimeoutUnit(setTimeoutValue(state, offline.key, '9'), offline.key, 'second')
+    expect(validateGraphIssues(invalid).some((i) => i.message.includes('10 秒到 24 小时'))).toBe(
+      true,
+    )
+    // 25 小时超过 24 小时上限。
+    invalid = setTimeoutUnit(setTimeoutValue(state, offline.key, '25'), offline.key, 'hour')
+    expect(validateGraphIssues(invalid).some((i) => i.message.includes('10 秒到 24 小时'))).toBe(
+      true,
+    )
+    // 10 秒 / 24 小时边界有效。
+    expect(validateGraph(setTimeoutValue(state, offline.key, '10'))).toEqual([])
+    expect(
+      validateGraph(setTimeoutUnit(setTimeoutValue(state, offline.key, '24'), offline.key, 'hour')),
+    ).toEqual([])
+    // 流量百分比超过 100 拒绝；小数 GB/TB 允许；上限 1000000 拒绝。
+    expect(
+      validateGraphIssues(setThresholdValue(state, traffic.key, '100.1')).some((i) =>
+        i.message.includes('(0, 100]'),
+      ),
+    ).toBe(true)
+    expect(
+      validateGraph(
+        setThresholdValue(setThresholdUnit(state, traffic.key, 'GB'), traffic.key, '0.5'),
+      ),
+    ).toEqual([])
+    expect(
+      validateGraph(
+        setThresholdValue(setThresholdUnit(state, traffic.key, 'TB'), traffic.key, '1.5'),
+      ),
+    ).toEqual([])
+    expect(
+      validateGraphIssues(
+        setThresholdValue(setThresholdUnit(state, traffic.key, 'TB'), traffic.key, '1000000.1'),
+      ).some((i) => i.message.includes('(0, 1000000]')),
+    ).toBe(true)
+    // 非法空值/负数。
+    expect(validateGraphIssues(setTimeoutValue(state, offline.key, '')).length).toBeGreaterThan(0)
+    expect(validateGraphIssues(setThresholdValue(state, traffic.key, '-1')).length).toBeGreaterThan(
+      0,
+    )
+    // 外部直链节点不允许连接 self 触发器。
+    const externals = new Map<number, Server>([
+      [7, makeServer({ id: 7 })],
+      [8, makeServer({ id: 8, alias: 'External', kind: 'external' })],
+    ])
+    expect(canConnect(state, backup.key, offline.key, { serverMap: externals }).ok).toBe(false)
+  })
+
+  it('外部直链节点拒绝连接离线和流量触发器', () => {
+    const serverMap = new Map<number, Server>([
+      [7, makeServer({ id: 7 })],
+      [8, makeServer({ id: 8, alias: 'External', kind: 'external' })],
+    ])
+    let state = createEditorState({ chainId: 1, seq: 0, activeServerId: 7 })
+    state = addServer(state, 8)
+    state = addTrigger(state, { subject: 'self', action: 'agent_offline' })
+    state = addTrigger(state, { subject: 'self', action: 'traffic_load' })
+    const [offline, traffic] = state.nodes.filter((n) => n.kind === 'trigger')
+    const external = state.nodes.find((n) => n.serverId === 8)!
+    expect(canConnect(state, external.key, offline.key, { serverMap })).toEqual({
+      ok: false,
+      reason: '外部直链节点没有 Agent 与主机流量统计',
+    })
+    expect(canConnect(state, external.key, traffic.key, { serverMap }).ok).toBe(false)
   })
 })

@@ -2,16 +2,16 @@ import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
   BanIcon,
   CheckCircle2Icon,
   EraserIcon,
+  GaugeIcon,
   PlusIcon,
   RotateCcwIcon,
   SearchIcon,
   ShieldAlertIcon,
   TriangleAlertIcon,
+  WifiOffIcon,
 } from 'lucide-react'
 import type { CatalogProbeRow, Chain, ChainHop, Server } from '@/lib/types'
 import { api } from '@/lib/api'
@@ -26,9 +26,9 @@ import { Input } from '@/components/ui/input'
 import { CARD_H, CARD_W, isExternalServer } from '../chain-wizard/chain-canvas'
 import { ServerProbeMini } from '../chain-wizard/ServerProbeMini'
 import { externalExitSummary } from '../external-exit'
+import type { TrafficThresholdUnit, TriggerTimeoutUnit } from '@/lib/types'
 import {
   TRIGGERS,
-  TRIGGER_H,
   TRIGGER_W,
   addServer,
   addTrigger,
@@ -38,12 +38,17 @@ import {
   connect,
   createEditorState,
   moveNode,
+  nodeSize,
   removeEdge,
   removeNode,
   serverEligibility,
   setPriority,
   setServerAddress,
   setServerListenPort,
+  setThresholdUnit,
+  setThresholdValue,
+  setTimeoutUnit,
+  setTimeoutValue,
   toSavePayload,
   triggerSource,
   validateGraphIssues,
@@ -77,6 +82,10 @@ function stateFingerprint(state: EditorState): string {
       subject: node.subject ?? '',
       action: node.action ?? '',
       priority: Number(node.priority) || 0,
+      timeoutValue: node.timeoutValue ?? '',
+      timeoutUnit: node.timeoutUnit ?? '',
+      thresholdValue: node.thresholdValue ?? '',
+      thresholdUnit: node.thresholdUnit ?? '',
       isRoot: Boolean(node.isRoot),
     })),
     edges: state.edges,
@@ -90,6 +99,8 @@ function triggerTone(
   if (subject === 'root') return 'ok'
   if (action === 'ban_suspected') return 'warn'
   if (action === 'ban_banned') return 'danger'
+  if (action === 'agent_offline') return 'warn'
+  if (action === 'traffic_load') return 'danger'
   return 'signal'
 }
 
@@ -101,9 +112,9 @@ function PaletteTriggerIcon({
   action: TriggerAction
 }) {
   if (subject === 'root') return <RotateCcwIcon aria-hidden />
-  if (subject === 'prev') return <ArrowLeftIcon aria-hidden />
-  if (subject === 'next') return <ArrowRightIcon aria-hidden />
   if (action === 'ban_banned') return <BanIcon aria-hidden />
+  if (action === 'agent_offline') return <WifiOffIcon aria-hidden />
+  if (action === 'traffic_load') return <GaugeIcon aria-hidden />
   return <ShieldAlertIcon aria-hidden />
 }
 
@@ -324,7 +335,6 @@ export function OrchestrationEditorCore({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [connecting, portEditingKey, requestClose])
 
-  const lastSeq = chain.hops.length - 1
   const hasRecovery = state.nodes.some((node) => node.subject === 'root')
   const chainDeploying = !config && (chain.desired_revision_id !== 0 || chain.status === 'applying')
 
@@ -385,7 +395,7 @@ export function OrchestrationEditorCore({
       if (!node) return { x: 0, y: 0 }
       return node.kind === 'server'
         ? { x: node.x + CARD_W, y: node.y + CARD_H / 2 }
-        : { x: node.x + TRIGGER_W, y: node.y + TRIGGER_H / 2 }
+        : { x: node.x + TRIGGER_W, y: node.y + nodeSize(node).height / 2 }
     },
     [state.nodes],
   )
@@ -430,11 +440,6 @@ export function OrchestrationEditorCore({
     if (config?.structureLocked) return { disabled: true, reason: '共享结构只读' }
     if (config?.templateMode && state.nodes.length === 0)
       return { disabled: true, reason: '请先选择根服务器' }
-    if (!config?.templateMode && subject === 'prev' && hop.seq === 0)
-      return { disabled: true, reason: '入口跳无上一跳' }
-    if (!config?.templateMode && subject === 'next' && hop.seq === lastSeq) {
-      return { disabled: true, reason: '出口跳无下一跳' }
-    }
     if (subject === 'root' && hasRecovery) return { disabled: true, reason: '已添加（限 1 个）' }
     if (subject === 'self' && hop.role === 'exit' && primaryIsExternal) {
       return { disabled: true, reason: '外部直链不可用' }
@@ -849,6 +854,22 @@ export function OrchestrationEditorCore({
             onPriority={(key, value) => {
               if (!config?.structureLocked) setState((current) => setPriority(current, key, value))
             }}
+            onTimeoutValue={(key, value) => {
+              if (!config?.structureLocked)
+                setState((current) => setTimeoutValue(current, key, value))
+            }}
+            onTimeoutUnit={(key, value: TriggerTimeoutUnit) => {
+              if (!config?.structureLocked)
+                setState((current) => setTimeoutUnit(current, key, value))
+            }}
+            onThresholdValue={(key, value) => {
+              if (!config?.structureLocked)
+                setState((current) => setThresholdValue(current, key, value))
+            }}
+            onThresholdUnit={(key, value: TrafficThresholdUnit) => {
+              if (!config?.structureLocked)
+                setState((current) => setThresholdUnit(current, key, value))
+            }}
             onPort={(key, value) => {
               const node = state.nodes.find((item) => item.key === key)
               if (node?.serverId) config?.onParameterChange?.(node.serverId, 'listen_port', value)
@@ -874,8 +895,8 @@ export function OrchestrationEditorCore({
             ) : null}
             {issues.length > 0 ? (
               <ul aria-label="校验错误">
-                {issues.slice(0, 3).map((item) => (
-                  <li key={item.message}>
+                {issues.slice(0, 3).map((item, index) => (
+                  <li key={`${item.message}:${item.nodeKeys?.join(',') ?? index}:${index}`}>
                     <TriangleAlertIcon aria-hidden="true" />
                     <span>{item.message}</span>
                   </li>

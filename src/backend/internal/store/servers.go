@@ -169,9 +169,16 @@ func (srv *Server) ParseExternalExit() *shared.ExternalExit {
 	return &exit
 }
 
-// CreateServer 插入一台服务器（§11），返回服务器 id。
+// DefaultTrafficPlan 与启动回填一致，默认从指定日期起按月统计出站流量，不限额。
+func DefaultTrafficPlan(date string) ServerTrafficPlan {
+	return ServerTrafficPlan{AccountingMode: "outbound", ResetAnchorOn: date,
+		ResetCount: 1, ResetUnit: "month", TrackingStartedOn: date}
+}
+
+// CreateServer 与面板创建一样，原子写入默认流量计划，避免重启时才确定计费周期。
 func (s *Store) CreateServer(ctx context.Context, draft ServerDraft) (int64, error) {
-	return s.createServer(ctx, s.conn, draft)
+	today := time.Now().In(s.TimezoneLocation(ctx)).Format("2006-01-02")
+	return s.CreateServerWithPlans(ctx, draft, nil, DefaultTrafficPlan(today))
 }
 
 func (s *Store) createServer(ctx context.Context, exec contextExecer, draft ServerDraft) (int64, error) {
@@ -292,12 +299,13 @@ func (s *Store) RecordServerConnected(ctx context.Context, id int64, reconnect b
 	if reconnect {
 		_, err := s.conn.ExecContext(ctx, `UPDATE servers SET
 			last_connected_at = CURRENT_TIMESTAMP,
+			last_disconnected_at = NULL,
 			last_reconnected_at = CURRENT_TIMESTAMP,
 			reconnect_count = reconnect_count + 1 WHERE id = ?`, id)
 		return err
 	}
 	_, err := s.conn.ExecContext(ctx,
-		`UPDATE servers SET last_connected_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
+		`UPDATE servers SET last_connected_at = CURRENT_TIMESTAMP, last_disconnected_at = NULL WHERE id = ?`, id)
 	return err
 }
 

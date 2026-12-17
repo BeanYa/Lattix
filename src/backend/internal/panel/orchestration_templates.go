@@ -288,6 +288,8 @@ func (s *Server) templatePlan(ctx context.Context, r templateRequest) (store.Orc
 	if err := validateOrchestrationGraph(ctx, s.st, nil, 0, g, expected, nil); err != nil {
 		return t, nil, nil, err
 	}
+	// 持久化与传播使用规范化后的配置（补全默认超时/阈值）。
+	t.OrchestrationGraph = orchestrationGraphFromChainGraph(g)
 	uses, err := s.st.TemplateUses(ctx, t.ID)
 	if err != nil {
 		return t, nil, nil, err

@@ -69,11 +69,6 @@ type trafficPlanDTO struct {
 	Complete        bool   `json:"complete"`
 }
 
-func defaultTrafficPlan(serverID int64, date string) store.ServerTrafficPlan {
-	return store.ServerTrafficPlan{ServerID: serverID, AccountingMode: "outbound", ResetAnchorOn: date,
-		ResetCount: 1, ResetUnit: "month", TrackingStartedOn: date}
-}
-
 func validateBillingInput(ctx context.Context, st *store.Store, in billingInput, today string) (store.ServerBilling, error) {
 	b := store.ServerBilling{Enabled: in.Enabled, ProviderID: in.ProviderID, AmountMinor: in.AmountMinor,
 		Currency: strings.ToUpper(strings.TrimSpace(in.Currency)), ServiceStartedOn: in.ServiceStartedOn,
@@ -470,6 +465,21 @@ func earliestTrafficPeriodStart(plans map[int64]store.ServerTrafficPlan, loc *ti
 		}
 	}
 	return earliest
+}
+
+// currentTrafficUsages 统一服务器列表、流量汇总和编排触发器的计费周期及用量口径。
+func (s *Server) currentTrafficUsages(ctx context.Context, plans map[int64]store.ServerTrafficPlan) (map[int64]trafficPlanUsageResult, error) {
+	loc := s.inspectionLocation(ctx)
+	today := time.Now().In(loc)
+	var daily map[int64]map[string]store.NetworkUsageTotals
+	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
+		var err error
+		daily, err = s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return computeTrafficUsageBatch(plans, daily, loc, today), nil
 }
 
 // computeTrafficUsageBatch 在内存中按计划周期汇总一次性查询得到的日用量

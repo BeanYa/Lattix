@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
   BanIcon,
+  GaugeIcon,
   LayoutGridIcon,
   LocateFixedIcon,
   MinusIcon,
   PlusIcon,
   RotateCcwIcon,
   ShieldAlertIcon,
+  WifiOffIcon,
   XIcon,
 } from 'lucide-react'
-import type { CatalogProbeRow, Server } from '@/lib/types'
+import type { CatalogProbeRow, Server, TrafficThresholdUnit, TriggerTimeoutUnit } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { ChainNodeCard } from '../chain-wizard/ChainNodeCard'
 import { CARD_H, CARD_W, type CanvasNode } from '../chain-wizard/chain-canvas'
@@ -26,11 +26,13 @@ import {
 } from '../chain-wizard/canvas-viewport'
 import { useWorldDrag } from '../chain-wizard/use-world-drag'
 import {
-  TRIGGER_H,
+  TIMEOUT_UNIT_OPTIONS,
+  TRAFFIC_UNIT_OPTIONS,
   TRIGGER_W,
   canConnect,
   nodeSize,
   triggerDesc,
+  triggerHeight,
   triggerLabel,
   triggerSource,
   type EditorNode,
@@ -51,9 +53,10 @@ function nodeAnchor(node: EditorNode, output: boolean): Point {
       ? { x: node.x + CARD_W, y: node.y + CARD_H / 2 }
       : { x: node.x, y: node.y + CARD_H / 2 }
   }
+  const height = nodeSize(node).height
   return output
-    ? { x: node.x + TRIGGER_W, y: node.y + TRIGGER_H / 2 }
-    : { x: node.x, y: node.y + TRIGGER_H / 2 }
+    ? { x: node.x + TRIGGER_W, y: node.y + height / 2 }
+    : { x: node.x, y: node.y + height / 2 }
 }
 
 function triggerTone(
@@ -62,14 +65,16 @@ function triggerTone(
   if (node.subject === 'root') return 'ok'
   if (node.action === 'ban_suspected') return 'warn'
   if (node.action === 'ban_banned') return 'danger'
+  if (node.action === 'agent_offline') return 'warn'
+  if (node.action === 'traffic_load') return 'danger'
   return 'signal'
 }
 
 function TriggerIcon({ subject, action }: Pick<EditorNode, 'subject' | 'action'>) {
   if (subject === 'root') return <RotateCcwIcon aria-hidden />
-  if (subject === 'prev') return <ArrowLeftIcon aria-hidden />
-  if (subject === 'next') return <ArrowRightIcon aria-hidden />
   if (action === 'ban_banned') return <BanIcon aria-hidden />
+  if (action === 'agent_offline') return <WifiOffIcon aria-hidden />
+  if (action === 'traffic_load') return <GaugeIcon aria-hidden />
   return <ShieldAlertIcon aria-hidden />
 }
 
@@ -99,6 +104,10 @@ export function OrchestrationCanvas({
   onDropTrigger,
   onAutoLayout,
   onPriority,
+  onTimeoutValue,
+  onTimeoutUnit,
+  onThresholdValue,
+  onThresholdUnit,
   onPort,
   onPortEditToggle,
   onAddress,
@@ -128,6 +137,10 @@ export function OrchestrationCanvas({
   onDropTrigger: (subject: TriggerSubject, action: TriggerAction, point: Point) => void
   onAutoLayout: () => void
   onPriority: (key: string, value: string) => void
+  onTimeoutValue: (key: string, value: string) => void
+  onTimeoutUnit: (key: string, value: TriggerTimeoutUnit) => void
+  onThresholdValue: (key: string, value: string) => void
+  onThresholdUnit: (key: string, value: TrafficThresholdUnit) => void
   onPort: (key: string, value: string) => void
   onPortEditToggle: (key: string | null) => void
   onAddress: (key: string, value: string) => void
@@ -194,14 +207,14 @@ export function OrchestrationCanvas({
     const obstacles = state.nodes.map((node) => ({
       x: node.x,
       y: node.y,
-      ...nodeSize(node.kind),
+      ...nodeSize(node),
     }))
     const endpoint = (key: string, output: boolean) => {
       const node = nodeByKey.get(key)
       if (!node) return null
       return {
         point: nodeAnchor(node, output),
-        bounds: { x: node.x, y: node.y, ...nodeSize(node.kind) },
+        bounds: { x: node.x, y: node.y, ...nodeSize(node) },
       }
     }
     const routes = new Map<string, ReturnType<typeof routeCanvasEdge>>()
@@ -565,6 +578,10 @@ export function OrchestrationCanvas({
                 onRemove={() => onRemoveNode(node.key)}
                 structureLocked={structureLocked}
                 onPriority={(value) => onPriority(node.key, value)}
+                onTimeoutValue={(value) => onTimeoutValue(node.key, value)}
+                onTimeoutUnit={(value) => onTimeoutUnit(node.key, value)}
+                onThresholdValue={(value) => onThresholdValue(node.key, value)}
+                onThresholdUnit={(value) => onThresholdUnit(node.key, value)}
                 onEntryPortClick={() => onCompleteConnect(node.key)}
                 onExitPortClick={() => onStartConnect(node.key)}
               />
@@ -631,6 +648,10 @@ function OrchestrationTriggerCard({
   onMove,
   onRemove,
   onPriority,
+  onTimeoutValue,
+  onTimeoutUnit,
+  onThresholdValue,
+  onThresholdUnit,
   onEntryPortClick,
   onExitPortClick,
 }: {
@@ -645,18 +666,28 @@ function OrchestrationTriggerCard({
   onMove: (x: number, y: number) => void
   onRemove: () => void
   onPriority: (value: string) => void
+  onTimeoutValue: (value: string) => void
+  onTimeoutUnit: (value: TriggerTimeoutUnit) => void
+  onThresholdValue: (value: string) => void
+  onThresholdUnit: (value: TrafficThresholdUnit) => void
   onEntryPortClick: () => void
   onExitPortClick: () => void
 }) {
   const drag = useWorldDrag(node, toWorld, onMove)
   const label = triggerLabel(node)
   const isRecovery = node.subject === 'root'
+  const stopEditorKeys = (event: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>) => {
+    if (event.key === 'Enter' || event.key === 'Escape') {
+      event.stopPropagation()
+      event.currentTarget.blur()
+    }
+  }
 
   return (
     <div
       className={cn('orch-cond', hasIssue && 'is-issue', drag.dragging && 'is-dragging')}
       data-tone={triggerTone(node)}
-      style={{ left: node.x, top: node.y, width: TRIGGER_W, height: TRIGGER_H }}
+      style={{ left: node.x, top: node.y, width: TRIGGER_W, height: triggerHeight(node) }}
       {...drag.handlers}
     >
       <div className="orch-cond-head">
@@ -683,6 +714,76 @@ function OrchestrationTriggerCard({
       <p className="orch-cond-desc" title={triggerDesc(node)}>
         {triggerDesc(node)}
       </p>
+      {node.subject === 'self' && node.action === 'agent_offline' ? (
+        <div className="orch-cond-config">
+          <span>超时</span>
+          <input
+            type="number"
+            min={1}
+            step={1}
+            value={node.timeoutValue ?? ''}
+            disabled={structureLocked}
+            aria-label={`${label}超时数值`}
+            title="超时数值，换算后须在 10 秒到 24 小时之间"
+            onChange={(event) => onTimeoutValue(event.target.value)}
+            onKeyDown={stopEditorKeys}
+          />
+          <select
+            className="orch-cond-select"
+            value={node.timeoutUnit ?? 'minute'}
+            disabled={structureLocked}
+            aria-label={`${label}超时单位`}
+            onChange={(event) => onTimeoutUnit(event.target.value as TriggerTimeoutUnit)}
+            onKeyDown={stopEditorKeys}
+          >
+            {TIMEOUT_UNIT_OPTIONS.map((item) => (
+              <option key={item.value} value={item.value}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+      {node.subject === 'self' && node.action === 'traffic_load' ? (
+        <>
+          <div className="orch-cond-config">
+            <span>阈值</span>
+            <input
+              type="number"
+              min={0.01}
+              step="any"
+              value={node.thresholdValue ?? ''}
+              disabled={structureLocked}
+              aria-label={`${label}阈值数值`}
+              title="百分比阈值 (0,100]；GB/TB 阈值 (0,1000000]"
+              onChange={(event) => onThresholdValue(event.target.value)}
+              onKeyDown={stopEditorKeys}
+            />
+            <select
+              className="orch-cond-select"
+              value={node.thresholdUnit ?? 'percent'}
+              disabled={structureLocked}
+              aria-label={`${label}阈值单位`}
+              onChange={(event) => onThresholdUnit(event.target.value as TrafficThresholdUnit)}
+              onKeyDown={stopEditorKeys}
+            >
+              {TRAFFIC_UNIT_OPTIONS.map((item) => (
+                <option key={item.value} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          {(node.thresholdUnit ?? 'percent') === 'percent' ? (
+            <p
+              className="orch-cond-hint"
+              title="配额百分比需在服务器流量计划中设置流量配额；未设置时运行期不会触发，可正常保存"
+            >
+              配额百分比需已设流量配额，未设不触发
+            </p>
+          ) : null}
+        </>
+      ) : null}
       <label className="orch-cond-priority">
         <span>优先级</span>
         <input
@@ -694,12 +795,7 @@ function OrchestrationTriggerCard({
           aria-label="触发器优先级"
           title="留空或 0 为自动排序；1-9999 越小越优先"
           onChange={(event) => onPriority(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === 'Escape') {
-              event.stopPropagation()
-              event.currentTarget.blur()
-            }
-          }}
+          onKeyDown={stopEditorKeys}
         />
       </label>
       {!isRecovery ? (

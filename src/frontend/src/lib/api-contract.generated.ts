@@ -2407,7 +2407,12 @@ export interface components {
         };
         /**
          * @description 编排图节点。kind=server 需 server_id（可选 address/listen_port 覆盖）；
-         *     kind=trigger 需 subject/action（0-9999 的 priority，0=自动）。
+         *     kind=trigger 需 subject/action（0-9999 的 priority，0=自动；自动类型序
+         *     root < ban_suspected < ban_banned < agent_offline < traffic_load）。
+         *     agent_offline 触发器需 config.timeout_value/timeout_unit（默认 5 minute，
+         *     换算后总时长 10 秒~24 小时）；traffic_load 触发器需 config.threshold_value/
+         *     threshold_unit（percent 默认 80%，(0,100]；GB/TB 为正数，<=1000000）。
+         *     percent 阈值需服务器流量计划已设置 quota_bytes，未设置时运行期不触发。
          *     节点以 server→trigger→server 交替连线，唯一允许的环是经触发器回到根。
          */
         HopOrchestrationNodeInput: {
@@ -2418,10 +2423,33 @@ export interface components {
             address?: string;
             listen_port?: number;
             /** @enum {string} */
-            subject?: "self" | "prev" | "next" | "root";
+            subject?: "self" | "root";
             /** @enum {string} */
-            action?: "ban_suspected" | "ban_banned" | "segment_timeout" | "recovered";
+            action?: "ban_suspected" | "ban_banned" | "agent_offline" | "traffic_load" | "recovered";
             priority?: number;
+            config?: components["schemas"]["HopOrchestrationTriggerConfig"];
+        };
+        /**
+         * @description 触发器配置 JSON（持久化于 chain_hop_graph_nodes.trigger_config）。仅
+         *     agent_offline 使用 timeout_* 字段（默认 5 minute，总时长 10s~24h）；仅
+         *     traffic_load 使用 threshold_* 字段（默认 80 percent）。ban/recovered 触发器
+         *     不接受配置字段。
+         */
+        HopOrchestrationTriggerConfig: {
+            /** @description Agent 离线超时数值，默认 5。 */
+            timeout_value?: number;
+            /**
+             * @description Agent 离线超时单位，默认 minute。
+             * @enum {string}
+             */
+            timeout_unit?: "second" | "minute" | "hour";
+            /** @description 流量负载阈值；percent 时须在 (0,100]，GB/TB 时须 <=1000000；默认 80。 */
+            threshold_value?: number;
+            /**
+             * @description 流量负载阈值单位，默认 percent。
+             * @enum {string}
+             */
+            threshold_unit?: "percent" | "GB" | "TB";
         };
         /** @description 整图替换某跳的编排图；nodes/edges 为空表示删除该跳编排。边用 nodes 下标。 */
         HopOrchestrationSaveRequest: {

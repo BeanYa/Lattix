@@ -861,12 +861,13 @@ CREATE TABLE IF NOT EXISTS chain_hop_graph_nodes (
     server_id       INTEGER,
     address         TEXT NOT NULL DEFAULT '',
     listen_port     INTEGER NOT NULL DEFAULT 0,
-    trigger_subject TEXT,                      -- self | prev | next | root
-    trigger_action  TEXT,                      -- ban_suspected | ban_banned | segment_timeout | recovered
-    priority        INTEGER NOT NULL DEFAULT 0, -- 0=auto (ordinal), 1..9999 explicit
+    trigger_subject TEXT,                      -- self | root
+    trigger_action  TEXT,                      -- ban_suspected | ban_banned | agent_offline | traffic_load | recovered
+    priority        INTEGER NOT NULL DEFAULT 0, -- 0=auto (type rank + ordinal), 1..9999 explicit
     is_root         INTEGER NOT NULL DEFAULT 0,
     ordinal         INTEGER NOT NULL DEFAULT 0,
-    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    trigger_config  TEXT NOT NULL DEFAULT '{}' -- 触发器配置 JSON（timeout/threshold）
 );
 CREATE INDEX IF NOT EXISTS idx_chain_hop_graph_nodes
     ON chain_hop_graph_nodes(chain_id, seq, ordinal);

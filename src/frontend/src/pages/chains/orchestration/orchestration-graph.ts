@@ -1,4 +1,11 @@
-import type { ChainOrchestration, HopOrchestrationSaveRequest, Server } from '@/lib/types'
+import type {
+  ChainOrchestration,
+  HopOrchestrationSaveRequest,
+  Server,
+  TrafficThresholdUnit,
+  TriggerConfig,
+  TriggerTimeoutUnit,
+} from '@/lib/types'
 import {
   CARD_H,
   CARD_W,
@@ -8,8 +15,9 @@ import {
   portInServerRanges,
 } from '../chain-wizard/chain-canvas'
 
-export type TriggerSubject = 'self' | 'prev' | 'next' | 'root'
-export type TriggerAction = 'ban_suspected' | 'ban_banned' | 'segment_timeout' | 'recovered'
+export type TriggerSubject = 'self' | 'root'
+export type TriggerAction =
+  'ban_suspected' | 'ban_banned' | 'agent_offline' | 'traffic_load' | 'recovered'
 
 export interface EditorNode {
   key: string
@@ -20,6 +28,10 @@ export interface EditorNode {
   subject?: TriggerSubject
   action?: TriggerAction
   priority: string
+  timeoutValue?: string
+  timeoutUnit?: TriggerTimeoutUnit
+  thresholdValue?: string
+  thresholdUnit?: TrafficThresholdUnit
   isRoot?: boolean
   x: number
   y: number
@@ -59,17 +71,104 @@ export const MAX_SERVERS = 8
 export const MAX_TRIGGERS = 16
 export const TRIGGER_W = 228
 export const TRIGGER_H = 104
+export const TRIGGER_CONFIG_H = 152
 export const COL_GAP = 80
 export const CARD_GAP = 32
 export const TRIGGER_GAP = 20
 export const CARD_X = CARD_W + COL_GAP
 export const CARD_Y = CARD_H + CARD_GAP
 
+export const DEFAULT_TIMEOUT_VALUE = '5'
+export const DEFAULT_TIMEOUT_UNIT: TriggerTimeoutUnit = 'minute'
+export const DEFAULT_THRESHOLD_VALUE = '80'
+export const DEFAULT_THRESHOLD_UNIT: TrafficThresholdUnit = 'percent'
+export const TRIGGER_TIMEOUT_MIN_SECONDS = 10
+export const TRIGGER_TIMEOUT_MAX_SECONDS = 24 * 3600
+export const TRAFFIC_THRESHOLD_MAX_ABS = 1000000
+export const TIMEOUT_UNIT_OPTIONS: { value: TriggerTimeoutUnit; label: string }[] = [
+  { value: 'second', label: '秒' },
+  { value: 'minute', label: '分钟' },
+  { value: 'hour', label: '小时' },
+]
+export const TRAFFIC_UNIT_OPTIONS: { value: TrafficThresholdUnit; label: string }[] = [
+  { value: 'percent', label: '%' },
+  { value: 'GB', label: 'GB' },
+  { value: 'TB', label: 'TB' },
+]
+
+export function isConfigTrigger(action?: TriggerAction): boolean {
+  return action === 'agent_offline' || action === 'traffic_load'
+}
+
+/** 触发器卡片高度：带配置输入的卡片更高，避免控件挤压/截断。 */
+export function triggerHeight(node: Pick<EditorNode, 'kind' | 'action'>): number {
+  return node.kind === 'trigger' && isConfigTrigger(node.action) ? TRIGGER_CONFIG_H : TRIGGER_H
+}
+
 /** 画布中节点的占用尺寸（布局与避障共用）。 */
-export function nodeSize(kind: EditorNode['kind']): { width: number; height: number } {
-  return kind === 'server'
-    ? { width: CARD_W, height: CARD_H }
-    : { width: TRIGGER_W, height: TRIGGER_H }
+export function nodeSize(node: EditorNode['kind'] | Pick<EditorNode, 'kind' | 'action'>): {
+  width: number
+  height: number
+} {
+  const kind = typeof node === 'string' ? node : node.kind
+  if (kind === 'server') return { width: CARD_W, height: CARD_H }
+  return {
+    width: TRIGGER_W,
+    height: typeof node === 'string' ? TRIGGER_H : triggerHeight(node),
+  }
+}
+
+function parseFiniteNumber(value: string | undefined): number | undefined {
+  const raw = (value ?? '').trim()
+  if (raw === '') return undefined
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+/** 把编辑器里的触发器字段转成 API 的 `config`；ban/recovered 触发器不携带 config。 */
+export function editorTriggerConfig(
+  node: Pick<
+    EditorNode,
+    'subject' | 'action' | 'timeoutValue' | 'timeoutUnit' | 'thresholdValue' | 'thresholdUnit'
+  >,
+): TriggerConfig | undefined {
+  if (node.subject !== 'self') return undefined
+  if (node.action === 'agent_offline') {
+    const value = parseFiniteNumber(node.timeoutValue)
+    return {
+      ...(value !== undefined ? { timeout_value: value } : {}),
+      timeout_unit: node.timeoutUnit ?? DEFAULT_TIMEOUT_UNIT,
+    }
+  }
+  if (node.action === 'traffic_load') {
+    const value = parseFiniteNumber(node.thresholdValue)
+    return {
+      ...(value !== undefined ? { threshold_value: value } : {}),
+      threshold_unit: node.thresholdUnit ?? DEFAULT_THRESHOLD_UNIT,
+    }
+  }
+  return undefined
+}
+
+function editorTriggerConfigFields(action: TriggerAction | undefined, config?: TriggerConfig) {
+  return {
+    timeoutValue:
+      action === 'agent_offline'
+        ? config?.timeout_value !== undefined
+          ? String(config.timeout_value)
+          : DEFAULT_TIMEOUT_VALUE
+        : undefined,
+    timeoutUnit:
+      action === 'agent_offline' ? (config?.timeout_unit ?? DEFAULT_TIMEOUT_UNIT) : undefined,
+    thresholdValue:
+      action === 'traffic_load'
+        ? config?.threshold_value !== undefined
+          ? String(config.threshold_value)
+          : DEFAULT_THRESHOLD_VALUE
+        : undefined,
+    thresholdUnit:
+      action === 'traffic_load' ? (config?.threshold_unit ?? DEFAULT_THRESHOLD_UNIT) : undefined,
+  }
 }
 
 export function createEditorState(input: {
@@ -108,6 +207,7 @@ export function createEditorState(input: {
   const nodes: EditorNode[] = orchestration.nodes.map((node) => {
     const key = node.kind === 'server' ? `s${node.id}` : `t${node.id}`
     keyById.set(node.id, key)
+    const action = node.action as TriggerAction | undefined
     return {
       key,
       kind: node.kind,
@@ -115,8 +215,9 @@ export function createEditorState(input: {
       address: node.address ?? '',
       listenPort: node.listen_port ? String(node.listen_port) : '',
       subject: node.subject as TriggerSubject | undefined,
-      action: node.action as TriggerAction | undefined,
+      action,
       priority: node.priority > 0 ? String(node.priority) : '',
+      ...editorTriggerConfigFields(action, node.config),
       isRoot: node.is_root,
       x: 0,
       y: 0,
@@ -156,7 +257,7 @@ function overlapsExisting(
   margin = 16,
 ): boolean {
   return nodes.some((node) => {
-    const size = nodeSize(node.kind)
+    const size = nodeSize(node)
     return !(
       x + width + margin <= node.x ||
       node.x + size.width + margin <= x ||
@@ -244,36 +345,38 @@ export function addTrigger(
     subject: TriggerSubject
     action: TriggerAction
     priority?: string
+    config?: TriggerConfig
   },
   point?: { x: number; y: number },
 ): EditorState {
   if (state.nodes.filter((node) => node.kind === 'trigger').length >= MAX_TRIGGERS) return state
   const key = newNodeKey(state, 't')
   const root = state.nodes.find((item) => item.kind === 'server' && item.isRoot)
+  const height = triggerHeight({ kind: 'trigger', action: trigger.action })
   let pos: { x: number; y: number }
   if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
-    pos = { x: Math.round(point.x - TRIGGER_W / 2), y: Math.round(point.y - TRIGGER_H / 2) }
+    pos = { x: Math.round(point.x - TRIGGER_W / 2), y: Math.round(point.y - height / 2) }
   } else if (trigger.subject === 'root' && root) {
     const startX = Math.round(root.x - TRIGGER_W - COL_GAP)
-    const startY = Math.round(root.y + (CARD_H - TRIGGER_H) / 2)
+    const startY = Math.round(root.y + (CARD_H - height) / 2)
     pos = findNonOverlappingPoint(
       state.nodes,
       TRIGGER_W,
-      TRIGGER_H,
+      height,
       startX,
       startY,
-      TRIGGER_H + TRIGGER_GAP,
+      height + TRIGGER_GAP,
     )
   } else {
     const startX = root ? Math.round(root.x + CARD_W + COL_GAP) : 0
-    const startY = root ? Math.round(root.y + (CARD_H - TRIGGER_H) / 2) : -TRIGGER_H / 2
+    const startY = root ? Math.round(root.y + (CARD_H - height) / 2) : -height / 2
     pos = findNonOverlappingPoint(
       state.nodes,
       TRIGGER_W,
-      TRIGGER_H,
+      height,
       startX,
       startY,
-      TRIGGER_H + TRIGGER_GAP,
+      height + TRIGGER_GAP,
     )
   }
   const node: EditorNode = {
@@ -282,6 +385,7 @@ export function addTrigger(
     subject: trigger.subject,
     action: trigger.action,
     priority: trigger.priority ?? (trigger.subject === 'root' ? '1' : ''),
+    ...editorTriggerConfigFields(trigger.action, trigger.config),
     address: '',
     listenPort: '',
     x: pos.x,
@@ -323,8 +427,16 @@ export function canConnect(
       return { ok: false, reason: '触发器不能指向自己的所属服务器' }
     }
     const server = source.serverId ? context?.serverMap?.get(source.serverId) : undefined
-    if (target.subject === 'self' && server && (isExternalServer(server) || server.non_direct)) {
-      return { ok: false, reason: '外部直链/非直连服务器没有三网封禁观察' }
+    if (target.subject === 'self' && server) {
+      if (isExternalServer(server)) {
+        return { ok: false, reason: '外部直链节点没有 Agent 与主机流量统计' }
+      }
+      if (
+        (target.action === 'ban_suspected' || target.action === 'ban_banned') &&
+        server.non_direct
+      ) {
+        return { ok: false, reason: '非直连服务器没有三网封禁观察' }
+      }
     }
     const duplicate = state.edges.some((edge) => {
       if (edge.from !== source.key || edge.to === target.key) return false
@@ -391,6 +503,44 @@ export function setPriority(state: EditorState, key: string, value: string): Edi
   }
 }
 
+export function setTimeoutValue(state: EditorState, key: string, value: string): EditorState {
+  return {
+    ...state,
+    nodes: state.nodes.map((node) => (node.key === key ? { ...node, timeoutValue: value } : node)),
+  }
+}
+
+export function setTimeoutUnit(
+  state: EditorState,
+  key: string,
+  value: TriggerTimeoutUnit,
+): EditorState {
+  return {
+    ...state,
+    nodes: state.nodes.map((node) => (node.key === key ? { ...node, timeoutUnit: value } : node)),
+  }
+}
+
+export function setThresholdValue(state: EditorState, key: string, value: string): EditorState {
+  return {
+    ...state,
+    nodes: state.nodes.map((node) =>
+      node.key === key ? { ...node, thresholdValue: value } : node,
+    ),
+  }
+}
+
+export function setThresholdUnit(
+  state: EditorState,
+  key: string,
+  value: TrafficThresholdUnit,
+): EditorState {
+  return {
+    ...state,
+    nodes: state.nodes.map((node) => (node.key === key ? { ...node, thresholdUnit: value } : node)),
+  }
+}
+
 export function setServerField(
   state: EditorState,
   key: string,
@@ -413,7 +563,7 @@ function priorityRank(node: EditorNode) {
         ? 1
         : node.subject === 'self' && node.action === 'ban_banned'
           ? 2
-          : node.subject === 'prev'
+          : node.subject === 'self' && node.action === 'agent_offline'
             ? 3
             : 4
   return { explicit, priority: explicit ? parsed : 0, typeRank }
@@ -487,16 +637,16 @@ export function autoLayout(state: EditorState): EditorState {
   for (const col of sortedCols) {
     const colNodes = columns.get(col) ?? []
     if (colNodes.length === 0) continue
-    const colWidth = Math.max(...colNodes.map((node) => nodeSize(node.kind).width))
+    const colWidth = Math.max(...colNodes.map((node) => nodeSize(node).width))
     const gaps = colNodes
       .slice(0, -1)
       .map((node) => (node.kind === 'trigger' ? TRIGGER_GAP : CARD_GAP))
     const totalHeight =
-      colNodes.reduce((sum, node) => sum + nodeSize(node.kind).height, 0) +
+      colNodes.reduce((sum, node) => sum + nodeSize(node).height, 0) +
       gaps.reduce((sum, g) => sum + g, 0)
     let cursorY = -Math.round(totalHeight / 2)
     colNodes.forEach((node, index) => {
-      const size = nodeSize(node.kind)
+      const size = nodeSize(node)
       positions.set(node.key, {
         x: Math.round(cursorX + (colWidth - size.width) / 2),
         y: Math.round(cursorY),
@@ -625,6 +775,10 @@ export function validateGraphIssues(state: EditorState, context?: ValidationCont
         issues.push({ message: '触发器优先级须在 0-9999', nodeKeys: [trigger.key] })
       }
     }
+    const configIssue = validateTriggerConfigFields(trigger)
+    if (configIssue) {
+      issues.push({ message: configIssue, nodeKeys: [trigger.key] })
+    }
 
     const ins = incoming.get(trigger.key) ?? []
     const outs = out.get(trigger.key) ?? []
@@ -652,17 +806,6 @@ export function validateGraphIssues(state: EditorState, context?: ValidationCont
     if (ins.length === 1 && outs.length === 1 && ins[0] === outs[0]) {
       issues.push({ message: '触发器不能指向自己的所属服务器', nodeKeys: [trigger.key] })
     }
-    if (trigger.subject === 'prev' && context?.seq === 0) {
-      issues.push({ message: '入口跳没有上一跳超时触发器', nodeKeys: [trigger.key] })
-    }
-    if (
-      trigger.subject === 'next' &&
-      context?.seq !== undefined &&
-      context?.totalHops !== undefined &&
-      context.seq === context.totalHops - 1
-    ) {
-      issues.push({ message: '出口跳没有下一跳超时触发器', nodeKeys: [trigger.key] })
-    }
     if (ins.length === 1) {
       const owner = byKey.get(ins[0])
       const condKey = `${owner?.serverId}|${trigger.subject}|${trigger.action}`
@@ -675,11 +818,21 @@ export function validateGraphIssues(state: EditorState, context?: ValidationCont
       triggerKeys.add(condKey)
       if (trigger.subject === 'self' && hasServerMap && owner?.serverId) {
         const ownerSrv = context?.serverMap?.get(owner.serverId)
-        if (ownerSrv && (isExternalServer(ownerSrv) || ownerSrv.non_direct)) {
-          issues.push({
-            message: '外部直链/非直连服务器没有三网封禁观察',
-            nodeKeys: [trigger.key, owner.key],
-          })
+        if (ownerSrv) {
+          if (isExternalServer(ownerSrv)) {
+            issues.push({
+              message: '外部直链节点没有 Agent 与主机流量统计',
+              nodeKeys: [trigger.key, owner.key],
+            })
+          } else if (
+            (trigger.action === 'ban_suspected' || trigger.action === 'ban_banned') &&
+            ownerSrv.non_direct
+          ) {
+            issues.push({
+              message: '非直连服务器没有三网封禁观察',
+              nodeKeys: [trigger.key, owner.key],
+            })
+          }
         }
       }
     }
@@ -844,6 +997,9 @@ export function toSavePayload(state: EditorState): HopOrchestrationSaveRequest {
       ...(node.address ? { address: node.address } : {}),
       ...(node.listenPort ? { listen_port: Number(node.listenPort) } : {}),
       ...(node.kind === 'trigger' ? { subject: node.subject, action: node.action } : {}),
+      ...(node.kind === 'trigger' && editorTriggerConfig(node)
+        ? { config: editorTriggerConfig(node) }
+        : {}),
       priority: Number(node.priority) || 0,
     })),
     edges: state.edges.flatMap((edge) => {
@@ -863,8 +1019,18 @@ export const TRIGGERS: {
   { label: '原节点恢复', desc: '当前不在根且根恢复健康', subject: 'root', action: 'recovered' },
   { label: '疑似被 ban', desc: '本机三网连续 5 轮封禁', subject: 'self', action: 'ban_suspected' },
   { label: '被 ban', desc: '本机三网连续 10 轮封禁', subject: 'self', action: 'ban_banned' },
-  { label: '上一跳超时', desc: '相邻跳连续探测超时', subject: 'prev', action: 'segment_timeout' },
-  { label: '下一跳超时', desc: '相邻跳连续探测超时', subject: 'next', action: 'segment_timeout' },
+  {
+    label: 'Agent 离线',
+    desc: '本机 Agent 离线超过配置时长后切换',
+    subject: 'self',
+    action: 'agent_offline',
+  },
+  {
+    label: '流量负载',
+    desc: '本机计费周期累计流量达到阈值后切换',
+    subject: 'self',
+    action: 'traffic_load',
+  },
 ]
 
 export function triggerLabel(node: Pick<EditorNode, 'subject' | 'action'>): string {
@@ -881,12 +1047,59 @@ export function triggerDesc(node: Pick<EditorNode, 'subject' | 'action'>): strin
   return found?.desc ?? ''
 }
 
-/** 触发器来源徽章：本机 / 上一跳 / 下一跳 / 恢复。 */
+/** 触发器来源徽章：本机 / 恢复。 */
 export function triggerSource(node: Pick<EditorNode, 'subject'>): string {
   if (node.subject === 'root') return '恢复'
-  if (node.subject === 'prev') return '上一跳'
-  if (node.subject === 'next') return '下一跳'
   return '本机'
+}
+
+function triggerTimeoutSeconds(node: Pick<EditorNode, 'timeoutUnit'>): number {
+  switch (node.timeoutUnit ?? DEFAULT_TIMEOUT_UNIT) {
+    case 'second':
+      return 1
+    case 'minute':
+      return 60
+    case 'hour':
+      return 3600
+    default:
+      return 0
+  }
+}
+
+function validateTriggerConfigFields(node: EditorNode): string | null {
+  if (node.subject !== 'self') return null
+  if (node.action === 'agent_offline') {
+    const raw = (node.timeoutValue ?? '').trim()
+    if (!/^\d+$/.test(raw)) return 'Agent 离线超时须为正整数（10 秒-24 小时）'
+    const value = Number(raw)
+    const factor = triggerTimeoutSeconds(node)
+    if (!Number.isSafeInteger(value) || value <= 0) return 'Agent 离线超时须为正整数'
+    if (factor === 0) return 'Agent 离线超时单位无效'
+    const seconds = value * factor
+    if (seconds < TRIGGER_TIMEOUT_MIN_SECONDS || seconds > TRIGGER_TIMEOUT_MAX_SECONDS) {
+      return 'Agent 离线超时须在 10 秒到 24 小时之间'
+    }
+    return null
+  }
+  if (node.action === 'traffic_load') {
+    const raw = (node.thresholdValue ?? '').trim()
+    if (raw === '') return '流量负载阈值须大于 0'
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value <= 0) return '流量负载阈值须大于 0'
+    const unit = node.thresholdUnit ?? DEFAULT_THRESHOLD_UNIT
+    if (unit === 'percent') {
+      if (value > 100) return '流量负载阈值百分比须在 (0, 100] 之间'
+      return null
+    }
+    if (unit === 'GB' || unit === 'TB') {
+      if (value > TRAFFIC_THRESHOLD_MAX_ABS) {
+        return '流量负载阈值须在 (0, 1000000] 之间'
+      }
+      return null
+    }
+    return '流量负载阈值单位无效（percent/GB/TB）'
+  }
+  return null
 }
 
 export function moveNode(state: EditorState, key: string, x: number, y: number): EditorState {

@@ -40,30 +40,38 @@ func (m *chainWorkerManager) Start(ctx context.Context) {
 	m.mu.Unlock()
 }
 
-// Ensure 只为有编排图的链创建 worker；图被删空时停止并回收。
+// Ensure 仅在首次创建 worker 时查询编排图。删图/删链时由 Stop 回收。
 func (m *chainWorkerManager) Ensure(chainID int64) bool {
+	if m.State(chainID) != workerStopped {
+		return true
+	}
 	graphs, err := m.o.s.st.ChainHopGraphs(context.Background(), chainID)
 	if err != nil || len(graphs) == 0 {
-		m.Stop(chainID)
 		return false
 	}
 	m.mu.Lock()
-	if _, ok := m.workers[chainID]; ok {
+	if w := m.workers[chainID]; w != nil && w.stateOf() != workerStopped {
 		m.mu.Unlock()
 		return true
 	}
-	ctx := m.ctx
-	if ctx == nil {
+	if m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.Unlock()
 		return false
 	}
-	worker := &chainWorker{chainID: chainID, o: m.o, wakeCh: make(chan struct{}, 1), state: workerIdle}
+	ctx, cancel := context.WithCancel(m.ctx)
+	worker := &chainWorker{chainID: chainID, o: m.o, wakeCh: make(chan struct{}, 1), state: workerIdle, cancel: cancel}
 	m.workers[chainID] = worker
-	m.mu.Unlock()
 	m.wg.Add(1)
+	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
 		worker.run(ctx)
+		// 自行停机时只回收本实例，避免误删并发 Ensure 创建的替代 worker。
+		m.mu.Lock()
+		if m.workers[chainID] == worker {
+			delete(m.workers, chainID)
+		}
+		m.mu.Unlock()
 	}()
 	return true
 }
@@ -98,11 +106,10 @@ func (m *chainWorkerManager) Resume(chainID int64) {
 
 func (m *chainWorkerManager) Stop(chainID int64) {
 	m.mu.Lock()
-	w := m.workers[chainID]
-	delete(m.workers, chainID)
-	m.mu.Unlock()
-	if w != nil {
+	defer m.mu.Unlock()
+	if w := m.workers[chainID]; w != nil {
 		w.setState(workerStopped)
+		delete(m.workers, chainID)
 	}
 }
 
@@ -149,6 +156,7 @@ type chainWorker struct {
 	chainID int64
 	o       *AutoOrchestrator
 	wakeCh  chan struct{}
+	cancel  context.CancelFunc
 
 	mu    sync.Mutex
 	state chainWorkerState
@@ -161,10 +169,25 @@ func (w *chainWorker) stateOf() chainWorkerState {
 	return w.state
 }
 
-func (w *chainWorker) setState(state chainWorkerState) {
+func (w *chainWorker) setState(state chainWorkerState) bool {
+	return w.transition(state, "")
+}
+
+// stopped 是实例的终态。迟到的评估结果和恢复请求均不能复活已被替换的 worker。
+func (w *chainWorker) transition(state chainWorkerState, message string) bool {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == workerStopped {
+		return false
+	}
 	w.state = state
-	w.mu.Unlock()
+	if state == workerFailed || state == workerIdle {
+		w.err = message
+	}
+	if state == workerStopped && w.cancel != nil {
+		w.cancel()
+	}
+	return true
 }
 
 func (w *chainWorker) wake() {
@@ -175,10 +198,9 @@ func (w *chainWorker) wake() {
 }
 
 func (w *chainWorker) resume(ctx context.Context) {
-	w.mu.Lock()
-	w.state = workerIdle
-	w.err = ""
-	w.mu.Unlock()
+	if !w.setState(workerIdle) {
+		return
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -187,14 +209,18 @@ func (w *chainWorker) resume(ctx context.Context) {
 }
 
 func (w *chainWorker) run(ctx context.Context) {
+	defer w.setState(workerStopped)
 	ticker := time.NewTicker(w.o.workerTick)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil && w.stateOf() != workerStopped {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		case <-w.wakeCh:
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		w.step(ctx)
 	}
@@ -226,7 +252,9 @@ func (w *chainWorker) step(ctx context.Context) {
 		w.setState(workerDeploying)
 		return
 	}
-	w.setState(workerEvaluating)
+	if !w.setState(workerEvaluating) {
+		return
+	}
 	if err := w.o.EvaluateChain(ctx, w.chainID); err != nil {
 		w.fail(ctx, err)
 		return
@@ -235,15 +263,16 @@ func (w *chainWorker) step(ctx context.Context) {
 }
 
 func (w *chainWorker) fail(ctx context.Context, err error) {
+	if ctx.Err() != nil || w.stateOf() == workerStopped {
+		return
+	}
 	message := err.Error()
 	// 先落库错误、再发布状态：面板与测试都以 state=failed 为信号去读错误，
 	// 反序会读到空错误（负载高的 CI 上偶发失败）。
 	if perr := w.o.s.st.SetChainOrchestrationError(ctx, w.chainID, message); perr != nil {
 		log.Printf("auto_orchestrator: chain %d persist orchestration error: %v", w.chainID, perr)
 	}
-	w.mu.Lock()
-	w.state = workerFailed
-	w.err = message
-	w.mu.Unlock()
-	log.Printf("auto_orchestrator: chain %d paused: %v", w.chainID, err)
+	if w.transition(workerFailed, message) {
+		log.Printf("auto_orchestrator: chain %d paused: %v", w.chainID, err)
+	}
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 )
@@ -99,6 +100,48 @@ func TestChainHopGraphReplaceReadAndDelete(t *testing.T) {
 	}
 }
 
+func TestChainHopGraphTriggerConfigRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, chainID, ids := graphFixture(t)
+	a1, a2 := ids[0], ids[1]
+	timeout := 10
+	threshold := 0.5
+	nodes := []ChainHopGraphNode{
+		{Kind: HopGraphKindServer, ServerID: a1, IsRoot: true},
+		{Kind: HopGraphKindTrigger, Subject: TriggerSubjectSelf, Action: TriggerActionAgentOffline,
+			Config: TriggerConfig{TimeoutValue: &timeout, TimeoutUnit: TriggerTimeoutUnitSecond}},
+		{Kind: HopGraphKindTrigger, Subject: TriggerSubjectSelf, Action: TriggerActionTrafficLoad,
+			Config: TriggerConfig{ThresholdValue: &threshold, ThresholdUnit: TrafficThresholdUnitTB}},
+		{Kind: HopGraphKindServer, ServerID: a2},
+	}
+	edges := []ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 0, ToNode: 2}, {FromNode: 1, ToNode: 3}, {FromNode: 2, ToNode: 3}}
+	if _, err := st.ReplaceChainHopGraph(ctx, chainID, 0, nodes, edges); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := st.ChainHopGraph(ctx, chainID, 0)
+	if err != nil || graph == nil {
+		t.Fatalf("read graph: %+v, %v", graph, err)
+	}
+	if len(graph.Nodes) != 4 {
+		t.Fatalf("nodes = %+v", graph.Nodes)
+	}
+	offline := graph.Nodes[1].Config
+	if offline.TimeoutValue == nil || *offline.TimeoutValue != 10 || offline.TimeoutUnit != TriggerTimeoutUnitSecond || offline.IsEmpty() {
+		t.Fatalf("offline config = %+v", offline)
+	}
+	traffic := graph.Nodes[2].Config
+	if traffic.ThresholdValue == nil || *traffic.ThresholdValue != 0.5 || traffic.ThresholdUnit != TrafficThresholdUnitTB {
+		t.Fatalf("traffic config = %+v", traffic)
+	}
+	all, err := st.AllChainHopGraphs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := all[chainID][0].Nodes[2].Config; got.ThresholdValue == nil || *got.ThresholdValue != 0.5 {
+		t.Fatalf("batch graph config = %+v", got)
+	}
+}
+
 func TestChainHopGraphCascades(t *testing.T) {
 	ctx := context.Background()
 	st, chainID, ids := graphFixture(t)
@@ -192,6 +235,27 @@ func TestReconcileChainHopGraphsTx(t *testing.T) {
 	_ = tx.Commit()
 	if g, _ := st.ChainHopGraph(ctx, chainID, 1); g != nil {
 		t.Fatalf("removed hop should clear graph: %+v", g)
+	}
+}
+
+func TestTriggerConfigStrictJSONDecode(t *testing.T) {
+	var ok TriggerConfig
+	if err := json.Unmarshal([]byte(`{"timeout_value":5,"timeout_unit":"minute"}`), &ok); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if ok.TimeoutValue == nil || *ok.TimeoutValue != 5 || ok.TimeoutUnit != TriggerTimeoutUnitMinute {
+		t.Fatalf("decoded config = %+v", ok)
+	}
+	for _, raw := range []string{
+		`{"timeout_vale":5}`,
+		`{"threshold_value":80,"threshold_unit":"percent","extra":1}`,
+		`{"Timeout_Value":5}`,
+	} {
+		var cfg TriggerConfig
+		err := json.Unmarshal([]byte(raw), &cfg)
+		if err == nil {
+			t.Fatalf("invalid config %s should be rejected", raw)
+		}
 	}
 }
 

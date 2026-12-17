@@ -749,8 +749,8 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 41 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 41", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 42 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "publish_outbox",
 		"event_key", "kind", "target_id", "payload", "status", "attempts",
@@ -874,8 +874,8 @@ func TestOpenMigratesV40SubscriptionContentAddressedStorage(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 41 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 41", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 42 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "subscription_snapshots", "base_url")
 	assertColumns(t, st.db, "subscription_files", "content_sha256")
@@ -926,6 +926,301 @@ func TestOpenMigratesV40SubscriptionContentAddressedStorage(t *testing.T) {
 	if err != nil || string(file.Content) != "v40-clash" {
 		t.Fatalf("legacy inline file after reopen = %q, err %v", file.Content, err)
 	}
+}
+
+// TestOpenMigratesV41OrchestrationTriggerConfig 覆盖 v41 → v42：
+//   - 新增 chain_hop_graph_nodes.trigger_config 列，升级库与全新库 schema/索引一致；
+//   - 清理 prev/next segment_timeout 触发器并级联清理孤儿备选节点；
+//   - 若当前运行服务器被清掉或仅剩根且无触发器，则清空该跳图并记录提示；
+//   - 同步清理 orchestration_templates.graph_json 的遗留触发器、边与孤儿备选。
+func TestOpenMigratesV41OrchestrationTriggerConfig(t *testing.T) {
+	ctx := context.Background()
+	fresh, err := Open(filepath.Join(t.TempDir(), "fresh-v42.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshSchema := captureOrchestrationGraphSchema(t, fresh.db)
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "upgrade-v41.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createServer := func(alias, addr string) int64 {
+		t.Helper()
+		id, err := st.CreateServer(ctx, ServerDraft{
+			Alias: alias, Address: addr, BootstrapToken: "tok-" + alias,
+			MachineType: MachineTypeDirect, CountryCode: "JP",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a1 := createServer("A1", "203.0.113.1")
+	a2 := createServer("A2", "203.0.113.2")
+	a3 := createServer("A3", "203.0.113.3")
+	m1 := createServer("M1", "203.0.113.4")
+	m2 := createServer("M2", "203.0.113.5")
+	c1 := createServer("C1", "203.0.113.6")
+	c2 := createServer("C2", "203.0.113.7")
+	c3 := createServer("C3", "203.0.113.8")
+	g1, err := st.InsertChain(ctx, "legacy-g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertChainHop(ctx, g1, 0, a1, HopRoleEntry, 0, 443, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertChainHop(ctx, g1, 1, m2, HopRoleExit, 0, 8443, ""); err != nil {
+		t.Fatal(err)
+	}
+	g2, err := st.InsertChain(ctx, "legacy-g2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InsertChainHop(ctx, g2, 0, c1, HopRoleExit, 0, 8443, ""); err != nil {
+		t.Fatal(err)
+	}
+	insertNode := func(tx sqlTx, chainID int64, seq int, kind string, serverID int64, subject, action string, root bool, ordinal int) int64 {
+		t.Helper()
+		var server any
+		if serverID > 0 {
+			server = serverID
+		}
+		var subjectArg, actionArg any
+		if subject != "" {
+			subjectArg = subject
+		}
+		if action != "" {
+			actionArg = action
+		}
+		res, err := tx.Exec(`INSERT INTO chain_hop_graph_nodes
+			(chain_id, seq, kind, server_id, address, listen_port, trigger_subject, trigger_action, priority, is_root, ordinal)
+			VALUES (?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)`,
+			chainID, seq, kind, server, subjectArg, actionArg, boolInt(root), ordinal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	insertEdge := func(tx sqlTx, chainID int64, seq int, from, to int64) {
+		t.Helper()
+		if _, err := tx.Exec(`INSERT INTO chain_hop_graph_edges (chain_id, seq, from_node, to_node) VALUES (?, ?, ?, ?)`,
+			chainID, seq, from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertGraph := func(chainID int64, seq int) {
+		t.Helper()
+		if _, err := st.db.Exec(`INSERT INTO chain_hop_graphs (chain_id, seq, cooldown_sec) VALUES (?, ?, 300)`, chainID, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 先保持 v42 建表，再插入 v41 形态数据（不含 trigger_config）。
+	insertGraph(g1, 0)
+	insertGraph(g1, 1)
+	insertGraph(g2, 0)
+	tx, err := st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// g1 seq0：保留 ban_banned -> A2；移除 prev/segment_timeout -> A3 及孤儿 A3。
+	nRoot := insertNode(tx, g1, 0, HopGraphKindServer, a1, "", "", true, 0)
+	nBan := insertNode(tx, g1, 0, HopGraphKindTrigger, 0, TriggerSubjectSelf, TriggerActionBanBanned, false, 1)
+	nA2 := insertNode(tx, g1, 0, HopGraphKindServer, a2, "", "", false, 2)
+	nLegacyA := insertNode(tx, g1, 0, HopGraphKindTrigger, 0, "prev", "segment_timeout", false, 3)
+	nA3 := insertNode(tx, g1, 0, HopGraphKindServer, a3, "", "", false, 4)
+	insertEdge(tx, g1, 0, nRoot, nBan)
+	insertEdge(tx, g1, 0, nBan, nA2)
+	insertEdge(tx, g1, 0, nRoot, nLegacyA)
+	insertEdge(tx, g1, 0, nLegacyA, nA3)
+
+	// g1 seq1：当前运行服务器 M2 仅由 legacy 触发器指向；清理后当前服务器被移除 → 整图清空。
+	nM1 := insertNode(tx, g1, 1, HopGraphKindServer, m1, "", "", true, 0)
+	nLegacyM := insertNode(tx, g1, 1, HopGraphKindTrigger, 0, "next", "segment_timeout", false, 1)
+	nM2 := insertNode(tx, g1, 1, HopGraphKindServer, m2, "", "", false, 2)
+	insertEdge(tx, g1, 1, nM1, nLegacyM)
+	insertEdge(tx, g1, 1, nLegacyM, nM2)
+
+	// g2 seq0：仅剩根 C1 + legacy 触发器 + 孤儿 C2 → 清空。
+	nC1 := insertNode(tx, g2, 0, HopGraphKindServer, c1, "", "", true, 0)
+	nLegacyC := insertNode(tx, g2, 0, HopGraphKindTrigger, 0, "prev", "segment_timeout", false, 1)
+	nC2 := insertNode(tx, g2, 0, HopGraphKindServer, c2, "", "", false, 2)
+	insertEdge(tx, g2, 0, nC1, nLegacyC)
+	insertEdge(tx, g2, 0, nLegacyC, nC2)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// 模板：保留 ban_banned -> C2；移除 next/segment_timeout -> C3 及孤儿 C3。
+	tplGraph := OrchestrationGraph{
+		Nodes: []OrchestrationNodeInput{
+			{Kind: HopGraphKindServer, ServerID: c1, IsRoot: true},
+			{Kind: HopGraphKindTrigger, Subject: TriggerSubjectSelf, Action: TriggerActionBanBanned},
+			{Kind: HopGraphKindServer, ServerID: c2},
+			{Kind: HopGraphKindTrigger, Subject: "next", Action: "segment_timeout"},
+			{Kind: HopGraphKindServer, ServerID: c3},
+		},
+		Edges: []OrchestrationEdgeInput{{From: 0, To: 1}, {From: 1, To: 2}, {From: 0, To: 3}, {From: 3, To: 4}},
+	}
+	rawTpl, err := json.Marshal(tplGraph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.db.Exec(`INSERT INTO orchestration_templates (name, revision, graph_json) VALUES (?, ?, ?)`,
+		"legacy-tpl", 3, string(rawTpl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tplID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 还原 v41 表结构并回退版本号。
+	if _, err := st.db.Exec(`ALTER TABLE chain_hop_graph_nodes DROP COLUMN trigger_config;
+		PRAGMA user_version = 41;`); err != nil {
+		t.Fatalf("prepare v41 schema: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = Open(path)
+	if err != nil {
+		t.Fatalf("upgrade v41 -> v42: %v", err)
+	}
+	defer st.Close()
+	var version int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion || schemaVersion != 42 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	}
+	assertColumns(t, st.db, "chain_hop_graph_nodes", "trigger_config")
+	upgradedSchema := captureOrchestrationGraphSchema(t, st.db)
+	if upgradedSchema != freshSchema {
+		t.Fatalf("upgraded v42 schema differs from fresh v42 schema\nfresh:\n%s\nupgraded:\n%s", freshSchema, upgradedSchema)
+	}
+
+	// g1 seq0：legacy 触发器与孤儿 A3 被清理，其余图保留，且新列默认 '{}'。
+	g, err := st.ChainHopGraph(ctx, g1, 0)
+	if err != nil || g == nil {
+		t.Fatalf("graph g1/0 after migration: %+v, %v", g, err)
+	}
+	if len(g.Nodes) != 3 || len(g.Edges) != 2 {
+		t.Fatalf("g1/0 should keep 3 nodes / 2 edges, got nodes=%+v edges=%+v", g.Nodes, g.Edges)
+	}
+	for _, node := range g.Nodes {
+		if node.Action == "segment_timeout" || node.Subject == "prev" || node.Subject == "next" {
+			t.Fatalf("legacy trigger left in g1/0: %+v", node)
+		}
+	}
+	var configRaw string
+	if err := st.db.QueryRow(`SELECT trigger_config FROM chain_hop_graph_nodes WHERE chain_id=? AND seq=0 LIMIT 1`, g1).Scan(&configRaw); err != nil || configRaw != "{}" {
+		t.Fatalf("trigger_config default = %q, err %v", configRaw, err)
+	}
+	// g1 seq1：当前运行服务器被删 → 清空并记录提示；同链 seq0 保留但链上记录第 2 跳提示。
+	if g, err := st.ChainHopGraph(ctx, g1, 1); err != nil || g != nil {
+		t.Fatalf("g1/1 should be cleared, got %+v, %v", g, err)
+	}
+	msg, err := st.ChainOrchestrationError(ctx, g1)
+	if err != nil || !strings.Contains(msg, "第 2 跳") || !strings.Contains(msg, "当前运行服务器") {
+		t.Fatalf("g1 orchestration error = %q, err %v", msg, err)
+	}
+
+	// g2 seq0：仅剩根且无触发器 → 清空；错误提示仅属于 g2。
+	if g, err := st.ChainHopGraph(ctx, g2, 0); err != nil || g != nil {
+		t.Fatalf("g2/0 should be cleared, got %+v, %v", g, err)
+	}
+	msg, err = st.ChainOrchestrationError(ctx, g2)
+	if err != nil || !strings.Contains(msg, "仅剩根") {
+		t.Fatalf("g2 orchestration error = %q, err %v", msg, err)
+	}
+
+	// 模板清理：保留 root C1 + ban_banned + C2，移除 legacy 与孤儿 C3。
+	tpl, err := st.OrchestrationTemplate(ctx, tplID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tpl.Revision != 3 || len(tpl.Nodes) != 3 || len(tpl.Edges) != 2 {
+		t.Fatalf("template after migration = %+v", tpl)
+	}
+	for _, node := range tpl.Nodes {
+		if node.Action == "segment_timeout" || node.Subject == "prev" || node.Subject == "next" {
+			t.Fatalf("legacy trigger left in template: %+v", node)
+		}
+		if node.Kind == HopGraphKindServer && node.ServerID == c3 {
+			t.Fatalf("orphan template server C3 left: %+v", node)
+		}
+	}
+}
+
+func captureOrchestrationGraphSchema(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var b strings.Builder
+	rows, err := db.Query(`PRAGMA table_info(chain_hop_graph_nodes)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "col %s %s notnull=%d default=%q pk=%d\n", name, typ, notNull, dflt.String, pk)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	indexRows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('chain_hop_graph_nodes','chain_hop_graph_edges','chain_hop_graphs') AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexRows.Close()
+	for indexRows.Next() {
+		var name string
+		if err := indexRows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		infoRows, err := db.Query(`PRAGMA index_info(` + name + `)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cols []string
+		for infoRows.Next() {
+			var seqno, cid int
+			var col string
+			if err := infoRows.Scan(&seqno, &cid, &col); err != nil {
+				infoRows.Close()
+				t.Fatal(err)
+			}
+			cols = append(cols, col)
+		}
+		if err := infoRows.Err(); err != nil {
+			infoRows.Close()
+			t.Fatal(err)
+		}
+		infoRows.Close()
+		fmt.Fprintf(&b, "index %s %s\n", name, strings.Join(cols, ","))
+	}
+	if err := indexRows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
 }
 
 func captureSubscriptionStorageSchema(t *testing.T, db *sql.DB) string {

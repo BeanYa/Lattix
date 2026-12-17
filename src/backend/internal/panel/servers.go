@@ -405,17 +405,11 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	preload := s.loadServerDTOPreload(ctx)
-	loc := s.inspectionLocation(ctx)
-	today := time.Now().In(loc)
-	var daily map[int64]map[string]store.NetworkUsageTotals
-	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
-		daily, err = s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02"))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+	planUsages, err := s.currentTrafficUsages(ctx, plans)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	planUsages := computeTrafficUsageBatch(plans, daily, loc, today)
 	hasEnabledBilling := false
 	for _, b := range billing {
 		if b.Enabled {
@@ -633,18 +627,14 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		}
 		billing = &validated
 	}
-	trafficInput := req.TrafficPlan
-	if trafficInput == nil {
-		trafficInput = &trafficPlanInput{AccountingMode: "outbound", ResetAnchorOn: today, ResetCount: 1, ResetUnit: "month"}
-	}
-	if err := validateTrafficInput(*trafficInput); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	traffic := store.ServerTrafficPlan{
-		QuotaBytes: trafficInput.QuotaBytes, AccountingMode: trafficInput.AccountingMode,
-		ResetAnchorOn: trafficInput.ResetAnchorOn, ResetCount: trafficInput.ResetCount,
-		ResetUnit: trafficInput.ResetUnit, TrackingStartedOn: today,
+	traffic := store.DefaultTrafficPlan(today)
+	if input := req.TrafficPlan; input != nil {
+		if err := validateTrafficInput(*input); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		traffic.QuotaBytes, traffic.AccountingMode = input.QuotaBytes, input.AccountingMode
+		traffic.ResetAnchorOn, traffic.ResetCount, traffic.ResetUnit = input.ResetAnchorOn, input.ResetCount, input.ResetUnit
 	}
 	allowedJSON, err := marshalPortRanges(req.AllowedPorts)
 	if err != nil {

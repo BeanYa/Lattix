@@ -27,13 +27,24 @@ func (f *fakeAutoRequester) IsOnline(serverID int64) bool {
 // setupAutoTestChain 创建一条 2 跳已发布 active 链路（Entry: A1 [备选 A2], Exit: B1 [备选 B2]）。
 func setupAutoTestChain(t *testing.T) (*Server, *store.Store, *fakeAutoRequester, int64, int64, int64, int64, int64) {
 	t.Helper()
+	return setupAutoTestChainAt(t, true, filepath.Join(t.TempDir(), "panel-auto.db"))
+}
+
+func setupAutoTestChainAt(t *testing.T, usePanelCreation bool, dbPath string) (*Server, *store.Store, *fakeAutoRequester, int64, int64, int64, int64, int64) {
+	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "panel-auto.db"))
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
+	// 回填测试用 SQLite date('now') 的 UTC 时区创建服务器并采集遥测。
+	if !usePanelCreation {
+		if err := st.SetSetting(ctx, store.SettingTimezone, "UTC"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	req := &fakeAutoRequester{online: make(map[int64]bool)}
 	srv, err := New(st, req, Config{AdminUser: "admin", AdminPass: "test-password-123"})
 	if err != nil {
@@ -41,14 +52,21 @@ func setupAutoTestChain(t *testing.T) (*Server, *store.Store, *fakeAutoRequester
 	}
 
 	createSrv := func(alias, addr string) int64 {
-		id, cerr := st.CreateServer(ctx, store.ServerDraft{
+		draft := store.ServerDraft{
 			Alias:          alias,
 			Address:        addr,
 			BootstrapToken: "tok-" + alias,
 			MachineType:    store.MachineTypeDirect,
 			CountryCode:    "CN",
 			Location:       alias,
-		})
+		}
+		var id int64
+		var cerr error
+		if usePanelCreation {
+			id, cerr = st.CreateServerWithPlans(ctx, draft, nil, store.DefaultTrafficPlan(srv.billingDefaultDate(ctx)))
+		} else {
+			id, cerr = st.CreateServer(ctx, draft)
+		}
 		if cerr != nil {
 			t.Fatal(cerr)
 		}
@@ -115,7 +133,7 @@ func setupAutoTestChain(t *testing.T) (*Server, *store.Store, *fakeAutoRequester
 	}
 	if _, err := st.ReplaceChainHopGraph(ctx, dep.ChainID, 1, []store.ChainHopGraphNode{
 		{Kind: store.HopGraphKindServer, ServerID: b1, IsRoot: true, ListenPort: 20443},
-		{Kind: store.HopGraphKindTrigger, Subject: store.TriggerSubjectPrev, Action: store.TriggerActionSegmentTimeout},
+		{Kind: store.HopGraphKindTrigger, Subject: store.TriggerSubjectSelf, Action: store.TriggerActionAgentOffline},
 		{Kind: store.HopGraphKindServer, ServerID: b2, ListenPort: 20444},
 	}, []store.ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 1, ToNode: 2}}); err != nil {
 		t.Fatal(err)

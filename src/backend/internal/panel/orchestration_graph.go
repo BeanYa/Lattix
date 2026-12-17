@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
@@ -35,16 +36,34 @@ func buildGraphFromRequest(req hopOrchestrationSaveRequest) (store.ChainHopGraph
 		if kind != store.HopGraphKindServer && kind != store.HopGraphKindTrigger {
 			return graph, fmt.Errorf("第 %d 跳：节点 %d 的类型 %q 无效", req.Seq+1, i+1, node.Kind)
 		}
+		subject := strings.TrimSpace(node.Subject)
+		action := strings.TrimSpace(node.Action)
+		config := store.TriggerConfig{}
+		if node.Config != nil {
+			config = *node.Config
+		}
+		if kind == store.HopGraphKindServer {
+			if !config.IsEmpty() {
+				return graph, fmt.Errorf("第 %d 跳：服务器节点不能带触发器配置", req.Seq+1)
+			}
+		} else if validTriggerCombo(subject, action) {
+			normalized, err := normalizeTriggerConfig(subject, action, config)
+			if err != nil {
+				return graph, fmt.Errorf("第 %d 跳：%v", req.Seq+1, err)
+			}
+			config = normalized
+		}
 		graph.Nodes = append(graph.Nodes, store.ChainHopGraphNode{
 			Kind:       kind,
 			ServerID:   node.ServerID,
 			Address:    strings.TrimSpace(node.Address),
 			ListenPort: node.ListenPort,
-			Subject:    strings.TrimSpace(node.Subject),
-			Action:     strings.TrimSpace(node.Action),
+			Subject:    subject,
+			Action:     action,
 			Priority:   node.Priority,
 			IsRoot:     node.IsRoot,
 			Ordinal:    i,
+			Config:     config,
 		})
 	}
 	if len(graph.Nodes) == 0 {
@@ -66,16 +85,102 @@ func buildGraphFromRequest(req hopOrchestrationSaveRequest) (store.ChainHopGraph
 
 func validTriggerCombo(subject, action string) bool {
 	switch {
-	case subject == store.TriggerSubjectSelf && (action == store.TriggerActionBanSuspected || action == store.TriggerActionBanBanned):
-		return true
-	case subject == store.TriggerSubjectPrev && action == store.TriggerActionSegmentTimeout:
-		return true
-	case subject == store.TriggerSubjectNext && action == store.TriggerActionSegmentTimeout:
+	case subject == store.TriggerSubjectSelf && (action == store.TriggerActionBanSuspected ||
+		action == store.TriggerActionBanBanned || action == store.TriggerActionAgentOffline ||
+		action == store.TriggerActionTrafficLoad):
 		return true
 	case subject == store.TriggerSubjectRoot && action == store.TriggerActionRecovered:
 		return true
 	}
 	return false
+}
+
+// normalizeTriggerConfig 校验触发器配置并填充默认值，返回可落库/下发的规范配置。
+func normalizeTriggerConfig(subject, action string, config store.TriggerConfig) (store.TriggerConfig, error) {
+	switch {
+	case subject == store.TriggerSubjectSelf && action == store.TriggerActionAgentOffline:
+		return normalizeAgentOfflineConfig(config)
+	case subject == store.TriggerSubjectSelf && action == store.TriggerActionTrafficLoad:
+		return normalizeTrafficLoadConfig(config)
+	case subject == store.TriggerSubjectSelf && (action == store.TriggerActionBanSuspected || action == store.TriggerActionBanBanned),
+		subject == store.TriggerSubjectRoot && action == store.TriggerActionRecovered:
+		if !config.IsEmpty() {
+			return store.TriggerConfig{}, errors.New("该触发器不支持配置项")
+		}
+		return store.TriggerConfig{}, nil
+	default:
+		return store.TriggerConfig{}, fmt.Errorf("触发器类型无效（%s/%s）", subject, action)
+	}
+}
+
+func normalizeAgentOfflineConfig(config store.TriggerConfig) (store.TriggerConfig, error) {
+	if config.ThresholdValue != nil || config.ThresholdUnit != "" {
+		return store.TriggerConfig{}, errors.New("Agent 离线触发器只支持超时时间配置")
+	}
+	value := store.DefaultAgentOfflineValue
+	if config.TimeoutValue != nil {
+		value = *config.TimeoutValue
+	}
+	unit := config.TimeoutUnit
+	if unit == "" {
+		unit = store.DefaultAgentOfflineUnit
+	}
+	var factor int64
+	switch unit {
+	case store.TriggerTimeoutUnitSecond:
+		factor = 1
+	case store.TriggerTimeoutUnitMinute:
+		factor = 60
+	case store.TriggerTimeoutUnitHour:
+		factor = 3600
+	default:
+		return store.TriggerConfig{}, errors.New("Agent 离线超时单位无效（second/minute/hour）")
+	}
+	if value <= 0 {
+		return store.TriggerConfig{}, errors.New("Agent 离线超时须为正整数")
+	}
+	const minSeconds = int64(10)
+	const maxSeconds = int64(24 * 3600)
+	if int64(value) > maxSeconds/factor {
+		return store.TriggerConfig{}, errors.New("Agent 离线超时须在 10 秒到 24 小时之间")
+	}
+	seconds := int64(value) * factor
+	if seconds < minSeconds || seconds > maxSeconds {
+		return store.TriggerConfig{}, errors.New("Agent 离线超时须在 10 秒到 24 小时之间")
+	}
+	normalizedValue := value
+	return store.TriggerConfig{TimeoutValue: &normalizedValue, TimeoutUnit: unit}, nil
+}
+
+func normalizeTrafficLoadConfig(config store.TriggerConfig) (store.TriggerConfig, error) {
+	if config.TimeoutValue != nil || config.TimeoutUnit != "" {
+		return store.TriggerConfig{}, errors.New("流量负载触发器只支持阈值配置")
+	}
+	value := store.DefaultTrafficThresholdValue
+	if config.ThresholdValue != nil {
+		value = *config.ThresholdValue
+	}
+	unit := config.ThresholdUnit
+	if unit == "" {
+		unit = store.DefaultTrafficThresholdUnit
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return store.TriggerConfig{}, errors.New("流量负载阈值必须是有限数值")
+	}
+	switch unit {
+	case store.TrafficThresholdUnitPercent:
+		if value <= 0 || value > 100 {
+			return store.TriggerConfig{}, errors.New("流量负载阈值百分比须在 (0, 100] 之间")
+		}
+	case store.TrafficThresholdUnitGB, store.TrafficThresholdUnitTB:
+		if value <= 0 || value > 1000000 {
+			return store.TriggerConfig{}, errors.New("流量负载阈值须在 (0, 1000000] 之间")
+		}
+	default:
+		return store.TriggerConfig{}, errors.New("流量负载阈值单位无效（percent/GB/TB）")
+	}
+	normalizedValue := value
+	return store.TriggerConfig{ThresholdValue: &normalizedValue, ThresholdUnit: unit}, nil
 }
 
 // validateHopOrchestration 校验一张待保存的编排图（spec §4）。边的 FromNode/ToNode 是 nodes 下标。
@@ -130,6 +235,9 @@ func validateOrchestrationGraph(ctx context.Context, st *store.Store, hops []sto
 			if node.ServerID <= 0 {
 				return prefix("服务器节点缺少 server_id")
 			}
+			if !node.Config.IsEmpty() {
+				return prefix("服务器节点不能带触发器配置")
+			}
 			servers = append(servers, i)
 		case store.HopGraphKindTrigger:
 			if node.IsRoot || node.ServerID != 0 || node.ListenPort != 0 || node.Address != "" {
@@ -137,6 +245,9 @@ func validateOrchestrationGraph(ctx context.Context, st *store.Store, hops []sto
 			}
 			if !validTriggerCombo(node.Subject, node.Action) {
 				return prefix("触发器类型无效（%s/%s）", node.Subject, node.Action)
+			}
+			if _, err := normalizeTriggerConfig(node.Subject, node.Action, node.Config); err != nil {
+				return prefix("%v", err)
 			}
 			if node.Priority < 0 || node.Priority > maxHopGraphPriority {
 				return prefix("触发器优先级须在 0-%d", maxHopGraphPriority)
@@ -262,19 +373,20 @@ func validateOrchestrationGraph(ctx context.Context, st *store.Store, hops []sto
 			return prefix("同一服务器同一触发条件只能配置一个触发器")
 		}
 		triggerKeys[key] = true
-		if hops != nil && node.Subject == store.TriggerSubjectPrev && seq == 0 {
-			return prefix("入口跳没有上一跳超时触发器")
-		}
-		if hops != nil && node.Subject == store.TriggerSubjectNext && seq == len(hops)-1 {
-			return prefix("出口跳没有下一跳超时触发器")
-		}
 		if node.Subject == store.TriggerSubjectSelf {
 			ownerSrv, err := st.ServerByID(ctx, graph.Nodes[owner].ServerID)
 			if err != nil {
 				return prefix("触发器所属服务器不存在")
 			}
-			if ownerSrv.IsExternal() || ownerSrv.NonDirect {
-				return prefix("外部直链/非直连服务器没有三网封禁观察")
+			switch node.Action {
+			case store.TriggerActionBanSuspected, store.TriggerActionBanBanned:
+				if ownerSrv.IsExternal() || ownerSrv.NonDirect {
+					return prefix("外部直链/非直连服务器没有三网封禁观察")
+				}
+			case store.TriggerActionAgentOffline, store.TriggerActionTrafficLoad:
+				if ownerSrv.IsExternal() {
+					return prefix("外部直链服务器没有 Agent 与主机流量统计，不能配置该触发器")
+				}
 			}
 		}
 	}
@@ -411,25 +523,55 @@ func validateOrchestrationGraph(ctx context.Context, st *store.Store, hops []sto
 	return nil
 }
 
+// orchestrationGraphFromChainGraph 把规范化后的图转回模板/草稿存储形状（边为 nodes 下标）。
+func orchestrationGraphFromChainGraph(graph store.ChainHopGraph) store.OrchestrationGraph {
+	out := store.OrchestrationGraph{
+		Nodes: make([]store.OrchestrationNodeInput, 0, len(graph.Nodes)),
+		Edges: make([]store.OrchestrationEdgeInput, 0, len(graph.Edges)),
+	}
+	for _, node := range graph.Nodes {
+		input := store.OrchestrationNodeInput{
+			Kind:       node.Kind,
+			ServerID:   node.ServerID,
+			IsRoot:     node.IsRoot,
+			Address:    node.Address,
+			ListenPort: node.ListenPort,
+			Subject:    node.Subject,
+			Action:     node.Action,
+			Priority:   node.Priority,
+		}
+		if node.Kind == store.HopGraphKindTrigger && !node.Config.IsEmpty() {
+			config := node.Config
+			input.Config = &config
+		}
+		out.Nodes = append(out.Nodes, input)
+	}
+	for _, edge := range graph.Edges {
+		out.Edges = append(out.Edges, store.OrchestrationEdgeInput{From: int(edge.FromNode), To: int(edge.ToNode)})
+	}
+	return out
+}
+
 // chainHopOrchestrationDTO 是跳位编排图的 API 表示。
 type chainHopOrchestrationNodeDTO struct {
-	ID            int64  `json:"id"`
-	Kind          string `json:"kind"`
-	ServerID      int64  `json:"server_id,omitempty"`
-	Address       string `json:"address,omitempty"`
-	ListenPort    int    `json:"listen_port,omitempty"`
-	Subject       string `json:"subject,omitempty"`
-	Action        string `json:"action,omitempty"`
-	Priority      int    `json:"priority"`
-	IsRoot        bool   `json:"is_root,omitempty"`
-	Active        bool   `json:"active,omitempty"`
-	OwnerServerID int64  `json:"owner_server_id,omitempty"`
-	Alias         string `json:"alias,omitempty"`
-	CountryCode   string `json:"country_code,omitempty"`
-	Location      string `json:"location,omitempty"`
-	KindOfServer  string `json:"kind_of_server,omitempty"`
-	Online        bool   `json:"online"`
-	Banned        bool   `json:"banned"`
+	ID            int64                `json:"id"`
+	Kind          string               `json:"kind"`
+	ServerID      int64                `json:"server_id,omitempty"`
+	Address       string               `json:"address,omitempty"`
+	ListenPort    int                  `json:"listen_port,omitempty"`
+	Subject       string               `json:"subject,omitempty"`
+	Action        string               `json:"action,omitempty"`
+	Priority      int                  `json:"priority"`
+	IsRoot        bool                 `json:"is_root,omitempty"`
+	Active        bool                 `json:"active,omitempty"`
+	OwnerServerID int64                `json:"owner_server_id,omitempty"`
+	Alias         string               `json:"alias,omitempty"`
+	CountryCode   string               `json:"country_code,omitempty"`
+	Location      string               `json:"location,omitempty"`
+	KindOfServer  string               `json:"kind_of_server,omitempty"`
+	Online        bool                 `json:"online"`
+	Banned        bool                 `json:"banned"`
+	Config        *store.TriggerConfig `json:"config,omitempty"`
 }
 
 type chainHopOrchestrationEdgeDTO struct {
@@ -480,6 +622,18 @@ func (s *Server) buildHopOrchestrationDTO(hop store.ChainHop, graph *store.Chain
 			Address: node.Address, ListenPort: node.ListenPort,
 			Subject: node.Subject, Action: node.Action, Priority: node.Priority,
 			IsRoot: node.IsRoot, OwnerServerID: owners[node.ID],
+		}
+		if node.Kind == store.HopGraphKindTrigger {
+			config := node.Config
+			if config.IsEmpty() && node.Subject == store.TriggerSubjectSelf &&
+				(node.Action == store.TriggerActionAgentOffline || node.Action == store.TriggerActionTrafficLoad) {
+				if normalized, err := normalizeTriggerConfig(node.Subject, node.Action, config); err == nil {
+					config = normalized
+				}
+			}
+			if !config.IsEmpty() {
+				dto.Config = &config
+			}
 		}
 		if node.Kind == store.HopGraphKindServer {
 			dto.Active = node.ServerID == hop.ServerID
