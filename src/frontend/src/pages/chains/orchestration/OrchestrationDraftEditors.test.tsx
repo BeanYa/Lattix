@@ -691,6 +691,98 @@ it('uses pending v2 materialization with ack v1 and stale catalog through apply,
   expect(apply.mock.lastCall?.[0].nodes[2].listen_port).toBe(7000)
 })
 
+it('loads and applies Agent 离线/流量负载 trigger config through draft editor', async () => {
+  const hop = {
+    seq: 0,
+    server_id: 1,
+    server_alias: 'Root',
+    role: 'entry',
+    forward_port: 8443,
+    address: '',
+  } as ChainHop
+  const chain = {
+    id: 9,
+    name: 'Config',
+    hops: [hop],
+    entry_port: 8443,
+    desired_revision_id: 0,
+  } as Chain
+  const value = {
+    nodes: [
+      { kind: 'server' as const, server_id: 1, is_root: true, listen_port: 8443 },
+      {
+        kind: 'trigger' as const,
+        subject: 'self' as const,
+        action: 'agent_offline' as const,
+        priority: 2,
+        config: { timeout_value: 10, timeout_unit: 'second' as const },
+      },
+      { kind: 'server' as const, server_id: 2, listen_port: 443 },
+      {
+        kind: 'trigger' as const,
+        subject: 'self' as const,
+        action: 'traffic_load' as const,
+        priority: 0,
+        config: { threshold_value: 0.5, threshold_unit: 'TB' as const },
+      },
+    ],
+    edges: [
+      { from: 0, to: 1 },
+      { from: 1, to: 2 },
+      { from: 0, to: 3 },
+      { from: 3, to: 2 },
+    ],
+  }
+  const apply = vi.fn()
+  await act(async () =>
+    root.render(
+      <DraftOrchestrationEditor
+        chain={chain}
+        hop={hop}
+        value={value}
+        templates={[]}
+        servers={[server, { ...server, id: 2, alias: 'Backup' }]}
+        onClose={() => {}}
+        onApply={apply}
+      />,
+    ),
+  )
+  const offlineValue = document.body.querySelector<HTMLInputElement>(
+    '[aria-label="Agent 离线超时数值"]',
+  )!
+  const offlineUnit = document.body.querySelector<HTMLSelectElement>(
+    '[aria-label="Agent 离线超时单位"]',
+  )!
+  const trafficValue =
+    document.body.querySelector<HTMLInputElement>('[aria-label="流量负载阈值数值"]')!
+  const trafficUnit =
+    document.body.querySelector<HTMLSelectElement>('[aria-label="流量负载阈值单位"]')!
+  expect(offlineValue.value).toBe('10')
+  expect(offlineUnit.value).toBe('second')
+  expect(trafficValue.value).toBe('0.5')
+  expect(trafficUnit.value).toBe('TB')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      offlineValue,
+      '15',
+    )
+    offlineValue.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('应用编排').click())
+  const applied = apply.mock.lastCall?.[0]
+  expect(
+    applied.nodes.find((node: { action?: string }) => node.action === 'agent_offline'),
+  ).toMatchObject({
+    priority: 2,
+    config: { timeout_value: 15, timeout_unit: 'second' },
+  })
+  expect(
+    applied.nodes.find((node: { action?: string }) => node.action === 'traffic_load'),
+  ).toMatchObject({
+    config: { threshold_value: 0.5, threshold_unit: 'TB' },
+  })
+})
+
 it('refreshes changed save impacts while retaining the edited graph and requires confirmation again', async () => {
   const template: OrchestrationTemplate = {
     id: 7,

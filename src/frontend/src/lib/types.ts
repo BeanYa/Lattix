@@ -600,15 +600,26 @@ export interface ChainFailoverEvent {
   created_at: string
 }
 
+export type TriggerTimeoutUnit = 'second' | 'minute' | 'hour'
+export type TrafficThresholdUnit = 'percent' | 'GB' | 'TB'
+
+export interface TriggerConfig {
+  timeout_value?: number
+  timeout_unit?: TriggerTimeoutUnit
+  threshold_value?: number
+  threshold_unit?: TrafficThresholdUnit
+}
+
 export interface OrchestrationNode {
   id: number
   kind: 'server' | 'trigger'
   server_id?: number
   address?: string
   listen_port?: number
-  subject?: 'self' | 'prev' | 'next' | 'root'
-  action?: 'ban_suspected' | 'ban_banned' | 'segment_timeout' | 'recovered'
+  subject?: 'self' | 'root'
+  action?: 'ban_suspected' | 'ban_banned' | 'agent_offline' | 'traffic_load' | 'recovered'
   priority: number
+  config?: TriggerConfig
   is_root?: boolean
   active?: boolean
   owner_server_id?: number
@@ -645,9 +656,10 @@ export interface HopOrchestrationNodeInput {
   is_root?: boolean
   address?: string
   listen_port?: number
-  subject?: 'self' | 'prev' | 'next' | 'root'
-  action?: 'ban_suspected' | 'ban_banned' | 'segment_timeout' | 'recovered'
+  subject?: 'self' | 'root'
+  action?: 'ban_suspected' | 'ban_banned' | 'agent_offline' | 'traffic_load' | 'recovered'
   priority?: number
+  config?: TriggerConfig
 }
 
 export interface OrchestrationGraph {

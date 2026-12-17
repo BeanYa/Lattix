@@ -68,6 +68,7 @@ const FAILOVER_REASON_LABELS: Record<string, string> = {
   pair_unreachable: '段间连通超时',
   quota_exhausted: '流量配额耗尽',
   agent_offline: 'Agent 离线超时',
+  traffic_load: '流量负载超阈值',
   failback: '主节点恢复回切',
   manual_switch: '管理员手动切换',
 }

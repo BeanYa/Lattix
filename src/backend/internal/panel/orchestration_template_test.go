@@ -402,31 +402,18 @@ func TestChainEditPreservesUnmentionedTemplateBinding(t *testing.T) {
 	}
 }
 
-func TestTemplateBindingValidatesBoundaryBeforeCreate(t *testing.T) {
+func TestTemplateRejectsLegacyTimeoutTrigger(t *testing.T) {
 	s, st, _, ids := setupOrchestrationHandler(t)
 	r := templateForTest(ids["A1"], ids["A2"])
-	r.Nodes[1].Subject = store.TriggerSubjectPrev
-	r.Nodes[1].Action = store.TriggerActionSegmentTimeout
-	tpl := saveTemplateForTest(t, s, r)
-	ctx := t.Context()
-	before, err := st.ListChains(ctx)
-	if err != nil {
-		t.Fatal(err)
+	r.Nodes[1].Subject = "prev"
+	r.Nodes[1].Action = "segment_timeout"
+	env := callTemplateHandler(t, s.handleSaveOrchestrationTemplate, r)
+	if env.Code != "INVALID_ARGUMENT" || !strings.Contains(env.Message, "触发器类型无效") {
+		t.Fatalf("legacy timeout template should be rejected: %+v", env)
 	}
-	_, env := postCreateChain(t, s, createChainRequest{
-		Name: "invalid entrance", Hops: []chainHopRef{{ServerID: ids["A1"]}, {ServerID: ids["B1"]}},
-		Node: createNodeRequest{Protocol: "trojan"}, Orchestrations: []orchestrationDraft{{Seq: 0, TemplateID: tpl.ID}},
-	})
-	if env.Code != "INVALID_ARGUMENT" || !strings.Contains(env.Message, "上一跳") {
-		t.Fatalf("unusable entrance template was accepted: %+v", env)
-	}
-	after, err := st.ListChains(ctx)
-	if err != nil || len(after) != len(before) {
-		t.Fatalf("invalid binding wrote a chain: %+v, %v", after, err)
-	}
-	uses, err := st.TemplateUses(ctx, tpl.ID)
-	if err != nil || len(uses) != 0 {
-		t.Fatalf("invalid binding was stored: %+v, %v", uses, err)
+	templates, err := st.OrchestrationTemplates(t.Context())
+	if err != nil || len(templates) != 0 {
+		t.Fatalf("invalid template was stored: %+v, %v", templates, err)
 	}
 }
 
@@ -517,5 +504,52 @@ func TestTemplateSyncFailureKeepsBindingThroughRetry(t *testing.T) {
 	g, err = st.ChainHopGraph(ctx, id, 0)
 	if err != nil || g == nil || g.SyncPending || g.Binding == nil || g.Binding.Revision != updated.Revision || g.Nodes[2].ListenPort != 0 {
 		t.Fatalf("retry failed to acknowledge the published template: %+v, %v", g, err)
+	}
+}
+
+func TestTemplateNormalizesTriggerConfig(t *testing.T) {
+	s, st, _, ids := setupOrchestrationHandler(t)
+	timeout := 10
+	threshold := 0.5
+	req := templateRequest{Name: "trigger-config", OrchestrationGraph: store.OrchestrationGraph{
+		Nodes: []store.OrchestrationNodeInput{
+			{Kind: store.HopGraphKindServer, IsRoot: true, ServerID: ids["A1"], ListenPort: 4421},
+			{Kind: store.HopGraphKindTrigger, Subject: store.TriggerSubjectSelf, Action: store.TriggerActionAgentOffline,
+				Config: &store.TriggerConfig{TimeoutValue: &timeout, TimeoutUnit: store.TriggerTimeoutUnitSecond}},
+			{Kind: store.HopGraphKindTrigger, Subject: store.TriggerSubjectSelf, Action: store.TriggerActionTrafficLoad,
+				Config: &store.TriggerConfig{ThresholdValue: &threshold, ThresholdUnit: store.TrafficThresholdUnitTB}},
+			{Kind: store.HopGraphKindServer, ServerID: ids["A2"], ListenPort: 7000},
+		},
+		Edges: []store.OrchestrationEdgeInput{{From: 0, To: 1}, {From: 0, To: 2}, {From: 1, To: 3}, {From: 2, To: 3}},
+	}}
+	tpl := saveTemplateForTest(t, s, req)
+	if len(tpl.Nodes) != 4 || tpl.Nodes[1].Config == nil || tpl.Nodes[1].Config.TimeoutValue == nil || *tpl.Nodes[1].Config.TimeoutValue != 10 || tpl.Nodes[1].Config.TimeoutUnit != store.TriggerTimeoutUnitSecond {
+		t.Fatalf("offline template config = %+v", tpl.Nodes)
+	}
+	if tpl.Nodes[2].Config == nil || tpl.Nodes[2].Config.ThresholdValue == nil || *tpl.Nodes[2].Config.ThresholdValue != 0.5 || tpl.Nodes[2].Config.ThresholdUnit != store.TrafficThresholdUnitTB {
+		t.Fatalf("traffic template config = %+v", tpl.Nodes)
+	}
+	chainID := createBoundChain(t, s, ids, tpl)
+	graph, err := st.ChainHopGraph(t.Context(), chainID, 0)
+	if err != nil || graph == nil || len(graph.Nodes) != 4 {
+		t.Fatalf("bound graph = %+v, %v", graph, err)
+	}
+	if graph.Nodes[1].Config.TimeoutValue == nil || *graph.Nodes[1].Config.TimeoutValue != 10 {
+		t.Fatalf("bound graph offline config = %+v", graph.Nodes[1].Config)
+	}
+	if graph.Nodes[2].Config.ThresholdValue == nil || *graph.Nodes[2].Config.ThresholdValue != 0.5 {
+		t.Fatalf("bound graph traffic config = %+v", graph.Nodes[2].Config)
+	}
+
+	// 省略 config 的新触发器模板保存时补齐默认值。
+	req.Name = "trigger-defaults"
+	req.Nodes[1].Config = nil
+	req.Nodes[2].Config = nil
+	tpl = saveTemplateForTest(t, s, req)
+	if tpl.Nodes[1].Config == nil || *tpl.Nodes[1].Config.TimeoutValue != 5 || tpl.Nodes[1].Config.TimeoutUnit != store.TriggerTimeoutUnitMinute {
+		t.Fatalf("default offline config = %+v", tpl.Nodes[1].Config)
+	}
+	if tpl.Nodes[2].Config == nil || *tpl.Nodes[2].Config.ThresholdValue != 80 || tpl.Nodes[2].Config.ThresholdUnit != store.TrafficThresholdUnitPercent {
+		t.Fatalf("default traffic config = %+v", tpl.Nodes[2].Config)
 	}
 }

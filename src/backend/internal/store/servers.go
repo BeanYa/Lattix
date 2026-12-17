@@ -292,12 +292,13 @@ func (s *Store) RecordServerConnected(ctx context.Context, id int64, reconnect b
 	if reconnect {
 		_, err := s.conn.ExecContext(ctx, `UPDATE servers SET
 			last_connected_at = CURRENT_TIMESTAMP,
+			last_disconnected_at = NULL,
 			last_reconnected_at = CURRENT_TIMESTAMP,
 			reconnect_count = reconnect_count + 1 WHERE id = ?`, id)
 		return err
 	}
 	_, err := s.conn.ExecContext(ctx,
-		`UPDATE servers SET last_connected_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
+		`UPDATE servers SET last_connected_at = CURRENT_TIMESTAMP, last_disconnected_at = NULL WHERE id = ?`, id)
 	return err
 }
 

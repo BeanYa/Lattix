@@ -607,7 +607,7 @@ func (s *Store) AllChainHopGraphs(ctx context.Context) (map[int64]map[int]ChainH
 	}
 
 	nodeRows, err := s.conn.QueryContext(ctx, `SELECT chain_id, seq, id, kind, server_id, address, listen_port,
-		trigger_subject, trigger_action, priority, is_root, ordinal
+		trigger_subject, trigger_action, priority, is_root, ordinal, trigger_config
 		FROM chain_hop_graph_nodes ORDER BY chain_id, seq, ordinal, id`)
 	if err != nil {
 		return nil, err
@@ -619,8 +619,9 @@ func (s *Store) AllChainHopGraphs(ctx context.Context) (map[int64]map[int]ChainH
 		var serverID sql.NullInt64
 		var subject, action sql.NullString
 		var isRoot int
+		var configJSON string
 		if err := nodeRows.Scan(&chainID, &seq, &n.ID, &n.Kind, &serverID, &n.Address, &n.ListenPort,
-			&subject, &action, &n.Priority, &isRoot, &n.Ordinal); err != nil {
+			&subject, &action, &n.Priority, &isRoot, &n.Ordinal, &configJSON); err != nil {
 			nodeRows.Close()
 			return nil, err
 		}
@@ -628,6 +629,10 @@ func (s *Store) AllChainHopGraphs(ctx context.Context) (map[int64]map[int]ChainH
 		n.Subject = subject.String
 		n.Action = action.String
 		n.IsRoot = isRoot == 1
+		if err := decodeTriggerConfig(configJSON, &n.Config); err != nil {
+			nodeRows.Close()
+			return nil, err
+		}
 		graphs := out[chainID]
 		if graphs == nil {
 			continue

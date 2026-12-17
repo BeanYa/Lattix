@@ -12,14 +12,15 @@ import (
 var ErrTemplateConflict = errors.New("模板或关联链路已变化，请刷新后重试")
 
 type OrchestrationNodeInput struct {
-	Kind       string `json:"kind"`
-	ServerID   int64  `json:"server_id,omitempty"`
-	IsRoot     bool   `json:"is_root,omitempty"`
-	Address    string `json:"address,omitempty"`
-	ListenPort int    `json:"listen_port,omitempty"`
-	Subject    string `json:"subject,omitempty"`
-	Action     string `json:"action,omitempty"`
-	Priority   int    `json:"priority,omitempty"`
+	Kind       string         `json:"kind"`
+	ServerID   int64          `json:"server_id,omitempty"`
+	IsRoot     bool           `json:"is_root,omitempty"`
+	Address    string         `json:"address,omitempty"`
+	ListenPort int            `json:"listen_port,omitempty"`
+	Subject    string         `json:"subject,omitempty"`
+	Action     string         `json:"action,omitempty"`
+	Priority   int            `json:"priority,omitempty"`
+	Config     *TriggerConfig `json:"config,omitempty"`
 }
 type OrchestrationEdgeInput struct {
 	From int `json:"from"`

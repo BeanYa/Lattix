@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -13,17 +14,56 @@ const (
 	HopGraphKindTrigger = "trigger"
 
 	TriggerSubjectSelf = "self"
-	TriggerSubjectPrev = "prev"
-	TriggerSubjectNext = "next"
 	TriggerSubjectRoot = "root"
 
-	TriggerActionBanSuspected   = "ban_suspected"
-	TriggerActionBanBanned      = "ban_banned"
-	TriggerActionSegmentTimeout = "segment_timeout"
-	TriggerActionRecovered      = "recovered"
+	TriggerActionBanSuspected = "ban_suspected"
+	TriggerActionBanBanned    = "ban_banned"
+	TriggerActionAgentOffline = "agent_offline"
+	TriggerActionTrafficLoad  = "traffic_load"
+	TriggerActionRecovered    = "recovered"
+
+	// Agent 离线触发器时间单位与默认值。
+	TriggerTimeoutUnitSecond = "second"
+	TriggerTimeoutUnitMinute = "minute"
+	TriggerTimeoutUnitHour   = "hour"
+	DefaultAgentOfflineValue = 5
+	DefaultAgentOfflineUnit  = TriggerTimeoutUnitMinute
+
+	// 流量负载触发器阈值单位与默认值。
+	TrafficThresholdUnitPercent  = "percent"
+	TrafficThresholdUnitGB       = "GB"
+	TrafficThresholdUnitTB       = "TB"
+	DefaultTrafficThresholdValue = 80.0
+	DefaultTrafficThresholdUnit  = TrafficThresholdUnitPercent
 
 	DefaultHopGraphCooldownSec = 300
 )
+
+// TriggerConfig 是触发器节点的配置 JSON（落库列 trigger_config）。
+// 仅 agent_offline 使用 timeout_* 字段，仅 traffic_load 使用 threshold_* 字段；
+// 指针用于区分字段缺省（应用默认值）与显式非法值 0。
+type TriggerConfig struct {
+	TimeoutValue   *int     `json:"timeout_value,omitempty"`
+	TimeoutUnit    string   `json:"timeout_unit,omitempty"`
+	ThresholdValue *float64 `json:"threshold_value,omitempty"`
+	ThresholdUnit  string   `json:"threshold_unit,omitempty"`
+}
+
+// IsEmpty 报告配置是否未包含任何字段。
+func (c TriggerConfig) IsEmpty() bool {
+	return c.TimeoutValue == nil && c.TimeoutUnit == "" && c.ThresholdValue == nil && c.ThresholdUnit == ""
+}
+
+func decodeTriggerConfig(raw string, dst *TriggerConfig) error {
+	*dst = TriggerConfig{}
+	if raw == "" || raw == "{}" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(raw), dst); err != nil {
+		return fmt.Errorf("decode hop graph node config: %w", err)
+	}
+	return nil
+}
 
 // ChainHopGraph 是一条链路某个跳位的编排图（根=该跳原服务器）。
 type ChainHopGraph struct {
@@ -49,6 +89,7 @@ type ChainHopGraphNode struct {
 	Priority   int
 	IsRoot     bool
 	Ordinal    int
+	Config     TriggerConfig
 }
 
 // ChainHopGraphEdge 是一条有向边（server→trigger 或 trigger→server）。
@@ -120,11 +161,15 @@ func replaceChainHopGraphTx(ctx context.Context, tx sqlTx, chainID int64, seq in
 		if n.ServerID > 0 {
 			serverID = n.ServerID
 		}
+		configJSON, err := json.Marshal(n.Config)
+		if err != nil {
+			return fmt.Errorf("marshal hop graph node config: %w", err)
+		}
 		res, err := tx.ExecContext(ctx, `INSERT INTO chain_hop_graph_nodes
-			(chain_id, seq, kind, server_id, address, listen_port, trigger_subject, trigger_action, priority, is_root, ordinal)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(chain_id, seq, kind, server_id, address, listen_port, trigger_subject, trigger_action, priority, is_root, ordinal, trigger_config)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			chainID, seq, n.Kind, serverID, n.Address, n.ListenPort,
-			nullableString(n.Subject), nullableString(n.Action), n.Priority, boolInt(n.IsRoot), i)
+			nullableString(n.Subject), nullableString(n.Action), n.Priority, boolInt(n.IsRoot), i, string(configJSON))
 		if err != nil {
 			return fmt.Errorf("insert hop graph node: %w", err)
 		}
@@ -190,7 +235,7 @@ func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]Chai
 		return out, nil
 	}
 	nodeRows, err := s.conn.QueryContext(ctx, `SELECT id, seq, kind, server_id, address, listen_port,
-		trigger_subject, trigger_action, priority, is_root, ordinal
+		trigger_subject, trigger_action, priority, is_root, ordinal, trigger_config
 		FROM chain_hop_graph_nodes WHERE chain_id=? ORDER BY seq, ordinal, id`, chainID)
 	if err != nil {
 		return nil, err
@@ -201,8 +246,9 @@ func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]Chai
 		var serverID sql.NullInt64
 		var subject, action sql.NullString
 		var isRoot int
+		var configJSON string
 		if err := nodeRows.Scan(&n.ID, &seq, &n.Kind, &serverID, &n.Address, &n.ListenPort,
-			&subject, &action, &n.Priority, &isRoot, &n.Ordinal); err != nil {
+			&subject, &action, &n.Priority, &isRoot, &n.Ordinal, &configJSON); err != nil {
 			nodeRows.Close()
 			return nil, err
 		}
@@ -210,6 +256,10 @@ func (s *Store) ChainHopGraphs(ctx context.Context, chainID int64) (map[int]Chai
 		n.Subject = subject.String
 		n.Action = action.String
 		n.IsRoot = isRoot == 1
+		if err := decodeTriggerConfig(configJSON, &n.Config); err != nil {
+			nodeRows.Close()
+			return nil, err
+		}
 		g := out[seq]
 		g.Nodes = append(g.Nodes, n)
 		out[seq] = g

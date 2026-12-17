@@ -18,6 +18,7 @@ const (
 	FailoverReasonUnreachable    = "pair_unreachable"
 	FailoverReasonQuotaExhausted = "quota_exhausted"
 	FailoverReasonAgentOffline   = "agent_offline"
+	FailoverReasonTrafficLoad    = "traffic_load"
 	FailoverReasonFailback       = "failback"
 	FailoverReasonManualSwitch   = "manual_switch"
 )

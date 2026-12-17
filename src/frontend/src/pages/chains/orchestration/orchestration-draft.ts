@@ -7,11 +7,39 @@ import type {
   OrchestrationParamOverride,
   OrchestrationTemplate,
   Server,
+  TriggerConfig,
 } from '@/lib/types'
 import { isServerOnline } from '@/lib/server-state'
 import type { EditorState } from './orchestration-graph'
 
 const clone = <T>(value: T): T => structuredClone(value)
+
+function triggerConfigFromEditorNode(
+  node: EditorState['nodes'][number],
+): TriggerConfig | undefined {
+  if (node.subject !== 'self') return undefined
+  const parse = (raw: string | undefined) => {
+    const text = (raw ?? '').trim()
+    if (text === '') return undefined
+    const value = Number(text)
+    return Number.isFinite(value) ? value : undefined
+  }
+  if (node.action === 'agent_offline') {
+    const value = parse(node.timeoutValue)
+    return {
+      ...(value !== undefined ? { timeout_value: value } : {}),
+      timeout_unit: node.timeoutUnit ?? 'minute',
+    }
+  }
+  if (node.action === 'traffic_load') {
+    const value = parse(node.thresholdValue)
+    return {
+      ...(value !== undefined ? { threshold_value: value } : {}),
+      threshold_unit: node.thresholdUnit ?? 'percent',
+    }
+  }
+  return undefined
+}
 
 export function draftFromTemplate(template: OrchestrationTemplate): OrchestrationDraft {
   return {
@@ -52,6 +80,7 @@ export function draftFromHop(hop: ChainHop): OrchestrationDraft {
       subject: node.subject,
       action: node.action,
       priority: node.priority,
+      ...(node.config ? { config: clone(node.config) } : {}),
     })),
     edges: graph.edges.flatMap((edge) => {
       const from = indexes.get(edge.from),
@@ -191,6 +220,9 @@ export function graphFromEditorState(state: EditorState): OrchestrationGraph {
             subject: node.subject,
             action: node.action,
             priority: Number(node.priority) || 0,
+            ...(triggerConfigFromEditorNode(node)
+              ? { config: triggerConfigFromEditorNode(node) }
+              : {}),
           },
     ),
     edges: state.edges.flatMap((edge) => {

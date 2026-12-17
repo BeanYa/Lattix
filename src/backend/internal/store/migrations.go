@@ -43,7 +43,9 @@ import (
 // subscription_rule_artifact_cache，subscription_files / subscription_rule_files
 // 增加 content_sha256（旧内联 content 行保留可读），subscription_snapshots 增加
 // base_url（按需渲染 -pre 预览时保持原发布地址语义）。
-const schemaVersion = 41
+// v42: 自动编排触发器改造——chain_hop_graph_nodes 新增 trigger_config（JSON，默认 '{}'）；
+// 一次性清理上一跳/下一跳超时触发器及其孤儿备选节点，并同步清理编排模板。
+const schemaVersion = 42
 
 type columnMigration struct {
 	name       string
@@ -206,6 +208,9 @@ func migrateSchema(tx sqlTx) error {
 		"chain_hops": {
 			{"address", "TEXT NOT NULL DEFAULT ''"},
 		},
+		"chain_hop_graph_nodes": {
+			{"trigger_config", "TEXT NOT NULL DEFAULT '{}'"},
+		},
 		"chain_revision_tasks": {
 			{"attempts", "INTEGER NOT NULL DEFAULT 0"},
 		},
@@ -302,6 +307,9 @@ func migrateSchema(tx sqlTx) error {
 		return err
 	}
 	if err := migrateChainRollbackTable(tx); err != nil {
+		return err
+	}
+	if err := migrateLegacyOrchestrationTriggers(tx); err != nil {
 		return err
 	}
 	return migratePerformanceIndexes(tx)

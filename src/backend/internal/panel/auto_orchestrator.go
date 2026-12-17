@@ -188,9 +188,10 @@ func (o *AutoOrchestrator) OnLatencyReport(ctx context.Context, fromServerID int
 	}
 }
 
-// OnTelemetryMetrics 在主机遥测更新网卡字节后检查当期流量配额是否耗尽。
-// 只查询当前服务器的流量计划（ServerTrafficPlanByServerID），并按服务器节流
-// （默认 10s 一次），避免每台服务器每帧全表扫描 server_traffic_plans + 重复读时区。
+// OnTelemetryMetrics 在主机遥测更新网卡字节后检查当期流量配额是否耗尽，
+// 并在通过按服务器节流（默认 10s 一次）后投递评估事件，确保流量负载触发器
+// 跨过阈值时能及时唤醒编排 worker。无流量计划的服务器同样发出事件（GB/TB
+// 绝对阈值按自然月兜底计算，不依赖 quota_bytes）。
 func (o *AutoOrchestrator) OnTelemetryMetrics(ctx context.Context, serverID int64) {
 	if o == nil {
 		return
@@ -216,29 +217,61 @@ func (o *AutoOrchestrator) OnTelemetryMetrics(ctx context.Context, serverID int6
 		o.mu.Unlock()
 		return
 	}
-	if !ok || plan.QuotaBytes == nil || *plan.QuotaBytes <= 0 {
-		return
-	}
-	loc := o.s.inspectionLocation(ctx)
-	usage, err := o.s.serverTrafficUsageAt(ctx, serverID, plan, loc, time.Now().In(loc))
-	if err != nil {
+	if ok && plan.QuotaBytes != nil && *plan.QuotaBytes > 0 {
+		loc := o.s.inspectionLocation(ctx)
+		usage, err := o.s.serverTrafficUsageAt(ctx, serverID, plan, loc, time.Now().In(loc))
+		if err != nil {
+			o.mu.Lock()
+			delete(o.quotaCheckedAt, serverID)
+			o.mu.Unlock()
+			return
+		}
+		exhausted := usage.Used >= *plan.QuotaBytes
 		o.mu.Lock()
-		delete(o.quotaCheckedAt, serverID)
+		o.quotaExhausted[serverID] = exhausted
 		o.mu.Unlock()
+	} else {
+		o.mu.Lock()
+		delete(o.quotaExhausted, serverID)
+		o.mu.Unlock()
+	}
+	o.emit(HealthEvent{Kind: HealthEventQuotaCheck, ServerID: serverID})
+}
+
+// initOfflineSince 在面板启动（Run）时初始化当前离线服务器的离线起点。
+// 只对当前不在线的托管服务器计时，并统一从本次启动（而非可能过期的历史
+// last_disconnected_at）起算，给予 Agent 重连宽限，避免刚重启就瞬时误切。
+func (o *AutoOrchestrator) initOfflineSince(ctx context.Context) {
+	if o == nil || o.s == nil || o.s.st == nil {
 		return
 	}
-	exhausted := usage.Used >= *plan.QuotaBytes
+	servers, err := o.s.st.ListServers(ctx)
+	if err != nil {
+		log.Printf("auto_orchestrator: init offline state: %v", err)
+		return
+	}
+	boot := time.Now()
 	o.mu.Lock()
-	prev := o.quotaExhausted[serverID]
-	o.quotaExhausted[serverID] = exhausted
-	o.mu.Unlock()
-	if exhausted || prev != exhausted {
-		o.emit(HealthEvent{Kind: HealthEventQuotaCheck, ServerID: serverID})
+	defer o.mu.Unlock()
+	for i := range servers {
+		srv := &servers[i]
+		if srv.IsExternal() {
+			delete(o.offlineSince, srv.ID)
+			continue
+		}
+		if o.s.req == nil || o.s.req.IsOnline(srv.ID) {
+			delete(o.offlineSince, srv.ID)
+			continue
+		}
+		if _, exists := o.offlineSince[srv.ID]; !exists {
+			o.offlineSince[srv.ID] = boot
+		}
 	}
 }
 
 // Run 启动单协程防抖协调 Worker：合并短时间内的突发事件并定期巡检离线超时与冷却期回切。
 func (o *AutoOrchestrator) Run(ctx context.Context) {
+	o.initOfflineSince(ctx)
 	if o.workers != nil {
 		o.workers.Start(ctx)
 	}
@@ -336,8 +369,8 @@ type orchestratorSnapshot struct {
 	banWatches     map[int64]store.ServerBanWatch
 	pairWatches    map[[2]int64]store.ServerPairWatch
 	quotaExhausted map[int64]bool
-	quotaUsed      map[int64]int64
-	quotaLimit     map[int64]int64
+	trafficUsed    map[int64]int64 // 当前计费周期已用流量（按 accounting_mode 折算）
+	trafficQuota   map[int64]int64 // 当前计费周期流量配额（仅设置了 quota_bytes>0 的服务器）
 	now            time.Time
 }
 
@@ -364,56 +397,77 @@ func (o *AutoOrchestrator) loadSnapshot(ctx context.Context) (*orchestratorSnaps
 	}
 	loc := o.s.inspectionLocation(ctx)
 	today := time.Now().In(loc)
-	quotaExhausted := make(map[int64]bool)
-	quotaUsed := make(map[int64]int64)
-	quotaLimit := make(map[int64]int64)
-	var daily map[int64]map[string]store.NetworkUsageTotals
-	if earliest := earliestTrafficPeriodStart(plans, loc, today); earliest != "" {
-		loaded, derr := o.s.st.NetworkUsageDailyRange(ctx, earliest, today.Format("2006-01-02"))
-		if derr != nil {
-			log.Printf("auto_orchestrator: load network usage: %v", derr)
-		} else {
-			daily = loaded
-		}
+	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, loc)
+	monthStartDate := monthStart.Format("2006-01-02")
+	todayDate := today.Format("2006-01-02")
+	earliest := earliestTrafficPeriodStart(plans, loc, today)
+	if earliest == "" || monthStartDate < earliest {
+		earliest = monthStartDate
 	}
+	var daily map[int64]map[string]store.NetworkUsageTotals
+	loaded, derr := o.s.st.NetworkUsageDailyRange(ctx, earliest, todayDate)
+	if derr != nil {
+		log.Printf("auto_orchestrator: load network usage: %v", derr)
+	} else {
+		daily = loaded
+	}
+	quotaExhausted := make(map[int64]bool)
+	trafficUsed := make(map[int64]int64)
+	trafficQuota := make(map[int64]int64)
 	usages := computeTrafficUsageBatch(plans, daily, loc, today)
 	for srvID, plan := range plans {
-		if plan.QuotaBytes == nil || *plan.QuotaBytes <= 0 {
-			continue
-		}
 		result, ok := usages[srvID]
 		if !ok || result.err != nil {
 			continue
 		}
 		usage := result.usage
-		quotaUsed[srvID] = usage.Used
-		quotaLimit[srvID] = *plan.QuotaBytes
-		if usage.Used >= *plan.QuotaBytes {
-			quotaExhausted[srvID] = true
+		trafficUsed[srvID] = usage.Used
+		if plan.QuotaBytes != nil && *plan.QuotaBytes > 0 {
+			trafficQuota[srvID] = *plan.QuotaBytes
+			if usage.Used >= *plan.QuotaBytes {
+				quotaExhausted[srvID] = true
+			}
 		}
+	}
+	// 未配置流量计划的服务器：流量负载触发器的 GB/TB 绝对阈值默认按自然月 1 日起算、
+	// bidirectional（上行 + 下行）累计主机网卡流量，与计费周期口径保持直观一致。
+	for i := range servers {
+		srvID := servers[i].ID
+		if _, hasPlan := plans[srvID]; hasPlan {
+			continue
+		}
+		var txBytes, rxBytes int64
+		for usageDate, totals := range daily[srvID] {
+			if usageDate < monthStartDate || usageDate > todayDate {
+				continue
+			}
+			txBytes += totals.TX
+			rxBytes += totals.RX
+		}
+		trafficUsed[srvID] = txBytes + rxBytes
 	}
 	return &orchestratorSnapshot{
 		servers:        srvMap,
 		banWatches:     banWatches,
 		pairWatches:    pairWatches,
 		quotaExhausted: quotaExhausted,
-		quotaUsed:      quotaUsed,
-		quotaLimit:     quotaLimit,
+		trafficUsed:    trafficUsed,
+		trafficQuota:   trafficQuota,
 		now:            time.Now().UTC(),
 	}, nil
 }
 
+// serverOfflineDuration 返回服务器离线时长；未记录起点时从本次观测起算并写入，
+// 不再回退到可能过期的 last_disconnected_at（重启/重连安全）。
 func (o *AutoOrchestrator) serverOfflineDuration(srv *store.Server, now time.Time) time.Duration {
 	o.mu.Lock()
 	since, ok := o.offlineSince[srv.ID]
+	if !ok {
+		since = now
+		o.offlineSince[srv.ID] = since
+	}
 	o.mu.Unlock()
-	if ok {
-		return now.Sub(since)
-	}
-	if srv.LastDisconnectedAt != nil {
-		return now.Sub(*srv.LastDisconnectedAt)
-	}
-	return 0
+	return now.Sub(since)
 }
 
 // isCandidateHealthy 判断一个候选服务器在指定跳位上是否满足健康与拓扑约束。

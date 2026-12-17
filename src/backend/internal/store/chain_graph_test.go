@@ -99,6 +99,48 @@ func TestChainHopGraphReplaceReadAndDelete(t *testing.T) {
 	}
 }
 
+func TestChainHopGraphTriggerConfigRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, chainID, ids := graphFixture(t)
+	a1, a2 := ids[0], ids[1]
+	timeout := 10
+	threshold := 0.5
+	nodes := []ChainHopGraphNode{
+		{Kind: HopGraphKindServer, ServerID: a1, IsRoot: true},
+		{Kind: HopGraphKindTrigger, Subject: TriggerSubjectSelf, Action: TriggerActionAgentOffline,
+			Config: TriggerConfig{TimeoutValue: &timeout, TimeoutUnit: TriggerTimeoutUnitSecond}},
+		{Kind: HopGraphKindTrigger, Subject: TriggerSubjectSelf, Action: TriggerActionTrafficLoad,
+			Config: TriggerConfig{ThresholdValue: &threshold, ThresholdUnit: TrafficThresholdUnitTB}},
+		{Kind: HopGraphKindServer, ServerID: a2},
+	}
+	edges := []ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 0, ToNode: 2}, {FromNode: 1, ToNode: 3}, {FromNode: 2, ToNode: 3}}
+	if _, err := st.ReplaceChainHopGraph(ctx, chainID, 0, nodes, edges); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := st.ChainHopGraph(ctx, chainID, 0)
+	if err != nil || graph == nil {
+		t.Fatalf("read graph: %+v, %v", graph, err)
+	}
+	if len(graph.Nodes) != 4 {
+		t.Fatalf("nodes = %+v", graph.Nodes)
+	}
+	offline := graph.Nodes[1].Config
+	if offline.TimeoutValue == nil || *offline.TimeoutValue != 10 || offline.TimeoutUnit != TriggerTimeoutUnitSecond || offline.IsEmpty() {
+		t.Fatalf("offline config = %+v", offline)
+	}
+	traffic := graph.Nodes[2].Config
+	if traffic.ThresholdValue == nil || *traffic.ThresholdValue != 0.5 || traffic.ThresholdUnit != TrafficThresholdUnitTB {
+		t.Fatalf("traffic config = %+v", traffic)
+	}
+	all, err := st.AllChainHopGraphs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := all[chainID][0].Nodes[2].Config; got.ThresholdValue == nil || *got.ThresholdValue != 0.5 {
+		t.Fatalf("batch graph config = %+v", got)
+	}
+}
+
 func TestChainHopGraphCascades(t *testing.T) {
 	ctx := context.Background()
 	st, chainID, ids := graphFixture(t)

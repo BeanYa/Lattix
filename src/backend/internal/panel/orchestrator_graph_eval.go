@@ -27,9 +27,9 @@ func graphTriggerTypeRank(t store.ChainHopGraphNode) int {
 		return 1
 	case t.Subject == store.TriggerSubjectSelf && t.Action == store.TriggerActionBanBanned:
 		return 2
-	case t.Subject == store.TriggerSubjectPrev:
+	case t.Subject == store.TriggerSubjectSelf && t.Action == store.TriggerActionAgentOffline:
 		return 3
-	case t.Subject == store.TriggerSubjectNext:
+	case t.Subject == store.TriggerSubjectSelf && t.Action == store.TriggerActionTrafficLoad:
 		return 4
 	}
 	return 9
@@ -43,69 +43,115 @@ func graphTriggerLabel(t store.ChainHopGraphNode) string {
 		return "疑似被 ban（本机）"
 	case t.Subject == store.TriggerSubjectSelf && t.Action == store.TriggerActionBanBanned:
 		return "被 ban（本机）"
-	case t.Subject == store.TriggerSubjectPrev:
-		return "上一跳超时"
-	case t.Subject == store.TriggerSubjectNext:
-		return "下一跳超时"
+	case t.Subject == store.TriggerSubjectSelf && t.Action == store.TriggerActionAgentOffline:
+		return "Agent 离线"
+	case t.Subject == store.TriggerSubjectSelf && t.Action == store.TriggerActionTrafficLoad:
+		return "流量负载"
 	}
 	return t.Subject + "/" + t.Action
 }
 
-func graphSegmentPair(published store.ChainRevision, upIdx int, upID, downID int64) (int64, int64) {
-	transport := "direct"
-	if upIdx >= 0 && upIdx < len(published.Snapshot.Hops) {
-		if published.Snapshot.Hops[upIdx].Transport != "" {
-			transport = published.Snapshot.Hops[upIdx].Transport
+func agentOfflineTimeout(cfg store.TriggerConfig) time.Duration {
+	value := store.DefaultAgentOfflineValue
+	if cfg.TimeoutValue != nil && *cfg.TimeoutValue > 0 {
+		value = *cfg.TimeoutValue
+	}
+	unit := cfg.TimeoutUnit
+	if unit == "" {
+		unit = store.DefaultAgentOfflineUnit
+	}
+	var factor time.Duration
+	switch unit {
+	case store.TriggerTimeoutUnitSecond:
+		factor = time.Second
+	case store.TriggerTimeoutUnitMinute:
+		factor = time.Minute
+	case store.TriggerTimeoutUnitHour:
+		factor = time.Hour
+	default:
+		return time.Duration(store.DefaultAgentOfflineValue) * time.Minute
+	}
+	return time.Duration(value) * factor
+}
+
+// trafficLoadTriggerExceeded 按触发器配置的阈值单位比较当前计费周期累计流量。
+// percent 需要服务器流量计划 quota_bytes > 0；percent 缺配额时返回 false（不阻塞保存）。
+func (o *AutoOrchestrator) trafficLoadTriggerExceeded(snap *orchestratorSnapshot, serverID int64, cfg store.TriggerConfig) (bool, string) {
+	value := store.DefaultTrafficThresholdValue
+	if cfg.ThresholdValue != nil && *cfg.ThresholdValue > 0 {
+		value = *cfg.ThresholdValue
+	}
+	unit := cfg.ThresholdUnit
+	if unit == "" {
+		unit = store.DefaultTrafficThresholdUnit
+	}
+	used, ok := snap.trafficUsed[serverID]
+	if !ok || used < 0 {
+		return false, ""
+	}
+	switch unit {
+	case store.TrafficThresholdUnitPercent:
+		quota, ok := snap.trafficQuota[serverID]
+		if !ok || quota <= 0 {
+			return false, ""
+		}
+		if float64(used)*100 >= float64(quota)*value {
+			return true, fmt.Sprintf("当期流量已达配额 %.4g%% 阈值（已用 %d / 配额 %d 字节）", value, used, quota)
+		}
+	case store.TrafficThresholdUnitGB, store.TrafficThresholdUnitTB:
+		factor := float64(int64(1) << 30)
+		if unit == store.TrafficThresholdUnitTB {
+			factor = float64(int64(1) << 40)
+		}
+		threshold := value * factor
+		if threshold <= 0 {
+			return false, ""
+		}
+		if float64(used) >= threshold {
+			return true, fmt.Sprintf("当期流量 %d 字节已达阈值 %.4g %s", used, value, unit)
 		}
 	}
-	if transport == "reverse" || transport == "encrypted" {
-		return downID, upID
-	}
-	return upID, downID
+	return false, ""
 }
 
 func (o *AutoOrchestrator) graphTriggerFires(snap *orchestratorSnapshot, trigger store.ChainHopGraphNode,
 	current *store.Server, seq int, hops []store.ChainHop, published store.ChainRevision) (bool, string) {
 	switch {
 	case trigger.Subject == store.TriggerSubjectSelf:
-		if current == nil || current.IsExternal() || current.NonDirect {
+		if current == nil || current.IsExternal() {
 			return false, ""
 		}
-		state := snap.banWatches[current.ID].State
-		if trigger.Action == store.TriggerActionBanSuspected {
-			if state == store.BanStateSuspected || state == store.BanStateBanned {
-				return true, fmt.Sprintf("服务器 %s 三网测速处于 %s", current.Alias, state)
+		switch trigger.Action {
+		case store.TriggerActionBanSuspected, store.TriggerActionBanBanned:
+			if current.NonDirect {
+				return false, ""
+			}
+			state := snap.banWatches[current.ID].State
+			if trigger.Action == store.TriggerActionBanSuspected {
+				if state == store.BanStateSuspected || state == store.BanStateBanned {
+					return true, fmt.Sprintf("服务器 %s 三网测速处于 %s", current.Alias, state)
+				}
+				return false, ""
+			}
+			if state == store.BanStateBanned {
+				return true, fmt.Sprintf("服务器 %s 三网测速确认被封禁", current.Alias)
 			}
 			return false, ""
-		}
-		if trigger.Action == store.TriggerActionBanBanned && state == store.BanStateBanned {
-			return true, fmt.Sprintf("服务器 %s 三网测速确认被封禁", current.Alias)
-		}
-		return false, ""
-	case trigger.Subject == store.TriggerSubjectPrev:
-		if seq <= 0 {
+		case store.TriggerActionAgentOffline:
+			if o.s.req.IsOnline(current.ID) {
+				return false, ""
+			}
+			timeout := agentOfflineTimeout(trigger.Config)
+			elapsed := o.serverOfflineDuration(current, snap.now)
+			if elapsed >= timeout {
+				return true, fmt.Sprintf("服务器 %s Agent 离线 %s（阈值 %s）", current.Alias, elapsed.Round(time.Second), timeout)
+			}
 			return false, ""
-		}
-		from, to := graphSegmentPair(published, seq-1, hops[seq-1].ServerID, hops[seq].ServerID)
-		if !o.s.req.IsOnline(from) {
+		case store.TriggerActionTrafficLoad:
+			if exceeded, detail := o.trafficLoadTriggerExceeded(snap, current.ID, trigger.Config); exceeded {
+				return true, fmt.Sprintf("服务器 %s %s", current.Alias, detail)
+			}
 			return false, ""
-		}
-		pw := snap.pairWatches[[2]int64{from, to}]
-		if pw.LossStreak >= defaultPairUnreachableStreak {
-			return true, fmt.Sprintf("段间探测 %d → %d 连续 %d 轮超时", from, to, pw.LossStreak)
-		}
-		return false, ""
-	case trigger.Subject == store.TriggerSubjectNext:
-		if seq+1 >= len(hops) {
-			return false, ""
-		}
-		from, to := graphSegmentPair(published, seq, hops[seq].ServerID, hops[seq+1].ServerID)
-		if !o.s.req.IsOnline(from) {
-			return false, ""
-		}
-		pw := snap.pairWatches[[2]int64{from, to}]
-		if pw.LossStreak >= defaultPairUnreachableStreak {
-			return true, fmt.Sprintf("段间探测 %d → %d 连续 %d 轮超时", from, to, pw.LossStreak)
 		}
 		return false, ""
 	}
@@ -114,7 +160,8 @@ func (o *AutoOrchestrator) graphTriggerFires(snap *orchestratorSnapshot, trigger
 
 // graphTargetCandidate 校验图节点作为替换目标是否健康/兼容，返回可交给 switchChainHop 的目标。
 func (o *AutoOrchestrator) graphTargetCandidate(snap *orchestratorSnapshot, chainID int64, target store.ChainHopGraphNode,
-	seq int, hops []store.ChainHop, published store.ChainRevision, used map[int64]bool) (store.HopSwitchTarget, bool) {
+	seq int, hops []store.ChainHop, published store.ChainRevision, used map[int64]bool,
+	triggersByOwner map[int64][]store.ChainHopGraphNode) (store.HopSwitchTarget, bool) {
 	srv := snap.servers[target.ServerID]
 	if srv == nil {
 		return store.HopSwitchTarget{}, false
@@ -140,15 +187,31 @@ func (o *AutoOrchestrator) graphTargetCandidate(snap *orchestratorSnapshot, chai
 	candidate := store.HopSwitchTarget{ChainID: chainID, Seq: seq, ServerID: target.ServerID, Address: address, ListenPort: port}
 	ok, _ := o.isCandidateHealthy(snap, candidate, seq, len(hops),
 		published.Snapshot.ServiceExternal != nil, used, upID, downID, policy)
-	return candidate, ok
+	if !ok {
+		return candidate, false
+	}
+	// 候选目标/根节点自身配有流量负载触发器且已超过其阈值时视为不健康，
+	// 防止「切走 → 冷却结束回切 → 立刻又超阈值切走」的乒乓抖动。
+	for _, trig := range triggersByOwner[target.ServerID] {
+		if trig.Kind != store.HopGraphKindTrigger || trig.Subject != store.TriggerSubjectSelf ||
+			trig.Action != store.TriggerActionTrafficLoad {
+			continue
+		}
+		if exceeded, _ := o.trafficLoadTriggerExceeded(snap, target.ServerID, trig.Config); exceeded {
+			return candidate, false
+		}
+	}
+	return candidate, true
 }
 
 func graphTriggerReason(t store.ChainHopGraphNode) string {
 	switch t.Action {
 	case store.TriggerActionBanSuspected, store.TriggerActionBanBanned:
 		return store.FailoverReasonBanned
-	case store.TriggerActionSegmentTimeout:
-		return store.FailoverReasonUnreachable
+	case store.TriggerActionAgentOffline:
+		return store.FailoverReasonAgentOffline
+	case store.TriggerActionTrafficLoad:
+		return store.FailoverReasonTrafficLoad
 	case store.TriggerActionRecovered:
 		return store.FailoverReasonFailback
 	}
@@ -241,7 +304,7 @@ func (o *AutoOrchestrator) evaluateChainGraphs(ctx context.Context, chain *store
 			if current.ServerID == root.ServerID {
 				continue
 			}
-			candidate, healthy := o.graphTargetCandidate(snap, chain.ID, root, seq, hops, published, otherUsed)
+			candidate, healthy := o.graphTargetCandidate(snap, chain.ID, root, seq, hops, published, otherUsed, ownerTriggers)
 			_ = candidate
 			if !healthy {
 				continue
@@ -270,7 +333,7 @@ func (o *AutoOrchestrator) evaluateChainGraphs(ctx context.Context, chain *store
 		})
 		var lastDetail string
 		for _, hit := range hits {
-			candidate, healthy := o.graphTargetCandidate(snap, chain.ID, hit.target, seq, hops, published, otherUsed)
+			candidate, healthy := o.graphTargetCandidate(snap, chain.ID, hit.target, seq, hops, published, otherUsed, ownerTriggers)
 			if !healthy {
 				lastDetail = fmt.Sprintf("触发器「%s」命中，但目标服务器不可用",
 					graphTriggerLabel(hit.trigger))

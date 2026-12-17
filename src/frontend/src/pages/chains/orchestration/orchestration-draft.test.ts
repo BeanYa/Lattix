@@ -1,8 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import type { ChainHop, OrchestrationTemplate } from '@/lib/types'
 import {
+  addServer,
+  addTrigger,
+  connect,
+  createEditorState,
+  setThresholdUnit,
+  setThresholdValue,
+  setTimeoutUnit,
+  setTimeoutValue,
+} from './orchestration-graph'
+import {
   draftFromHop,
   draftFromTemplate,
+  graphFromEditorState,
   resolveOrchestrationDraft,
   detachOrchestrationDraft,
   setDraftOverride,
@@ -85,6 +96,81 @@ describe('orchestration drafts', () => {
     const dto = draftOrchestrationDTO(draft, [], 2, template)
     expect(dto.nodes[0].listen_port).toBe(0)
     expect(dto.nodes[2].active).toBe(true)
+  })
+})
+
+it('copies trigger config through runtime DTO, draft and editor graph serialization', () => {
+  const hop = {
+    server_id: 1,
+    orchestration: {
+      root_server_id: 1,
+      active_server_id: 1,
+      triggered: false,
+      nodes: [
+        {
+          id: 10,
+          kind: 'server',
+          server_id: 1,
+          is_root: true,
+          priority: 0,
+          online: true,
+          banned: false,
+        },
+        {
+          id: 11,
+          kind: 'trigger',
+          subject: 'self',
+          action: 'agent_offline',
+          priority: 0,
+          config: { timeout_value: 10, timeout_unit: 'second' },
+          online: false,
+          banned: false,
+        },
+        { id: 12, kind: 'server', server_id: 2, priority: 0, online: true, banned: false },
+        {
+          id: 13,
+          kind: 'trigger',
+          subject: 'self',
+          action: 'traffic_load',
+          priority: 0,
+          config: { threshold_value: 0.5, threshold_unit: 'TB' },
+          online: false,
+          banned: false,
+        },
+      ],
+      edges: [
+        { from: 10, to: 11 },
+        { from: 11, to: 12 },
+        { from: 10, to: 13 },
+        { from: 13, to: 12 },
+      ],
+    },
+  } as ChainHop
+  const draft = draftFromHop(hop)
+  expect(draft.nodes[1].config).toEqual({ timeout_value: 10, timeout_unit: 'second' })
+  expect(draft.nodes[3].config).toEqual({ threshold_value: 0.5, threshold_unit: 'TB' })
+
+  let state = createEditorState({ chainId: 1, seq: 0, activeServerId: 1 })
+  state = addServer(state, 2)
+  state = addTrigger(state, { subject: 'self', action: 'agent_offline' })
+  state = addTrigger(state, { subject: 'self', action: 'traffic_load' })
+  const [offline, traffic] = state.nodes.filter((node) => node.kind === 'trigger')
+  const root = state.nodes[0]
+  const backup = state.nodes.find((node) => node.kind === 'server' && node.serverId === 2)!
+  state = setTimeoutUnit(setTimeoutValue(state, offline.key, '20'), offline.key, 'minute')
+  state = setThresholdUnit(setThresholdValue(state, traffic.key, '12.5'), traffic.key, 'GB')
+  state = connect(state, root.key, offline.key)
+  state = connect(state, offline.key, backup.key)
+  state = connect(state, root.key, traffic.key)
+  state = connect(state, traffic.key, backup.key)
+  const graph = graphFromEditorState(state)
+  expect(graph.nodes.find((node) => node.action === 'agent_offline')?.config).toEqual({
+    timeout_value: 20,
+    timeout_unit: 'minute',
+  })
+  expect(graph.nodes.find((node) => node.action === 'traffic_load')?.config).toEqual({
+    threshold_value: 12.5,
+    threshold_unit: 'GB',
   })
 })
 

@@ -115,7 +115,7 @@ func setupAutoTestChain(t *testing.T) (*Server, *store.Store, *fakeAutoRequester
 	}
 	if _, err := st.ReplaceChainHopGraph(ctx, dep.ChainID, 1, []store.ChainHopGraphNode{
 		{Kind: store.HopGraphKindServer, ServerID: b1, IsRoot: true, ListenPort: 20443},
-		{Kind: store.HopGraphKindTrigger, Subject: store.TriggerSubjectPrev, Action: store.TriggerActionSegmentTimeout},
+		{Kind: store.HopGraphKindTrigger, Subject: store.TriggerSubjectSelf, Action: store.TriggerActionAgentOffline},
 		{Kind: store.HopGraphKindServer, ServerID: b2, ListenPort: 20444},
 	}, []store.ChainHopGraphEdge{{FromNode: 0, ToNode: 1}, {FromNode: 1, ToNode: 2}}); err != nil {
 		t.Fatal(err)

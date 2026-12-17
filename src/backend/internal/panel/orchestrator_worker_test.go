@@ -43,7 +43,7 @@ func TestChainWorkerOnlyForGraphChains(t *testing.T) {
 	if o.workers.Ensure(chainID) {
 		t.Fatal("graph-less chain must not get a worker")
 	}
-	replaceEntryGraph(t, st, chainID, a1, a2, b2, false, false, false)
+	replaceEntryGraph(t, st, chainID, a1, a2, b2, false, false)
 	if !o.workers.Ensure(chainID) {
 		t.Fatal("chain with graph should get a worker")
 	}
@@ -74,7 +74,7 @@ func TestChainWorkerFailsAndPreservesScene(t *testing.T) {
 			t.Errorf("worker goroutine did not exit after cancel")
 		}
 	})
-	replaceEntryGraph(t, st, chainID, a1, a2, b2, false, false, false)
+	replaceEntryGraph(t, st, chainID, a1, a2, b2, false, false)
 	req.online[a2] = false
 	if err := st.UpsertServerBanWatch(context.Background(), store.ServerBanWatch{
 		ServerID: a1, LossStreak: 6, State: store.BanStateSuspected, UpdatedAt: time.Now().UTC(),
@@ -121,7 +121,7 @@ func TestChainWorkerPausedDoesNotSwitch(t *testing.T) {
 			t.Errorf("worker goroutine did not exit after cancel")
 		}
 	})
-	replaceEntryGraph(t, st, chainID, a1, a2, b2, false, false, false)
+	replaceEntryGraph(t, st, chainID, a1, a2, b2, false, false)
 	if err := st.UpsertServerBanWatch(context.Background(), store.ServerBanWatch{
 		ServerID: a1, LossStreak: 6, State: store.BanStateSuspected, UpdatedAt: time.Now().UTC(),
 	}); err != nil {

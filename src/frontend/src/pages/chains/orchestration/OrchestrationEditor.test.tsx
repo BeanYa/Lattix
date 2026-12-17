@@ -511,6 +511,119 @@ describe('OrchestrationEditor', () => {
     expect(document.body.querySelector('[aria-label="入口端口：SG-Backup"]')).toBeTruthy()
   })
 
+  it('触发器面板移除上一跳/下一跳超时，Agent 离线与流量负载配置可编辑并随保存提交', async () => {
+    const saved = vi.spyOn(api, 'saveHopOrchestration').mockResolvedValue({
+      data: makeChain(false).chain,
+    } as never)
+    const { chain, hop } = makeChain(false)
+    await act(async () =>
+      root.render(
+        <OrchestrationEditor
+          chain={chain}
+          hop={hop}
+          servers={servers}
+          onClose={() => {}}
+          onSaved={() => {}}
+        />,
+      ),
+    )
+
+    const paletteText = [...document.body.querySelectorAll('.orch-trigger-item')].map(
+      (el) => el.textContent ?? '',
+    )
+    expect(paletteText.some((text) => text.includes('上一跳超时'))).toBe(false)
+    expect(paletteText.some((text) => text.includes('下一跳超时'))).toBe(false)
+    expect(paletteText.some((text) => text.includes('Agent 离线'))).toBe(true)
+    expect(paletteText.some((text) => text.includes('流量负载'))).toBe(true)
+
+    const clickPalette = async (label: string) => {
+      const button = [
+        ...document.body.querySelectorAll<HTMLButtonElement>('.orch-trigger-item'),
+      ].find((el) => el.textContent?.includes(label))!
+      await act(async () => button.click())
+    }
+    await clickPalette('Agent 离线')
+    await clickPalette('流量负载')
+
+    const offlineValue = document.body.querySelector<HTMLInputElement>(
+      '[aria-label="Agent 离线超时数值"]',
+    )!
+    const offlineUnit = document.body.querySelector<HTMLSelectElement>(
+      '[aria-label="Agent 离线超时单位"]',
+    )!
+    const trafficValue =
+      document.body.querySelector<HTMLInputElement>('[aria-label="流量负载阈值数值"]')!
+    const trafficUnit =
+      document.body.querySelector<HTMLSelectElement>('[aria-label="流量负载阈值单位"]')!
+    expect(offlineValue.value).toBe('5')
+    expect(offlineUnit.value).toBe('minute')
+    expect(trafficValue.value).toBe('80')
+    expect(trafficUnit.value).toBe('percent')
+    expect(document.body.textContent).toContain('配额百分比需已设流量配额')
+
+    const setInput = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    const setSelect = (select: HTMLSelectElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(
+        select,
+        value,
+      )
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    await act(async () => {
+      setInput(offlineValue, '10')
+      setSelect(offlineUnit, 'second')
+      setInput(trafficValue, '0.5')
+      setSelect(trafficUnit, 'TB')
+    })
+    expect(document.body.textContent).not.toContain('配额百分比需已设流量配额')
+
+    // 添加备选并连线：root -> 两个触发器 -> SG-Backup。
+    const serverTab = [...document.body.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (el) => el.textContent?.includes('备选服务器'),
+    )!
+    await act(async () => serverTab.click())
+    const backupItem = [
+      ...document.body.querySelectorAll<HTMLButtonElement>('.orch-server-item'),
+    ].find((el) => el.textContent?.includes('SG-Backup'))!
+    await act(async () => backupItem.click())
+
+    const click = async (selector: string) => {
+      const el = document.body.querySelector<HTMLButtonElement>(selector)
+      expect(el, selector).toBeTruthy()
+      await act(async () => el!.click())
+    }
+    for (const label of ['Agent 离线', '流量负载']) {
+      await click('[aria-label="出口端口：JP-Root"]')
+      await click(`[aria-label="触发器入口：${label}"]`)
+      await click(`[aria-label="触发器出口：${label}"]`)
+      await click('[aria-label="入口端口：SG-Backup"]')
+    }
+
+    const saveButton = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (el) => el.textContent === '保存编排',
+    )!
+    expect(saveButton.disabled).toBe(false)
+    await act(async () => saveButton.click())
+    expect(saved).toHaveBeenCalledOnce()
+    const payload = saved.mock.calls[0][0]
+    const triggerPayloads = payload.nodes.filter((node) => node.kind === 'trigger')
+    expect(triggerPayloads).toMatchObject([
+      {
+        subject: 'self',
+        action: 'agent_offline',
+        config: { timeout_value: 10, timeout_unit: 'second' },
+      },
+      {
+        subject: 'self',
+        action: 'traffic_load',
+        config: { threshold_value: 0.5, threshold_unit: 'TB' },
+      },
+    ])
+  })
+
   it('有未保存修改时点击取消弹出二次确认框', async () => {
     const onClose = vi.fn()
     const { chain, hop } = makeChain(false)
