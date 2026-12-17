@@ -28,7 +28,8 @@ func readInstanceID(pid int) (string, error) {
 	return fmt.Sprintf("%d:%s", pid, started), nil
 }
 
-func processIDs() ([]int, error) { return nil, fmt.Errorf("process discovery unsupported") }
+func processIDs() ([]int, error)     { return nil, fmt.Errorf("process discovery unsupported") }
+func processCWD(int) (string, error) { return "", fmt.Errorf("process cwd unsupported") }
 func processArgs(int) (string, []string, error) {
 	return "", nil, fmt.Errorf("process argv unsupported")
 }

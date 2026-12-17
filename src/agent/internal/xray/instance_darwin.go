@@ -2,12 +2,32 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"os"
+	"os/exec"
+	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// 仅旧版相对路径需要查询 cwd。用绝对命令路径与 NUL 分隔字段，保留文件名中的空白。
+func processCWD(pid int) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-a", "-p", strconv.Itoa(pid), "-d", "cwd", "-F0n").Output()
+	if err != nil {
+		return "", err
+	}
+	for field := range bytes.SplitSeq(out, []byte{0}) {
+		if bytes.HasPrefix(field, []byte("n/")) {
+			return string(field[1:]), nil
+		}
+	}
+	return "", os.ErrInvalid
+}
 
 // 内核启动时间精确到微秒，不依赖 PATH 中的 ps。
 func readInstanceID(pid int) (string, error) {

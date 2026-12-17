@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -28,9 +29,28 @@ func processInstanceID(pid int) string {
 	return id
 }
 
-func (r *ExecRunner) pidPath() string { return r.configPath + ".pid" }
+// 配置可能尚未落盘。尽量解析软链，否则至少统一为清理过的绝对路径。
+func configIdentity(path string) string {
+	if path == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(dir, filepath.Base(abs))
+	}
+	return abs
+}
+
+func (r *ExecRunner) pidPath() string { return configIdentity(r.configPath) + ".pid" }
 
 func (r *ExecRunner) saveProcess(p execProcess) error {
+	p.Config = configIdentity(p.Config)
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -58,18 +78,31 @@ func (p execProcess) verify() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if exe != p.Exe || !matchesXrayArgs(args, p.Bin, p.Config) {
+	if exe != p.Exe || !matchesXrayArgs(p.PID, args, p.Bin, p.Config) {
 		return false, fmt.Errorf("xray pid %d executable or arguments changed", p.PID)
 	}
 	return true, nil
 }
 
-func matchesXrayArgs(args []string, bin, cfg string) bool {
+func matchesXrayArgs(pid int, args []string, bin, cfg string) bool {
 	// 脚本形式的测试/开发二进制由内核在脚本路径之前插入解释器。
 	if len(args) == 5 && args[1] == bin && bin != "-c" {
 		args = args[1:]
 	}
-	return len(args) == 4 && args[0] == bin && args[1] == "run" && (args[2] == "-config" || args[2] == "-c") && args[3] == cfg
+	if len(args) != 4 || args[0] != bin || args[1] != "run" || (args[2] != "-config" && args[2] != "-c") || args[3] == "" {
+		return false
+	}
+	path := args[3]
+	// 旧 Agent 可能以相对路径启动。只能用目标 PID 的 cwd 解释它，不能猜测为当前目录。
+	if !filepath.IsAbs(path) {
+		dir, err := processCWD(pid)
+		if err != nil || !filepath.IsAbs(dir) {
+			return false
+		}
+		path = filepath.Join(dir, path)
+	}
+	want := configIdentity(cfg)
+	return want != "" && configIdentity(path) == want
 }
 
 func (r *ExecRunner) readRecord() (execProcess, error) {
@@ -81,7 +114,8 @@ func (r *ExecRunner) readRecord() (execProcess, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return p, err
 	}
-	if p.PID <= 1 || p.PID == os.Getpid() || p.ID == "" || p.Config != r.configPath || p.Bin == "" || p.Exe == "" {
+	p.Config = configIdentity(p.Config)
+	if p.PID <= 1 || p.PID == os.Getpid() || p.ID == "" || p.Config == "" || p.Config != configIdentity(r.configPath) || p.Bin == "" || p.Exe == "" {
 		return execProcess{}, fmt.Errorf("invalid xray process record %s", r.pidPath())
 	}
 	return p, nil
@@ -128,11 +162,11 @@ func (r *ExecRunner) discoverProcess(ctx context.Context) (execProcess, error) {
 			continue
 		}
 		exe, args, err := processArgs(pid)
-		if err != nil || len(args) != 4 || !matchesXrayArgs(args, args[0], r.configPath) {
+		if err != nil || len(args) != 4 {
 			continue
 		}
 		file, err := os.Stat(exe)
-		if err != nil || !os.SameFile(target, file) {
+		if err != nil || !os.SameFile(target, file) || !matchesXrayArgs(pid, args, args[0], r.configPath) {
 			continue
 		}
 		if args[0] != r.bin {

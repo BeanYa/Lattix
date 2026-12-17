@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,10 @@ type Runner interface {
 // NewRunner 按 kind 创建 Runner：systemd（默认）| exec（dev）。
 func NewRunner(kind, bin, configPath string) Runner {
 	if kind == "exec" {
+		// 固定启动目录，后续子进程不再携带有歧义的相对配置路径。
+		if abs, err := filepath.Abs(configPath); err == nil && configPath != "" {
+			configPath = abs
+		}
 		return &ExecRunner{bin: bin, configPath: configPath}
 	}
 	return &SystemdRunner{unit: "xray"}
@@ -238,17 +243,34 @@ func (r *ExecRunner) Restart(ctx context.Context) error {
 	done := make(chan struct{})
 	r.cmd, r.done = cmd, done
 	go func() { _ = cmd.Wait(); close(done) }()
-	exe, args, err := processArgs(pid)
-	r.child = execProcess{pid, processInstanceID(pid), r.bin, r.configPath, exe}
-	if err == nil && (r.child.ID == "" || !matchesXrayArgs(args, r.bin, r.configPath)) {
-		err = fmt.Errorf("cannot identify xray pid %d", pid)
-	}
+	// 即使读取身份失败也保留 PID，使 stopLocked 能通过本代进程句柄回收子进程。
+	r.child = execProcess{PID: pid, Bin: r.bin, Config: r.configPath}
+	err := waitForChildIdentity(ctx, done, func() error {
+		exe, args, err := processArgs(pid)
+		if err != nil {
+			return err
+		}
+		// 经 PATH 启动的 shebang 脚本在 argv[1] 中使用可执行文件的查找结果。
+		bin := r.bin
+		if len(args) == 5 {
+			bin = cmd.Path
+		}
+		if exe == "" || !matchesXrayArgs(pid, args, bin, r.configPath) {
+			return fmt.Errorf("unexpected executable or argv (%d arguments)", len(args))
+		}
+		id, err := readInstanceID(pid)
+		if err != nil {
+			return err
+		}
+		r.child.Exe, r.child.ID, r.child.Bin = exe, id, bin
+		return nil
+	})
 	if err == nil {
 		err = r.saveProcess(r.child)
 	}
 	if err != nil {
 		// 不能留下下一代 Agent 无法识别的子进程。
-		return errors.Join(err, r.stopLocked(context.Background()))
+		return errors.Join(fmt.Errorf("register xray pid %d: %w", pid, err), r.stopLocked(context.Background()))
 	}
 	log.Printf("xray: started child pid=%d", pid)
 	delay := r.startupObservation
@@ -256,6 +278,8 @@ func (r *ExecRunner) Restart(ctx context.Context) error {
 		delay = execRunnerStartupObservation
 	}
 	select {
+	case <-ctx.Done():
+		return errors.Join(ctx.Err(), r.stopLocked(context.Background()))
 	case <-done:
 		return errors.Join(fmt.Errorf("xray 启动后立即退出"), r.stopLocked(context.Background()))
 	case <-time.After(delay):
@@ -263,9 +287,43 @@ func (r *ExecRunner) Restart(ctx context.Context) error {
 	}
 }
 
+// Start 成功时 Linux 的 cmdline 可能尚未就绪。仅对本代新进程短时重试，
+// 不放宽身份校验，也不把一次读取失败计入 Guardian 的崩溃退避。
+func waitForChildIdentity(ctx context.Context, done <-chan struct{}, identify func() error) error {
+	const timeout = 300 * time.Millisecond
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 20*time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-done:
+			return os.ErrProcessDone
+		default:
+		}
+		err := identify()
+		if err == nil || errors.Is(err, os.ErrProcessDone) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			return os.ErrProcessDone
+		case <-deadline.C:
+			return fmt.Errorf("identity not ready within %s: %w", timeout, err)
+		case <-time.After(delay):
+		}
+	}
+}
+
 func (r *ExecRunner) stopLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if configIdentity(r.configPath) == "" {
+		return fmt.Errorf("invalid xray config path %q", r.configPath)
 	}
 	p := r.child
 	if r.cmd == nil {

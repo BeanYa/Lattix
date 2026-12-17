@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -247,5 +248,78 @@ func TestExecRunnerGuardianRecoversWithoutPATH(t *testing.T) {
 	}
 	if newPID, _ := waitForListener(t, r); newPID == pid {
 		t.Fatal("unchanged PID")
+	}
+}
+
+func TestLegacyRelativeConfigUsesTargetWorkingDirectory(t *testing.T) {
+	ctx := context.Background()
+	a := listeningRunner(t)
+	dirA := filepath.Dir(a.configPath)
+	dirB := t.TempDir()
+	t.Chdir(dirB)
+	if err := os.WriteFile("xray.json", []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(a.bin, "run", "-config", "xray.json")
+	cmd.Dir = dirA
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	defer func() { _ = cmd.Process.Kill(); <-done }()
+	waitForCondition(t, 3*time.Second, "legacy child ready", func() bool {
+		_, err := os.Stat(fmt.Sprintf("%s.%d", a.configPath, cmd.Process.Pid))
+		return err == nil
+	})
+	b := testExecRunner(t, a.bin, "xray.json")
+	if b.IsRunning(ctx) {
+		t.Error("matched same relative name in another directory")
+	}
+	if err := b.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.InstanceID(ctx); got == "" || got != processInstanceID(cmd.Process.Pid) {
+		t.Fatal("the original runner must still see its live instance")
+	}
+}
+
+func TestExecRunnerEquivalentConfigPaths(t *testing.T) {
+	ctx := context.Background()
+	old := listeningRunner(t)
+	if err := old.Restart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := waitForListener(t, old)
+	alias := filepath.Dir(old.configPath) + "/./xray.json"
+	next := testExecRunner(t, old.bin, alias)
+	if next.InstanceID(ctx) != old.InstanceID(ctx) {
+		t.Error("equivalent config paths did not identify the same instance")
+	}
+	// 模拟旧版直接在 PID 文件中保存未清理的配置路径。
+	record := old.child
+	record.Config = alias
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old.pidPath(), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if next.InstanceID(ctx) != old.InstanceID(ctx) {
+		t.Error("unmodified legacy record with equivalent path rejected")
+	}
+	if err := old.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-old.done
+	if state := next.probeState(ctx); state != runnerStateStopped {
+		t.Errorf("after exit: state=%v, want stopped", state)
+	}
+	if err := next.Restart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if replacement, _ := waitForListener(t, next); replacement == pid {
+		t.Fatal("expected replacement PID")
 	}
 }

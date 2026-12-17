@@ -17,21 +17,11 @@ func readInstanceID(pid int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// comm is parenthesized and may contain spaces. Fields after the closing
-	// parenthesis start at proc field 3; starttime is field 22.
-	close := strings.LastIndexByte(string(raw), ')')
-	if close < 0 {
-		return "", os.ErrInvalid
-	}
-	fields := strings.Fields(string(raw)[close+1:])
-	if len(fields) <= 19 {
-		return "", os.ErrInvalid
-	}
-	// 孤儿可能已退出但尚未被 PID 1 回收。这时 kill(pid, 0) 仍可能成功。
-	if fields[0] == "Z" || fields[0] == "X" {
-		return "", os.ErrProcessDone
-	}
-	return fmt.Sprintf("%d:%s", pid, fields[19]), nil
+	return parseProcStat(pid, raw)
+}
+
+func processCWD(pid int) (string, error) {
+	return os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
 }
 
 func processIDs() ([]int, error) {
@@ -59,9 +49,13 @@ func processArgs(pid int) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	args, err := parseProcCmdline(raw)
+	if err != nil {
+		return "", nil, fmt.Errorf("read pid %d cmdline: %w", pid, err)
+	}
 	exe, err := os.Readlink(dir + "exe")
 	if err != nil {
 		return "", nil, err
 	}
-	return strings.TrimSuffix(exe, " (deleted)"), strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00"), nil
+	return strings.TrimSuffix(exe, " (deleted)"), args, nil
 }
