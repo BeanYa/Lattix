@@ -176,9 +176,10 @@ echo ">> add_user（零重启热操作，nodes 显式携带目标节点）"
 CID2="$(enqueue user.add "{\"uuid\":\"$U3\",\"nodes\":{\"node_1\":{\"protocol\":\"vless\"}}}")"
 bounce_agent
 [[ "$(wait_cmd "$CID2")" == "acked" ]] || { echo "FAIL: add_user 未成功"; cat "$WORK/agent.log"; exit 1; }
-grep -q "$U3" "$XRAY_CONFIG" && [[ "$(xray_pid)" == "$XPID" ]] \
-    && echo "OK: 用户热加入，xray 未重启（PID $XPID）" \
-    || { echo "FAIL: add_user 校验（config 含用户=$(grep -c "$U3" "$XRAY_CONFIG" || true)，PID =$(xray_pid)）"; exit 1; }
+ADD_PID="$(xray_pid || true)"
+grep -q "$U3" "$XRAY_CONFIG" && [[ "$ADD_PID" == "$XPID" ]] \
+    && echo "OK: 用户热加入，xray 未重启（PID ${XPID}）" \
+    || { echo "FAIL: add_user 校验（config 匹配行数=$(grep -c "$U3" "$XRAY_CONFIG" || true)，PID ${XPID} → ${ADD_PID:-无}）"; exit 1; }
 
 echo ">> remove_user（零重启热操作）"
 CID3="$(enqueue user.remove "{\"uuid\":\"$U3\",\"nodes\":{\"node_1\":{\"protocol\":\"vless\"}}}")"

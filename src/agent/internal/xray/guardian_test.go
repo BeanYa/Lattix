@@ -258,7 +258,8 @@ func TestGuardianSuppressedDuringMaintenanceWindow(t *testing.T) {
 	}
 }
 
-func TestGuardianRestartsRealExecRunnerAfterChildCrash(t *testing.T) {
+func newExecGuardianFixture(t *testing.T) (*Manager, *ExecRunner, string) {
+	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "xray")
 	startsFile := filepath.Join(dir, "starts")
@@ -273,28 +274,31 @@ while :; do sleep 1; done
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	configPath := filepath.Join(dir, "xray.json")
+	configPath := filepath.Join(dir, "xray [test]+.json")
 	cfg := `{"api":{"tag":"api","listen":"127.0.0.1:10085","services":["HandlerService","StatsService"]},"inbounds":[{"tag":"node_1","protocol":"vless","port":10001}],"outbounds":[{"protocol":"freedom","tag":"direct"}]}`
 	if err := os.WriteFile(configPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runner := NewRunner("exec", bin, configPath)
-	execRunner := runner.(*ExecRunner)
-	execRunner.startupObservation = 10 * time.Millisecond
+	runner := NewRunner("exec", bin, configPath).(*ExecRunner)
+	runner.startupObservation = 10 * time.Millisecond
 	t.Cleanup(func() { _ = runner.Stop(context.Background()) })
 	m := NewManager(bin, configPath, "127.0.0.1:10085", runner)
 	m.guardianCheckInterval = 10 * time.Millisecond
 	m.guardianBackoff = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond, 100 * time.Millisecond}
 	m.guardianStableAfter = 200 * time.Millisecond
+	return m, runner, startsFile
+}
 
+func TestGuardianRestartsRealExecRunnerAfterChildCrash(t *testing.T) {
+	m, runner, startsFile := newExecGuardianFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go m.RunGuardian(ctx)
 	currentPID := func() int {
-		execRunner.mu.Lock()
-		defer execRunner.mu.Unlock()
-		if execRunner.cmd != nil && execRunner.cmd.Process != nil {
-			return execRunner.cmd.Process.Pid
+		runner.mu.Lock()
+		defer runner.mu.Unlock()
+		if runner.cmd != nil && runner.cmd.Process != nil {
+			return runner.cmd.Process.Pid
 		}
 		return 0
 	}
@@ -334,6 +338,46 @@ while :; do sleep 1; done
 	countAfter, _ := os.ReadFile(startsFile)
 	if strings.Count(string(countAfter), "start") != strings.Count(string(countBefore), "start") {
 		t.Fatalf("guardian restarted xray after explicit Stop: before=%q after=%q", countBefore, countAfter)
+	}
+}
+
+func TestGuardianKeepsPreviousAgentXrayUntilItExits(t *testing.T) {
+	ctx := context.Background()
+	m, runner, _ := newExecGuardianFixture(t)
+	previous := NewRunner("exec", m.bin, m.configPath).(*ExecRunner)
+	previous.startupObservation = 10 * time.Millisecond
+	t.Cleanup(func() { _ = previous.Stop(ctx) })
+	if err := previous.Restart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := previous.InstanceID(ctx)
+	if id == "" {
+		t.Fatal("previous xray has no instance ID")
+	}
+
+	// 模拟 bounce_agent 后的首次检查。零退避让误判在第二次检查时立即触发重启。
+	m.guardianBackoff = []time.Duration{0}
+	m.noteDesiredRunning()
+	m.guardianCheck(ctx)
+	m.guardianCheck(ctx)
+	if m.guardianDown || m.guardianFailures != 0 || m.guardianRunningSince.IsZero() {
+		t.Fatalf("healthy xray marked down or restarted: down=%v failures=%d", m.guardianDown, m.guardianFailures)
+	}
+	if !runner.IsRunning(ctx) || runner.InstanceID(ctx) != id {
+		t.Fatal("new runner did not report the same live xray instance")
+	}
+
+	// 上一代进程真正退出后，仍应由当前 Agent 拉起新实例。
+	if err := previous.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.guardianCheck(ctx)
+	if !m.guardianDown {
+		t.Fatal("guardian missed previous xray exit")
+	}
+	m.guardianCheck(ctx)
+	if got := runner.InstanceID(ctx); m.guardianDown || got == "" || got == id {
+		t.Fatalf("guardian did not replace exited xray: old=%q new=%q", id, got)
 	}
 }
 

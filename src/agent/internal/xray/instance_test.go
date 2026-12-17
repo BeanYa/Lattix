@@ -6,7 +6,7 @@ import (
 )
 
 // TestProcessInstanceIDForCurrentProcess 验证进程标识在当前平台可用且稳定
-// （Linux 用 /proc，macOS/BSD 用 ps lstart）：空标识会让面板丢弃整帧流量快照。
+// （Linux 用 /proc，macOS 用 sysctl）：空标识会让面板丢弃整帧流量快照。
 func TestProcessInstanceIDForCurrentProcess(t *testing.T) {
 	first := processInstanceID(os.Getpid())
 	if first == "" {

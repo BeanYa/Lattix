@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -9,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -44,7 +44,8 @@ type Runner interface {
 // NewRunner 按 kind 创建 Runner：systemd（默认）| exec（dev）。
 func NewRunner(kind, bin, configPath string) Runner {
 	if kind == "exec" {
-		return &ExecRunner{bin: bin, configPath: configPath}
+		// 固定启动目录，后续子进程不再携带有歧义的相对配置路径。
+		return &ExecRunner{bin: bin, configPath: absolutePathForPID(0, configPath)}
 	}
 	return &SystemdRunner{unit: "xray"}
 }
@@ -205,9 +206,8 @@ type ExecRunner struct {
 
 	mu          sync.Mutex
 	cmd         *exec.Cmd
-	cancel      context.CancelFunc
 	done        chan struct{}
-	running     atomic.Bool
+	child       execProcess
 	restartHook func()
 }
 
@@ -219,104 +219,177 @@ func (r *ExecRunner) notifyRestart() {
 	}
 }
 
-// Restart 实现 Runner：杀掉旧子进程后以当前配置重新拉起。
+// Restart 只有在确认同配置旧实例退出后才启动替代进程。
 func (r *ExecRunner) Restart(ctx context.Context) error {
 	defer r.notifyRestart()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.stopLocked()
-	// dev 联调善后：agent 自身重启后 r.cmd 为空，上一代 xray 孤儿仍在运行
-	// （占用 API/业务端口，新实例会 bind 失败），按配置路径清场并等待退出。
-	pkillCtx, cancelPkill := context.WithTimeout(ctx, runnerShortTimeout)
-	_ = exec.CommandContext(pkillCtx, "pkill", "-9", "-f", "run -config "+r.configPath).Run()
-	cancelPkill()
-	for i := 0; i < 20; i++ {
-		checkCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout)
-		err := exec.CommandContext(checkCtx, "pgrep", "-f", "run -config "+r.configPath).Run()
-		cancel()
-		if err != nil {
-			break // 无匹配进程（pgrep 退出码 1）
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(runCtx, r.bin, "run", "-config", r.configPath)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		cancel()
+	if err := r.stopLocked(ctx); err != nil {
 		return err
 	}
-	r.cmd = cmd
-	r.cancel = cancel
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := exec.Command(r.bin, "run", "-config", r.configPath)
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
 	done := make(chan struct{})
-	r.done = done
-	r.running.Store(true)
-	log.Printf("xray: started child pid=%d", cmd.Process.Pid)
-	go func() {
-		_ = cmd.Wait()
-		r.running.Store(false)
-		close(done)
-	}()
-	// 短暂观察，尽早发现"启动即崩"（如配置实际不可用）。
+	r.cmd, r.done = cmd, done
+	go func() { _ = cmd.Wait(); close(done) }()
+	// 即使读取身份失败也保留 PID，使 stopLocked 能通过本代进程句柄回收子进程。
+	r.child = execProcess{PID: pid, Bin: r.bin, Config: r.configPath}
+	err := waitForChildIdentity(ctx, done, func() error {
+		exe, args, err := processArgs(pid)
+		if err != nil {
+			return err
+		}
+		// 经 PATH 启动的 shebang 脚本在 argv[1] 中使用可执行文件的查找结果。
+		bin := r.bin
+		if len(args) == 5 {
+			bin = cmd.Path
+		}
+		if exe == "" || !matchesXrayArgs(pid, args, bin, r.configPath) {
+			return fmt.Errorf("unexpected executable or argv (%d arguments)", len(args))
+		}
+		id, err := readInstanceID(pid)
+		if err != nil {
+			return err
+		}
+		r.child.Exe, r.child.ID, r.child.Bin = exe, id, bin
+		return nil
+	})
+	if err == nil {
+		err = r.saveProcess(r.child)
+	}
+	if err != nil {
+		// 不能留下下一代 Agent 无法识别的子进程。
+		return errors.Join(fmt.Errorf("register xray pid %d: %w", pid, err), r.stopLocked(context.Background()))
+	}
+	log.Printf("xray: started child pid=%d", pid)
 	delay := r.startupObservation
 	if delay <= 0 {
 		delay = execRunnerStartupObservation
 	}
-	if delay > 0 {
-		time.Sleep(delay)
+	select {
+	case <-ctx.Done():
+		return errors.Join(ctx.Err(), r.stopLocked(context.Background()))
+	case <-done:
+		return errors.Join(fmt.Errorf("xray 启动后立即退出"), r.stopLocked(context.Background()))
+	case <-time.After(delay):
+		return nil
 	}
-	if !r.running.Load() {
-		r.stopLocked()
-		return fmt.Errorf("xray 启动后立即退出")
+}
+
+// Start 成功时 Linux 的 cmdline 可能尚未就绪。仅对本代新进程短时重试，
+// 不放宽身份校验，也不把一次读取失败计入 Guardian 的崩溃退避。
+func waitForChildIdentity(ctx context.Context, done <-chan struct{}, identify func() error) error {
+	const timeout = 300 * time.Millisecond
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 20*time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-done:
+			return os.ErrProcessDone
+		default:
+		}
+		err := identify()
+		if err == nil || errors.Is(err, os.ErrProcessDone) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			return os.ErrProcessDone
+		case <-deadline.C:
+			return fmt.Errorf("identity not ready within %s: %w", timeout, err)
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (r *ExecRunner) stopLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if configIdentity(r.configPath) == "" {
+		return fmt.Errorf("invalid xray config path %q", r.configPath)
+	}
+	p := r.child
+	if r.cmd == nil {
+		var err error
+		p, err = r.previousProcess(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if p.PID != 0 {
+		if err := terminateProcess(ctx, p, r.cmd, r.done); err != nil {
+			return err
+		}
+		// 旧 Agent 延迟清理时不能删掉新一代的记录，或覆盖其正在运行的实例。
+		record, err := r.readRecord()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil && record.ID != p.ID {
+			return fmt.Errorf("xray instance changed during stop")
+		}
+	}
+	r.cmd, r.done, r.child = nil, nil, execProcess{}
+	if err := os.Remove(r.pidPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }
 
-func (r *ExecRunner) stopLocked() {
-	if r.cancel != nil {
-		r.cancel()
-		r.cancel = nil
-	}
-	if r.cmd != nil && r.cmd.Process != nil {
-		_ = r.cmd.Process.Kill()
-	}
-	if r.done != nil {
-		<-r.done
-		r.done = nil
-	}
-	r.cmd = nil
-	r.running.Store(false)
-}
-
-// IsRunning 实现 Runner。
-func (r *ExecRunner) IsRunning(context.Context) bool {
-	return r.running.Load()
+func (r *ExecRunner) IsRunning(ctx context.Context) bool {
+	return r.probeState(ctx) == runnerStateRunning
 }
 
 func (r *ExecRunner) probeState(ctx context.Context) runnerState {
+	_, state := r.probeProcess(ctx)
+	return state
+}
+
+func (r *ExecRunner) probeProcess(ctx context.Context) (execProcess, runnerState) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if ctx.Err() != nil {
-		return runnerStateUnknown
+		return execProcess{}, runnerStateUnknown
 	}
-	if r.running.Load() {
-		return runnerStateRunning
+	if r.cmd != nil {
+		// 本代 Wait 已确认退出，不能再退回跨代探测。
+		select {
+		case <-r.done:
+			return execProcess{}, runnerStateStopped
+		default:
+			return r.child, runnerStateRunning
+		}
 	}
-	return runnerStateStopped
+	p, err := r.previousProcess(ctx)
+	if err != nil {
+		return execProcess{}, runnerStateUnknown
+	}
+	if p.PID == 0 {
+		return execProcess{}, runnerStateStopped
+	}
+	return p, runnerStateRunning
 }
 
-// Stop 实现 Runner：杀掉 xray 子进程（未运行时为空操作）。
-func (r *ExecRunner) Stop(context.Context) error {
+func (r *ExecRunner) Stop(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.stopLocked()
-	return nil
+	return r.stopLocked(ctx)
 }
 
-func (r *ExecRunner) InstanceID(context.Context) string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cmd == nil || r.cmd.Process == nil {
-		return ""
-	}
-	return processInstanceID(r.cmd.Process.Pid)
+func (r *ExecRunner) InstanceID(ctx context.Context) string {
+	p, _ := r.probeProcess(ctx)
+	return p.ID
 }

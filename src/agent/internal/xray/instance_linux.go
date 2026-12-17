@@ -5,25 +5,57 @@ package xray
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"syscall"
 )
 
-// processInstanceID 以 /proc/<pid>/stat 的 starttime 派生 Xray 进程标识（相对时刻，
+// readInstanceID 以 /proc/<pid>/stat 的 starttime 派生 Xray 进程标识（相对时刻，
 // 同一进程稳定、重启后变化）；生产环境（Linux）用该实现。
-func processInstanceID(pid int) string {
+func readInstanceID(pid int) (string, error) {
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return ""
+		return "", err
 	}
-	// comm is parenthesized and may contain spaces. Fields after the closing
-	// parenthesis start at proc field 3; starttime is field 22.
-	close := strings.LastIndexByte(string(raw), ')')
-	if close < 0 {
-		return ""
+	return parseProcStat(pid, raw)
+}
+
+func processCWD(pid int) (string, error) {
+	return os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+}
+
+func processIDs() ([]int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
 	}
-	fields := strings.Fields(string(raw)[close+1:])
-	if len(fields) <= 19 {
-		return ""
+	var ids []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && int(info.Sys().(*syscall.Stat_t).Uid) == os.Geteuid() {
+			ids = append(ids, pid)
+		}
 	}
-	return fmt.Sprintf("%d:%s", pid, fields[19])
+	return ids, nil
+}
+
+func processArgs(pid int) (string, []string, error) {
+	dir := fmt.Sprintf("/proc/%d/", pid)
+	raw, err := os.ReadFile(dir + "cmdline")
+	if err != nil {
+		return "", nil, err
+	}
+	args, err := parseProcCmdline(raw)
+	if err != nil {
+		return "", nil, fmt.Errorf("read pid %d cmdline: %w", pid, err)
+	}
+	exe, err := os.Readlink(dir + "exe")
+	if err != nil {
+		return "", nil, err
+	}
+	return strings.TrimSuffix(exe, " (deleted)"), args, nil
 }
