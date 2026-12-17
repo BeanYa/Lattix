@@ -44,6 +44,11 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
     resolve?.(confirmed)
   }, [])
 
+  // 仅当调用方显式要求取消聚焦时才把初始焦点放到「取消」；默认行为保持不变。
+  const focusCancel =
+    activeDialog?.type === 'confirm' &&
+    activeDialog.destructive === true &&
+    activeDialog.initialFocus === 'cancel'
   return (
     <AppDialogContext.Provider value={{ confirm, notify }}>
       {children}
@@ -57,12 +62,12 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
           </DialogHeader>
           <DialogFooter>
             {activeDialog?.type === 'confirm' && (
-              <Button variant="outline" onClick={() => settle(false)}>
+              <Button autoFocus={focusCancel} variant="outline" onClick={() => settle(false)}>
                 {activeDialog.cancelLabel ?? '取消'}
               </Button>
             )}
             <Button
-              autoFocus
+              autoFocus={!focusCancel}
               variant={
                 activeDialog?.type === 'confirm' && activeDialog.destructive
                   ? 'destructive'

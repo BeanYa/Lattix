@@ -30,7 +30,7 @@ export function TrafficSummary({
           累计上传
         </span>
         <strong className="cg-chain-traffic-value">
-          {hasTraffic ? humanizeBytes(up ?? 0) : '--'}
+          {hasTraffic ? humanizeBytes(up ?? 0) : '—'}
         </strong>
         {adjusted ? (
           <span className="cg-chain-traffic-raw">原始 {humanizeBytes(rawUp ?? 0)}</span>
@@ -42,7 +42,7 @@ export function TrafficSummary({
           累计下载
         </span>
         <strong className="cg-chain-traffic-value">
-          {hasTraffic ? humanizeBytes(down ?? 0) : '--'}
+          {hasTraffic ? humanizeBytes(down ?? 0) : '—'}
         </strong>
         {adjusted ? (
           <span className="cg-chain-traffic-raw">原始 {humanizeBytes(rawDown ?? 0)}</span>
@@ -55,7 +55,7 @@ export function TrafficSummary({
             今日负载
           </span>
           <strong className="cg-chain-traffic-value">
-            {today > 0 ? humanizeBytes(today) : '--'}
+            {today > 0 ? humanizeBytes(today) : '—'}
           </strong>
         </div>
       ) : null}

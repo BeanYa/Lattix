@@ -57,3 +57,9 @@ it('托管段保持单一首选来源', async () => {
   expect(host.textContent).not.toContain('Ping')
   host.remove()
 })
+
+it('托管段无测量值时显示破折号占位', async () => {
+  const host = await render(<HopLink segment={null} flowing={false} />)
+  expect(host.textContent).toContain('—')
+  host.remove()
+})

@@ -8,7 +8,13 @@ import { formatLatency, latencyTone } from './chain-stats'
 // HopLatency 是跳间连线上的段延迟标注（§链路统计）：来源优先 tcp（复用链路
 // 监听端口）、回退 icmp；失败/超时样本保留"超时"字样作连通性参考。
 function HopLatency({ segment }: { segment: ChainSegmentStat | null }) {
-  if (!segment) return null
+  if (!segment) {
+    return (
+      <span className="cg-hop-latency" data-tone="idle" title="暂无段延迟测量值">
+        —
+      </span>
+    )
+  }
   if (segment.latency_ms === null) {
     return (
       <span className="cg-hop-latency" data-tone="fail" title="最近一次段探测失败/超时">
