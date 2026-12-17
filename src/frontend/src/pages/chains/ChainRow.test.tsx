@@ -363,3 +363,128 @@ it('统计数据缺失时显示 — 而不是 0，独立节点缺失累计也显
   for (const node of muted) expect(node.textContent).toBe('—')
   expect(host.textContent).not.toContain('0 B')
 })
+
+it('主选 + 4 台备选不截断；末位备选当前运行时前卡名称、角色、状态可见且候选不重复', async () => {
+  const multiChain: Chain = {
+    ...chain,
+    id: 55,
+    name: '四备选示例链路 55',
+    hops: [
+      hop({
+        id: 551,
+        seq: 0,
+        role: 'entry',
+        server_id: 55,
+        server_alias: '末位备选节点 B4',
+        orchestration: {
+          root_server_id: 1,
+          active_server_id: 55,
+          triggered: true,
+          nodes: [
+            {
+              id: 1,
+              kind: 'server',
+              server_id: 1,
+              alias: '主选节点 01',
+              priority: 0,
+              is_root: true,
+              online: true,
+              banned: false,
+            },
+            ...Array.from({ length: 4 }, (_, index) => {
+              const triggerId = 10 + index
+              const serverId = 52 + index
+              return [
+                {
+                  id: triggerId,
+                  kind: 'trigger' as const,
+                  subject: 'self' as const,
+                  action: 'ban_banned' as const,
+                  priority: 0,
+                  online: false,
+                  banned: false,
+                },
+                {
+                  id: 20 + index,
+                  kind: 'server' as const,
+                  server_id: serverId,
+                  alias:
+                    serverId === 55
+                      ? '末位备选节点 B4'
+                      : ['备选节点 B1', '备选节点 B2', '备选节点 B3'][index],
+                  priority: 0,
+                  online: serverId !== 54,
+                  banned: serverId === 53,
+                  active: serverId === 55,
+                },
+              ]
+            }).flat(),
+          ],
+          edges: [
+            ...Array.from({ length: 4 }, (_, index) => [
+              { from: 1, to: 10 + index },
+              { from: 10 + index, to: 20 + index },
+            ]).flat(),
+          ],
+        },
+      }),
+      hop({ id: 552, seq: 1, role: 'exit', server_id: 2, server_alias: '出口节点 55', node_id: 5 }),
+    ],
+  }
+  const multiServers = [
+    ...servers,
+    { id: 52, connection_state: 'online', alias: '备选节点 B1' },
+    { id: 53, connection_state: 'online', alias: '备选节点 B2' },
+    { id: 54, connection_state: 'offline', alias: '备选节点 B3' },
+    { id: 55, connection_state: 'online', alias: '末位备选节点 B4' },
+  ] as unknown as Server[]
+  await act(async () => {
+    root.render(
+      <ChainRow
+        {...props({
+          entry: {
+            kind: 'chain',
+            id: 55,
+            key: 'chain-55',
+            createdAt: multiChain.created_at,
+            chain: multiChain,
+          },
+          open: true,
+          servers: multiServers,
+          stats: undefined,
+        })}
+      />,
+    )
+  })
+  const article = host.querySelector('article.cg-chain-row') as HTMLElement
+  // 末位备选当前运行：前卡展示名称/角色/Agent 状态。
+  const frontCard = article.querySelector('.cg-hop') as HTMLElement
+  expect(frontCard.textContent).toContain('末位备选节点 B4')
+  expect(frontCard.textContent).toContain('当前运行')
+  expect(frontCard.textContent).toContain('备选')
+  expect(frontCard.textContent).toContain('Agent 在线')
+  // 其余 4 台候选逐行展示且不截断：主选 + B1 + B2 + B3。
+  const candidates = [...article.querySelectorAll('.cg-hop-backup')]
+  expect(candidates).toHaveLength(4)
+  const candidateText = candidates.map(
+    (item) => item.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+  )
+  expect(candidateText[0]).toContain('主选节点 01')
+  expect(candidateText[0]).toContain('主选')
+  expect(candidateText[1]).toContain('备选节点 B1')
+  expect(candidateText[2]).toContain('备选节点 B2')
+  expect(candidateText[2]).toContain('被 ban（不可用）')
+  expect(candidateText[3]).toContain('备选节点 B3')
+  expect(candidateText[3]).toContain('Agent 离线')
+  expect(candidateText.join(' ')).not.toContain('末位备选节点 B4')
+  const topologyText = article.querySelector('.cg-hop-flow')?.textContent ?? ''
+  for (const name of [
+    '主选节点 01',
+    '备选节点 B1',
+    '备选节点 B2',
+    '备选节点 B3',
+    '末位备选节点 B4',
+  ]) {
+    expect(topologyText.split(name).length - 1).toBe(1)
+  }
+})

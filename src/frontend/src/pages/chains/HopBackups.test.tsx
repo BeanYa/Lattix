@@ -154,3 +154,87 @@ it('未配置编排或无其他候选时保持原卡片，不额外渲染列表'
   })
   expect(container.querySelector('.cg-hop-backups')).toBeNull()
 })
+
+it('主选 + 4 台备选：末位备选在当前前卡展示，其余 4 行完整可见且不重复', async () => {
+  const nodes: ChainOrchestration['nodes'] = [
+    {
+      id: 10,
+      kind: 'server',
+      server_id: 1,
+      alias: '主选节点 01',
+      priority: 0,
+      is_root: true,
+      online: true,
+      banned: false,
+    },
+  ]
+  const edges: Array<{ from: number; to: number }> = []
+  const backups = [
+    { serverId: 2, alias: '备选节点 B1', online: true, banned: false, active: false },
+    { serverId: 3, alias: '备选节点 B2', online: true, banned: true, active: false },
+    { serverId: 4, alias: '备选节点 B3', online: false, banned: false, active: false },
+    { serverId: 5, alias: '末位备选节点 B4', online: true, banned: false, active: true },
+  ]
+  backups.forEach((backup, index) => {
+    const triggerId = 30 + index
+    nodes.push({
+      id: triggerId,
+      kind: 'trigger',
+      subject: 'self',
+      action: 'ban_banned',
+      priority: 0,
+      online: false,
+      banned: false,
+    })
+    nodes.push({
+      id: 40 + index,
+      kind: 'server',
+      server_id: backup.serverId,
+      alias: backup.alias,
+      priority: 0,
+      online: backup.online,
+      banned: backup.banned,
+      active: backup.active,
+    })
+    edges.push({ from: 10, to: triggerId }, { from: triggerId, to: 40 + index })
+  })
+  const orchestration: ChainOrchestration = {
+    root_server_id: 1,
+    active_server_id: 5,
+    triggered: true,
+    nodes,
+    edges,
+  }
+  await act(async () => {
+    root.render(
+      <HopBackups orchestration={orchestration} currentServerId={5}>
+        <div className="cg-hop">末位备选节点 B4 当前前卡</div>
+      </HopBackups>,
+    )
+  })
+  expect(container.querySelectorAll('.cg-hop-backup')).toHaveLength(4)
+  const candidates = [...container.querySelectorAll('.cg-hop-backup')].map((item) =>
+    item.textContent?.replace(/\s+/g, ' ').trim(),
+  )
+  expect(candidates[0]).toContain('主选')
+  expect(candidates[0]).toContain('主选节点 01')
+  expect(candidates[1]).toContain('备选')
+  expect(candidates[1]).toContain('备选节点 B1')
+  expect(candidates[1]).toContain('Agent 在线')
+  expect(candidates[2]).toContain('备选节点 B2')
+  expect(candidates[2]).toContain('被 ban（不可用）')
+  expect(candidates[3]).toContain('备选节点 B3')
+  expect(candidates[3]).toContain('Agent 离线')
+  expect(candidates.join(' ')).not.toContain('末位备选节点 B4')
+  expect(container.querySelector('.cg-hop')?.textContent).toContain('末位备选节点 B4')
+  const allText = container.textContent ?? ''
+  for (const name of [
+    '主选节点 01',
+    '备选节点 B1',
+    '备选节点 B2',
+    '备选节点 B3',
+    '末位备选节点 B4',
+  ]) {
+    expect(allText.split(name).length - 1).toBe(1)
+  }
+})

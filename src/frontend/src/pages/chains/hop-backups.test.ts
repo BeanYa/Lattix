@@ -83,6 +83,38 @@ describe('hop-backups', () => {
     expect(normal.map((item) => item.backupIndex)).toEqual([1, 2])
   })
 
+  it('主选 + 4 台备选不截断；末位备选正在运行时其余候选完整列出且不重复', () => {
+    const rootId = 10
+    const nodes: OrchestrationNode[] = [server(rootId, 1, true)]
+    const edges: Array<{ from: number; to: number }> = []
+    for (let index = 0; index < 4; index += 1) {
+      const triggerId = 30 + index
+      const backupServerId = index + 2
+      nodes.push(trigger(triggerId, 'self', 'ban_banned'))
+      nodes.push(server(40 + index, backupServerId, false, { active: backupServerId === 5 }))
+      edges.push({ from: rootId, to: triggerId }, { from: triggerId, to: 40 + index })
+    }
+    const data: ChainOrchestration = {
+      root_server_id: 1,
+      active_server_id: 5,
+      triggered: true,
+      nodes,
+      edges,
+    }
+    expect(orderedHopServers(data).map((node) => node.server_id)).toEqual([1, 2, 3, 4, 5])
+    expect(hopServerCount(data)).toBe(5)
+    // 当前运行的末位备选（server 5）由前卡承载；其余 4 台候选不重复、不遗漏。
+    const activeLast = buildHopBackupCandidates(data, 5)
+    expect(activeLast.map((item) => item.node.server_id)).toEqual([1, 2, 3, 4])
+    expect(activeLast.map((item) => item.backupIndex)).toEqual([null, 1, 2, 3])
+    expect(activeLast.some((item) => item.node.server_id === 5)).toBe(false)
+    expect(activeLast.every((item) => item.active === false)).toBe(true)
+    // 主选运行时 4 台备选全部保留（不沿用旧 buildHopStack 的 4 台上限）。
+    const rootActive = buildHopBackupCandidates({ ...data, active_server_id: 1 }, 1)
+    expect(rootActive.map((item) => item.node.server_id)).toEqual([2, 3, 4, 5])
+    expect(rootActive.map((item) => item.backupIndex)).toEqual([1, 2, 3, 4])
+  })
+
   it('没有根服务器时返回空，重复 server_id 只计一次', () => {
     const data = graph()
     data.nodes = data.nodes.filter((node) => !node.is_root)
