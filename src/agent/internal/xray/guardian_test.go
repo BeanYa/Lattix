@@ -381,14 +381,6 @@ func TestGuardianKeepsPreviousAgentXrayUntilItExits(t *testing.T) {
 	}
 }
 
-func TestExecRunnerMissingPgrepIsUnknown(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-	runner := NewRunner("exec", "xray", "xray.json").(*ExecRunner)
-	if state := runner.probeState(context.Background()); state != runnerStateUnknown {
-		t.Fatalf("probe without pgrep = %v, want unknown", state)
-	}
-}
-
 func TestGuardianSkipsRestartWhenConfigUnavailable(t *testing.T) {
 	runner := &guardianRunner{}
 	m := newGuardianTestManager(t, runner, `{"tag":"node_1","protocol":"vless","port":10001}`)

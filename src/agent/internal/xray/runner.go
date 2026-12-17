@@ -7,11 +7,9 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -207,9 +205,8 @@ type ExecRunner struct {
 
 	mu          sync.Mutex
 	cmd         *exec.Cmd
-	cancel      context.CancelFunc
 	done        chan struct{}
-	childPID    atomic.Int64
+	child       execProcess
 	restartHook func()
 }
 
@@ -221,80 +218,83 @@ func (r *ExecRunner) notifyRestart() {
 	}
 }
 
-// pgrep/pkill -f 使用扩展正则；按启动命令和完整配置路径匹配，避免误认或
-// 清理配置路径仅前缀相同、或含正则元字符的其他实例。
-func (r *ExecRunner) processMatchPattern() string {
-	return "(^|[[:space:]/])" + regexp.QuoteMeta(r.bin+" run -config "+r.configPath) + "$"
-}
-
-// Restart 实现 Runner：杀掉旧子进程后以当前配置重新拉起。
+// Restart 只有在确认同配置旧实例退出后才启动替代进程。
 func (r *ExecRunner) Restart(ctx context.Context) error {
 	defer r.notifyRestart()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.stopLocked()
-	// dev 联调善后：agent 自身重启后 r.cmd 为空，上一代 xray 孤儿仍在运行
-	// （占用 API/业务端口，新实例会 bind 失败），按配置路径清场并等待退出。
-	pkillCtx, cancelPkill := context.WithTimeout(ctx, runnerShortTimeout)
-	_ = exec.CommandContext(pkillCtx, "pkill", "-9", "-f", r.processMatchPattern()).Run()
-	cancelPkill()
-	for i := 0; i < 20; i++ {
-		if r.probeState(ctx) != runnerStateRunning {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(runCtx, r.bin, "run", "-config", r.configPath)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		cancel()
+	if err := r.stopLocked(ctx); err != nil {
 		return err
 	}
-	r.cmd = cmd
-	r.cancel = cancel
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := exec.Command(r.bin, "run", "-config", r.configPath)
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
 	done := make(chan struct{})
-	r.done = done
-	r.childPID.Store(int64(cmd.Process.Pid))
-	log.Printf("xray: started child pid=%d", cmd.Process.Pid)
-	go func() {
-		_ = cmd.Wait()
-		r.childPID.Store(0)
-		close(done)
-	}()
-	// 短暂观察，尽早发现"启动即崩"（如配置实际不可用）。
+	r.cmd, r.done = cmd, done
+	go func() { _ = cmd.Wait(); close(done) }()
+	exe, args, err := processArgs(pid)
+	r.child = execProcess{pid, processInstanceID(pid), r.bin, r.configPath, exe}
+	if err == nil && (r.child.ID == "" || !matchesXrayArgs(args, r.bin, r.configPath)) {
+		err = fmt.Errorf("cannot identify xray pid %d", pid)
+	}
+	if err == nil {
+		err = r.saveProcess(r.child)
+	}
+	if err != nil {
+		// 不能留下下一代 Agent 无法识别的子进程。
+		return errors.Join(err, r.stopLocked(context.Background()))
+	}
+	log.Printf("xray: started child pid=%d", pid)
 	delay := r.startupObservation
 	if delay <= 0 {
 		delay = execRunnerStartupObservation
 	}
-	if delay > 0 {
-		time.Sleep(delay)
+	select {
+	case <-done:
+		return errors.Join(fmt.Errorf("xray 启动后立即退出"), r.stopLocked(context.Background()))
+	case <-time.After(delay):
+		return nil
 	}
-	if r.childPID.Load() == 0 {
-		r.stopLocked()
-		return fmt.Errorf("xray 启动后立即退出")
+}
+
+func (r *ExecRunner) stopLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p := r.child
+	if r.cmd == nil {
+		var err error
+		p, err = r.previousProcess(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if p.PID != 0 {
+		if err := terminateProcess(ctx, p, r.cmd, r.done); err != nil {
+			return err
+		}
+		// 旧 Agent 延迟清理时不能删掉新一代的记录，或覆盖其正在运行的实例。
+		record, err := r.readRecord()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil && record.ID != p.ID {
+			return fmt.Errorf("xray instance changed during stop")
+		}
+	}
+	r.cmd, r.done, r.child = nil, nil, execProcess{}
+	if err := os.Remove(r.pidPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }
 
-func (r *ExecRunner) stopLocked() {
-	if r.cancel != nil {
-		r.cancel()
-		r.cancel = nil
-	}
-	if r.cmd != nil && r.cmd.Process != nil {
-		_ = r.cmd.Process.Kill()
-	}
-	if r.done != nil {
-		<-r.done
-		r.done = nil
-	}
-	r.cmd = nil
-	r.childPID.Store(0)
-}
-
-// IsRunning 实现 Runner。
 func (r *ExecRunner) IsRunning(ctx context.Context) bool {
 	return r.probeState(ctx) == runnerStateRunning
 }
@@ -304,47 +304,38 @@ func (r *ExecRunner) probeState(ctx context.Context) runnerState {
 	return state
 }
 
-// Agent 重启后没有上一代 xray 的子进程句柄，仍需确认它是否在运行。
-// 仅 pgrep 退出码 1 表示确认无匹配。探测失败时保持 unknown，避免误触发重启。
-func (r *ExecRunner) probeProcess(ctx context.Context) (int, runnerState) {
-	if ctx.Err() != nil {
-		return 0, runnerStateUnknown
-	}
-	if pid := r.childPID.Load(); pid > 0 {
-		return int(pid), runnerStateRunning
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, runnerShortTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(checkCtx, "pgrep", "-f", r.processMatchPattern()).Output()
-	if checkCtx.Err() != nil {
-		return 0, runnerStateUnknown
-	}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return 0, runnerStateStopped
-		}
-		return 0, runnerStateUnknown
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil || pid <= 0 {
-		return 0, runnerStateUnknown
-	}
-	return pid, runnerStateRunning
-}
-
-// Stop 实现 Runner：杀掉 xray 子进程（未运行时为空操作）。
-func (r *ExecRunner) Stop(context.Context) error {
+func (r *ExecRunner) probeProcess(ctx context.Context) (execProcess, runnerState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.stopLocked()
-	return nil
+	if ctx.Err() != nil {
+		return execProcess{}, runnerStateUnknown
+	}
+	if r.cmd != nil {
+		// 本代 Wait 已确认退出，不能再退回跨代探测。
+		select {
+		case <-r.done:
+			return execProcess{}, runnerStateStopped
+		default:
+			return r.child, runnerStateRunning
+		}
+	}
+	p, err := r.previousProcess(ctx)
+	if err != nil {
+		return execProcess{}, runnerStateUnknown
+	}
+	if p.PID == 0 {
+		return execProcess{}, runnerStateStopped
+	}
+	return p, runnerStateRunning
+}
+
+func (r *ExecRunner) Stop(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopLocked(ctx)
 }
 
 func (r *ExecRunner) InstanceID(ctx context.Context) string {
-	pid, state := r.probeProcess(ctx)
-	if state != runnerStateRunning {
-		return ""
-	}
-	return processInstanceID(pid)
+	p, _ := r.probeProcess(ctx)
+	return p.ID
 }

@@ -507,6 +507,7 @@ func (m *Manager) PurgeXray() {
 	if m.runner != nil {
 		if err := m.runner.Stop(context.Background()); err != nil {
 			log.Printf("xray: purge stop: %v", err)
+			return
 		}
 	}
 	for _, p := range []string{m.bin, m.bin + ".bak", m.configPath} {
