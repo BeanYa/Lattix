@@ -11,8 +11,8 @@ import {
 function observation(overrides: Partial<Observation> = {}): Observation {
   return {
     id: 'obs-1',
-    kind: 'user_group.update',
-    title: '更新用户分组',
+    kind: 'user.update',
+    title: '更新用户状态',
     stages: [
       { key: 'db', label: '校验并写入数据库' },
       { key: 'sync', label: '同步共享端点' },

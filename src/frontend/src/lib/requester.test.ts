@@ -283,8 +283,8 @@ describe('Requester', () => {
     )
     vi.stubGlobal('fetch', fetchMock)
 
-    const result = await new Requester().postObserved<{ id: number }>('/api/link-group/create', {
-      name: 'admin',
+    const result = await new Requester().postObserved<{ id: number }>('/api/server/rebuild-xray', {
+      server_id: 1,
     })
 
     expect(result.data).toEqual({ id: 42 })

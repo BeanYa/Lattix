@@ -48,7 +48,7 @@ bun run preview       # 本地预览生产构建
 - `lib/request-state-provider.tsx` 忽略 `display: 'silent'` 的请求事件，避免后台轮询造成全局 loading
   闪烁；`AppShell` 的面板状态使用 5s 轮询 + 连续失败 3 次才进入 OFFLINE 的重连宽限，宽限期内保留
   上次快照并显示重连过渡态，updating/startup/有界重连窗口内不误报 critical 告警。
-- `requester.ts` 对标记 `etag: true` 的 GET（server/chain/user/provider/node/link-group/orchestration-template/
+- `requester.ts` 对标记 `etag: true` 的 GET（server/chain/user/provider/node/orchestration-template/
   subscription 目录与模板/external-subscription 列表等）自动发送 `If-None-Match`，命中 304 时复用
   本地缓存数据（最多 128 条，登出/会话失效清空），并使用 `cache: 'no-store'` 避免浏览器隐式缓存吞掉 304。
 - 按需加载与分包：`TrafficStatsDialog`（ECharts）与 `QRDialog`（qrcode）懒加载并带局部 ErrorBoundary/

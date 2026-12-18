@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 链路分组与订阅可见性端到端验收：默认目录、管理员隐藏整份外部订阅、
-# 用户隐藏单条链路、分组变更独立，以及外部订阅同步后自动发布。
+# 订阅可见性端到端验收（链路分组前端页面已移除，同时回归保留的后端链路分组
+# API 为独立 CRUD）：默认目录、管理员隐藏整份外部订阅、用户隐藏单条链路、
+# 链路分组变更不影响可见性，以及外部订阅同步后自动发布。
 # 管理 API 均为 RPC 信封：写操作需 Idempotency-Key 与 X-CSRF-Token。
 # 依赖：python3、curl、openssl、本机 xray 二进制（XRAY_BIN 可覆盖）。
 # 外部订阅夹具起在 loopback，运行需 LATX_ALLOW_PRIVATE_OUTBOUND=1 放行

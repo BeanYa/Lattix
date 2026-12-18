@@ -61,7 +61,7 @@ go build -o lattix-backend ./src/backend/cmd/backend
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/xray.sh           # 基础流水线回归
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/protocols.sh      # 全协议节点 + 订阅
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/vlessenc.sh       # VLESS Encryption 数据通路
-LATX_ALLOW_PRIVATE_OUTBOUND=1 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/groups.sh  # 分组（测试钩子放行 loopback 外部订阅夹具）
+LATX_ALLOW_PRIVATE_OUTBOUND=1 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/groups.sh  # 订阅可见性 + 保留的链路分组后端 API 回归（测试钩子放行 loopback 外部订阅夹具）
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/usernodes.sh      # 逐节点用户分配
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/telemetry.sh      # 流量统计 + 主机遥测
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/reconcile.sh      # 配置漂移检测与修复

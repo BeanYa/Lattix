@@ -278,6 +278,9 @@ POST /api/link-group/create
 POST /api/link-group/update
 POST /api/link-group/delete
 
+> 链路分组前端页面已移除；上述 `/api/link-group/*` 后端接口与数据表按 Owner 许可暂保留，
+> 前端无调用方（见[用户与分组](framework/users-and-groups.md)）。
+
 GET  /api/setting/get
 POST /api/setting/update
 POST /api/setting/change-password

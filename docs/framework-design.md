@@ -99,8 +99,9 @@ install.sh           # 唯一面向用户的统一安装入口
   NAT / 外部直链互转）、链路（概览与详情合并为统一可展开列表：行内展示名称、状态、
   主/备跳、段延迟、今日负载与常用操作，展开查看逐跳卡片、编排备份、容灾切换记录等；
   支持搜索、状态筛选、批量展开/收起、深链定位与刷新后会话级恢复；见
-  [代理链与 NAT](framework/chain-nat.md)）、链路分组。`/network/nodes/:id` 深链由链路页
-  定位到所属链路，不再提供独立节点页面。
+  [代理链与 NAT](framework/chain-nat.md)）。`/network/nodes/:id` 深链由链路页定位到所属链路，
+  不再提供独立节点页面；原「链路分组」页面与入口已移除（后端历史表/迁移保留，见
+  [用户与分组](framework/users-and-groups.md)）。
 - **访问**：用户、可见性管理（原用户分组入口）、订阅模板（分流模板管理与分配，见
   [订阅分流与模板](subscription-routing-design.md)）、外部订阅（第三方订阅导入、同步与节点查看）。
 - **运行**：运行监控（三个 Tab：Panel 运行、被控统计、服务器体检；被控统计包含流量/配额卡、
@@ -141,7 +142,7 @@ MVP 期列出的后续迭代目标均已完成（订阅链接/二维码、TLS、
 | [数据模型](framework/data-model.md) | SQLite 全库表清单与所属专题索引（§4） |
 | [控制通道](framework/control-channel.md) | WS 协议、大帧分片、命令窗口/超时与 outbox/LKG 可靠性、节点生命周期与 apply 流水线、虚拟配置参数分工（§5–§7） |
 | [订阅](framework/subscription.md) | 订阅输出、共享目录/内容寻址缓存与按需 `-pre`、用户生命周期（试用/生效/配额）、客户端下载、外部订阅导入与关联（§9、§9.1） |
-| [用户与分组](framework/users-and-groups.md) | 用户链路凭据、订阅可见性、有效停权态与链路分组（§8、§16、§22） |
+| [用户与分组](framework/users-and-groups.md) | 用户链路凭据、订阅可见性、有效停权态；链路分组前端已移除、后端历史表与迁移保留（§8、§16、§22） |
 | [引导与运维](framework/onboarding-and-ops.md) | 服务器引导流程、面板安装、latx / latx-ag 运维程序（§11、§20） |
 | [安全](framework/security.md) | TLS 四形态、会话与限流、SSRF 防护、完整性校验（§12） |
 | [遥测](framework/telemetry.md) | 遥测分批上报、group-commit 聚合、主机指标、在线连接与流量统计口径（§13） |

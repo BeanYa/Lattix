@@ -40,8 +40,8 @@
 | `server_catalog_probes` / `server_catalog_probe_history` | 三网目录测速（省市 × 电信/联通/移动 TCP 握手 RTT），见[服务器测试设计](../server-testing-design.md) |
 | `server_test_tasks` / `server_test_result_chunks` | 服务器测试原子任务与分块结果，见[服务器测试设计](../server-testing-design.md) |
 | `server_inspection_runs` | 直连机周体检的面板侧紧凑摘要历史（每台最近 26 次），见[服务器测试设计](../server-testing-design.md#13-自动周体检直连机型) |
-| `link_groups` / `link_group_chains` / `link_group_external_subscriptions` | 链路分组及其成员（共享入口链路多条编排、外部订阅整体原子参与，见[用户与分组](users-and-groups.md)） |
-| `user_groups` / `user_group_members` / `user_group_links` | 用户分组、成员及「用户组 × 链路分组」关联（组内用户订阅由分组派生） |
+| `link_groups` / `link_group_chains` / `link_group_external_subscriptions` | 链路分组及其成员（历史数据结构；前端页面已移除，仅保留后端接口、存储与迁移读取，见[用户与分组](users-and-groups.md)） |
+| `user_groups` / `user_group_members` / `user_group_links` | 用户分组、成员及「用户组 × 链路分组」关联（历史数据结构；管理 API 已移除，仅保留表与迁移读取） |
 | `external_chains` / `external_subscriptions` | 外部订阅导入的节点与订阅记录（不进入 chains 状态机与流量统计，见[订阅](subscription.md) 外部订阅一节） |
 | `user_external_subscriptions` | 用户 × 外部订阅关联与合并模式（stack/merge/nodes） |
 | `subscription_templates` / `subscription_template_rules` | 订阅模板与远程/内置规则缓存（正文及其 content_sha256），见[订阅分流与模板](../subscription-routing-design.md) |
@@ -51,7 +51,7 @@
 | `subscription_snapshots` / `published_subscription_snapshots` / `user_subscription_profiles` | 订阅快照（含 source_sha256、warnings、base_url、generated_at）、已发布指针与用户级模板配置，见[订阅分流与模板](../subscription-routing-design.md) |
 | `user_subscription_visibility` | 用户订阅隐藏名单（user_id 主键 + hidden_ids JSON，`chain:`/`node:`/`external:` 稳定来源 ID） |
 | `subscription_publication_jobs` | 按用户排序的持久发布任务（visibility/template/template_reset、queued/running/completed/failed、queued_behind、base_url、payload、error） |
-| `subscription_group_credentials` | 由用户组 × 链路分组派生分配的用户-链凭据记录（user_id, chain_id） |
+| `subscription_group_credentials` | 历史用户组 × 链路分组在升级迁移时冻结的用户-链凭据记录（user_id, chain_id） |
 | `rpc_idempotency` | 面板写 RPC 幂等预留；同键重试时悬空预留被接管自愈（v0.1.17） |
 | `settings` | 面板设置键值（告警通道、TLS、会话密钥等，见[安全](security.md)与[服务器维护](server-maintenance.md)） |
 
