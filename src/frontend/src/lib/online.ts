@@ -54,7 +54,8 @@ export function isUserOnline(user: SubUser | null | undefined): boolean {
   if (!user) return false
   const readout = onlineReadout(user)
   if (readout.dual) {
-    return readout.hasSample && (readout.ips ?? 0) > 0
+    // 设备在线独立于客户端 IP：仅中继可见的真实连接 IP 为 0 但设备为 1，仍算在线。
+    return readout.hasSample && ((readout.ips ?? 0) > 0 || (readout.devices ?? 0) > 0)
   }
   return typeof user.online_connections === 'number' && user.online_connections > 0
 }

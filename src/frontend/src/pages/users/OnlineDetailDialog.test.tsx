@@ -262,6 +262,42 @@ describe('OnlineDetailDialog', () => {
     expect(revoke).not.toHaveBeenCalled()
   })
 
+  it('仅可信中继可见的设备：在线设备 1、可见 IP 0，并解释地址不可见', async () => {
+    const relayDetail = makeDetail({
+      online_ip_count: 0,
+      online_device_count: 1,
+      online_unidentified: false,
+      online_unidentified_ip_count: 0,
+      unidentified_ips: [],
+      devices: [
+        {
+          id: 20,
+          public_id: 'relaydevice',
+          name: '中继设备',
+          sub_url: 'http://panel/d/relaytoken',
+          sub_links_url: 'http://panel/d/relaytoken?format=links',
+          generation_status: 'ready',
+          online: true,
+          ip_count: 0,
+          address_hidden: true,
+          servers: ['中继节点 A'],
+          last_active_at: '2026-12-18T07:59:00Z',
+          last_active_kind: 'reported',
+          ips: [],
+          created_at: '2026-12-18T07:00:00Z',
+        },
+      ],
+    })
+    vi.spyOn(api, 'userOnlineDetail').mockResolvedValue(relayDetail)
+    await mount(<Harness open user={makeUser()} />)
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('中继设备')
+    expect(text).toContain('地址不可见')
+    expect(text).toContain('连接来自可信中继，客户端地址不可见（中继节点 A）')
+    expect(text).toContain('同一条专属订阅在多台设备上使用时，只计为一台')
+    expect(text).toContain('最近上报')
+  })
+
   it('无可信样本与空状态给出引导', async () => {
     vi.spyOn(api, 'userOnlineDetail').mockResolvedValue(
       makeDetail({

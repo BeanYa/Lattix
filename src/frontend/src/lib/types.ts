@@ -1508,6 +1508,8 @@ export interface UserDeviceDetail {
   generation_error?: string
   online: boolean | null
   ip_count: number
+  address_hidden?: boolean
+  servers?: string[]
   last_active_at?: string | null
   last_active_kind?: 'active' | 'reported' | ''
   ips: UserDeviceIPDetail[]

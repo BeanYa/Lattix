@@ -103,4 +103,22 @@ describe('onlineReadout / isUserOnline', () => {
     })
     expect(onlineReadout(mixed)).toMatchObject({ ips: 5, devices: 4, unidentified: true })
   })
+
+  it('仅可信中继可见的设备：0 个可见 IP、1 台在线设备仍算在线', () => {
+    const relayOnly = user({
+      online_connections: 0,
+      online_ip_count: 0,
+      online_device_count: 1,
+      online_has_sample: true,
+      online_unidentified: false,
+    })
+    expect(onlineReadout(relayOnly)).toMatchObject({
+      dual: true,
+      hasSample: true,
+      ips: 0,
+      devices: 1,
+      unidentified: false,
+    })
+    expect(isUserOnline(relayOnly)).toBe(true)
+  })
 })

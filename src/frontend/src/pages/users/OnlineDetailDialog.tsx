@@ -380,7 +380,7 @@ export function OnlineDetailDialog({
               ) : null}
 
               <p className="cg-hint cg-online-rule">
-                设备凭据按设备独立生成与撤销，不按 IP、UA、订阅下载或心跳推断设备。
+                同一条专属订阅在多台设备上使用时，只计为一台。
               </p>
 
               {!detail.online_has_sample ? (
@@ -498,7 +498,13 @@ export function OnlineDetailDialog({
                                   {onlineText}
                                 </span>
                                 <span className="cg-online-device-meta">
-                                  {device.online ? `${device.ip_count} 个 IP` : '无在线 IP'}
+                                  {device.online
+                                    ? device.ip_count > 0
+                                      ? `${device.ip_count} 个 IP`
+                                      : device.address_hidden
+                                        ? '地址不可见'
+                                        : '0 个 IP'
+                                    : '无在线 IP'}
                                   {lastActive ? ` · ${lastActive}` : ''}
                                 </span>
                               </>
@@ -565,6 +571,14 @@ export function OnlineDetailDialog({
 
                         {device.ips.length > 0 ? (
                           <IPRows ips={device.ips} timezone={timezone} />
+                        ) : device.online && device.address_hidden ? (
+                          <p className="cg-online-device-empty cg-online-relay-only">
+                            连接来自可信中继，客户端地址不可见
+                            {device.servers && device.servers.length > 0
+                              ? `（${device.servers.join('、')}）`
+                              : ''}
+                            ；仍按专属设备计为在线。
+                          </p>
                         ) : (
                           <p className="cg-online-device-empty">
                             {device.online === null
