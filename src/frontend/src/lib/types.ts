@@ -1430,28 +1430,6 @@ export interface ExternalChain {
   created_at: string
 }
 
-export interface LinkGroupExternalSubscription {
-  subscription_id: number
-  mode: ExternalSubscriptionMode
-}
-
-export interface LinkGroup {
-  id: number
-  name: string
-  chain_ids: number[]
-  external_subscriptions: LinkGroupExternalSubscription[]
-  chain_count: number
-  external_subscription_count: number
-  created_at: string
-}
-
-export interface LinkGroupInput {
-  id?: number
-  name: string
-  chain_ids: number[]
-  external_subscriptions: { subscription_id: number; mode: ExternalSubscriptionMode }[]
-}
-
 // 流量统计（/api/stats/traffic/*）：纵览、时序与维度分解。
 export interface TrafficVolume {
   up: number

@@ -19,7 +19,6 @@ const ChainWizardPage = lazy(() =>
 )
 const Costs = lazy(() => import('@/pages/Costs'))
 const ExternalSubscriptions = lazy(() => import('@/pages/ExternalSubscriptions'))
-const Groups = lazy(() => import('@/pages/Groups'))
 const Login = lazy(() => import('@/pages/Login'))
 const LogsLayout = lazy(() => import('@/pages/LogsLayout'))
 const OperationLogs = lazy(() => import('@/pages/OperationLogs'))
@@ -128,9 +127,6 @@ function ProtectedRoutes() {
             <Route path="/chains">
               <Moved to="/network/chains" />
             </Route>
-            <Route path="/groups">
-              <Moved to="/network/link-groups" />
-            </Route>
             <Route path="/users">
               <Moved to="/access/users" />
             </Route>
@@ -211,11 +207,6 @@ function ProtectedRoutes() {
             <Route path="/network/nodes/:id">
               <SuspendedRoute>
                 <Chains />
-              </SuspendedRoute>
-            </Route>
-            <Route path="/network/link-groups">
-              <SuspendedRoute>
-                <Groups />
               </SuspendedRoute>
             </Route>
 

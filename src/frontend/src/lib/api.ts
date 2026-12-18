@@ -29,8 +29,6 @@ import type {
   CreateNodeRequest,
   CreateServerResponse,
   DashboardStats,
-  LinkGroup,
-  LinkGroupInput,
   LogSeverity,
   MachineType,
   Provider,
@@ -511,13 +509,6 @@ export const api = {
       etag: true,
       ...options,
     }),
-  linkGroups: (options?: RequestOptions) =>
-    requester.get<LinkGroup[]>('/api/link-group/list', undefined, { etag: true, ...options }),
-  linkGroupCreate: (input: LinkGroupInput) =>
-    requester.postObserved<{ id: number }>('/api/link-group/create', input),
-  linkGroupUpdate: (input: LinkGroupInput) =>
-    requester.postObserved<{ id: number }>('/api/link-group/update', input),
-  linkGroupDelete: (id: number) => requester.postObserved<null>('/api/link-group/delete', { id }),
   externalSubscriptionChains: (id: number, options?: RequestOptions) =>
     requester.get<ExternalChain[]>('/api/external-subscription/chains', { id }, options),
   createExternalSubscription: (body: {

@@ -5,7 +5,6 @@ import {
   CoinsIcon,
   FileCode2Icon,
   GlobeIcon,
-  Layers as LayersIcon,
   LayoutDashboardIcon,
   LogOutIcon,
   MenuIcon,
@@ -35,7 +34,6 @@ const navItems = [
   { to: '/costs', activePrefix: '/costs', label: '成本统计', icon: CoinsIcon, end: false },
   { to: '/chains', activePrefix: '/chains', label: '链路', icon: RouteIcon, end: false },
   { to: '/users', activePrefix: '/users', label: '用户', icon: UsersIcon, end: false },
-  { to: '/groups', activePrefix: '/groups', label: '分组', icon: LayersIcon, end: false },
   {
     to: '/subscription-templates',
     activePrefix: '/subscription-templates',
@@ -62,8 +60,8 @@ const navItems = [
 
 const navSections = [
   { label: '实时控制', code: 'LIVE OPS', items: navItems.slice(0, 5) },
-  { label: '资源管理', code: 'RESOURCES', items: navItems.slice(5, 10) },
-  { label: '系统', code: 'SYSTEM', items: navItems.slice(10) },
+  { label: '资源管理', code: 'RESOURCES', items: navItems.slice(5, 9) },
+  { label: '系统', code: 'SYSTEM', items: navItems.slice(9) },
 ]
 
 const panelStateTone: Record<PanelLifecycleState, { label: string; className: string }> = {
