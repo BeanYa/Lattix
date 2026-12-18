@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://lattix.dev/schema/ws-protocol.schema.json",
   "title": "Lattix Panel-Agent WebSocket RPC envelope",
-  "description": "参考性描述：本 schema 无运行时或 CI 强制校验，协议事实以 Go 序列化（src/shared/messages.go 与 src/shared/chunk.go）为准。大帧分片能力 frame_chunk_v1 通过 WS 握手 HTTP 头 X-Lattix-Capabilities 协商；分片帧 type=frame.chunk 是传输层帧（结构见 $defs.frameChunk），不属于业务信封。",
+  "description": "参考性描述：本 schema 无运行时或 CI 强制校验，协议事实以 Go 序列化（src/shared/messages.go 与 src/shared/chunk.go）为准。大帧分片能力 frame_chunk_v1 与设备凭据能力 device_credentials_v1、应用层分段同步能力 sync_chunks_v1 通过 WS 握手 HTTP 头 X-Lattix-Capabilities 协商；分片帧 type=frame.chunk 是传输层帧（结构见 $defs.frameChunk），sync.chunk 是应用层分段同步信封（见分支），不属于业务命令状态机。",
   "type": "object",
   "$defs": {
     "agentSettings": {
@@ -188,6 +188,35 @@
     },
     {
       "if": {
+        "properties": {"kind": {"const": "request"}, "type": {"const": "sync.chunk"}},
+        "required": ["kind", "type"]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["transfer_id", "original_type", "original_request_id", "chunk_index", "chunk_count", "total_bytes", "digest", "data"],
+            "properties": {
+              "transfer_id": {"type": "string"},
+              "original_type": {"type": "string"},
+              "original_request_id": {"type": "string"},
+              "original_trace_id": {"type": "string"},
+              "target_kind": {"type": "string"},
+              "target_id": {"type": "integer", "minimum": 0},
+              "generation": {"type": "integer", "minimum": 0},
+              "chunk_index": {"type": "integer", "minimum": 0},
+              "chunk_count": {"type": "integer", "minimum": 1},
+              "total_bytes": {"type": "integer", "minimum": 1},
+              "digest": {"type": "string", "minLength": 64, "maxLength": 64},
+              "data": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
         "properties": {"kind": {"const": "request"}, "type": {"const": "shared-endpoint.apply"}},
         "required": ["kind", "type"]
       },
@@ -206,7 +235,7 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": ["id", "email"],
-                  "properties": {"id": {"type": "string"}, "email": {"type": "string", "pattern": "^(access:[1-9][0-9]*|group:[^:]+:[1-9][0-9]*|tunnel:[^:]+|device:[0-9a-f]+(:[1-9][0-9]*)?|[0-9a-fA-F-]{36})$"}}
+                  "properties": {"id": {"type": "string"}, "email": {"type": "string", "pattern": "^(access:[1-9][0-9]*|group:[^:]+:[1-9][0-9]*|tunnel:[^:]+|(device:[0-9a-f]+(:[1-9][0-9]*)?|device_[0-9a-f]+(_[1-9][0-9]*)?)|[0-9a-fA-F-]{36})$"}}
                 }
               },
               "routes": {
@@ -225,6 +254,7 @@
                   }
                 }
               },
+              "sync_generation": {"type": "integer", "minimum": 0},
               "dest_candidates": {"type": "array", "items": {"type": "string"}},
               "port_candidates": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}}
             }

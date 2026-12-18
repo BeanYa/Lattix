@@ -21,6 +21,15 @@ LEGACY_PORT="$(free_port)"
 CHAIN_A_PORT="$(free_port)"
 CHAIN_B_PORT="$(free_port)"
 NODE_PORT="$(free_port)"
+SOCKS_NODE_PORT="$(free_port)"
+HTTP_NODE_PORT="$(free_port)"
+HTTP_TARGET_PORT="$(free_port)"
+DEV_A_SOCKS_CLIENT_PORT="$(free_port)"
+DEV_A_HTTP_CLIENT_PORT="$(free_port)"
+DEV_B_SOCKS_CLIENT_PORT="$(free_port)"
+DEV_B_HTTP_CLIENT_PORT="$(free_port)"
+LEGACY_SOCKS_CLIENT_PORT="$(free_port)"
+LEGACY_HTTP_CLIENT_PORT="$(free_port)"
 LANIP="$( (ip -4 -o addr show scope global 2>/dev/null || true) | awk '{split($4,a,"/"); if (a[1] !~ /^198\.18\./) {print a[1]; exit}}')"
 [[ -n "$LANIP" ]] || LANIP="$(ifconfig 2>/dev/null | awk '/inet / && $2!="127.0.0.1" && $2!~/^198\.18\./ {print $2; exit}')"
 [[ -n "$LANIP" ]] || LANIP="$(python3 -c 'import socket
@@ -35,6 +44,12 @@ CLIENT_B_CONFIG="$WORK/client-b.json"
 LEGACY_CLIENT_CONFIG="$WORK/client-legacy.json"
 CHAIN_A_CONFIG="$WORK/client-chain-a.json"
 CHAIN_B_CONFIG="$WORK/client-chain-b.json"
+DEV_A_SOCKS_CONFIG="$WORK/client-a-socks.json"
+DEV_A_HTTP_CONFIG="$WORK/client-a-http.json"
+DEV_B_SOCKS_CONFIG="$WORK/client-b-socks.json"
+DEV_B_HTTP_CONFIG="$WORK/client-b-http.json"
+LEGACY_SOCKS_CONFIG="$WORK/client-legacy-socks.json"
+LEGACY_HTTP_CONFIG="$WORK/client-legacy-http.json"
 JAR="$WORK/cookies.txt"
 CSRF=""
 
@@ -42,7 +57,7 @@ cleanup() {
   trap - EXIT
   set +e
   exec 2>/dev/null
-  for pid in ${BPID:-} ${APID:-} ${CLIENT_A_PID:-} ${CLIENT_B_PID:-} ${LEGACY_CLIENT_PID:-} ${CHAIN_A_PID:-} ${CHAIN_B_PID:-} ${HTTP_PID:-} ${HOLD_A_PID:-} ${HOLD_B_PID:-} ${HOLD_LEGACY_PID:-} ${HOLD_CHAIN_B_PID:-} ${RESET_A_PID:-} ${RESET_CHAIN_A_PID:-} ${DIS_B_PID:-} ${DIS_CB_PID:-} ${DIS_LEG_PID:-} ${RES_B_PID:-} ${RES_LEG_PID:-} ${DEL_B_PID:-} ${DEL_CB_PID:-} ${DEL_LEG_PID:-}; do
+  for pid in ${BPID:-} ${APID:-} ${HTTP_TARGET_PID:-} ${CLIENT_A_PID:-} ${CLIENT_B_PID:-} ${LEGACY_CLIENT_PID:-} ${CHAIN_A_PID:-} ${CHAIN_B_PID:-} ${HTTP_PID:-} ${HOLD_A_PID:-} ${HOLD_B_PID:-} ${HOLD_LEGACY_PID:-} ${HOLD_CHAIN_B_PID:-} ${RESET_A_PID:-} ${RESET_CHAIN_A_PID:-} ${DIS_B_PID:-} ${DIS_CB_PID:-} ${DIS_LEG_PID:-} ${RES_B_PID:-} ${RES_LEG_PID:-} ${DEL_B_PID:-} ${DEL_CB_PID:-} ${DEL_LEG_PID:-} ${DEV_A_SOCKS_PID:-} ${DEV_A_HTTP_PID:-} ${DEV_B_SOCKS_PID:-} ${DEV_B_HTTP_PID:-} ${LEGACY_SOCKS_PID:-} ${LEGACY_HTTP_PID:-} ${HOLD_A_SOCKS_PID:-} ${HOLD_A_HTTP_PID:-} ${HOLD_B_SOCKS_PID:-} ${HOLD_B_HTTP_PID:-}; do
     kill "$pid" 2>/dev/null
   done
   pkill -f "xray run -config $CLIENT_A_CONFIG" 2>/dev/null
@@ -50,8 +65,14 @@ cleanup() {
   pkill -f "xray run -config $LEGACY_CLIENT_CONFIG" 2>/dev/null
   pkill -f "xray run -config $CHAIN_A_CONFIG" 2>/dev/null
   pkill -f "xray run -config $CHAIN_B_CONFIG" 2>/dev/null
+  pkill -f "xray run -config $DEV_A_SOCKS_CONFIG" 2>/dev/null
+  pkill -f "xray run -config $DEV_A_HTTP_CONFIG" 2>/dev/null
+  pkill -f "xray run -config $DEV_B_SOCKS_CONFIG" 2>/dev/null
+  pkill -f "xray run -config $DEV_B_HTTP_CONFIG" 2>/dev/null
+  pkill -f "xray run -config $LEGACY_SOCKS_CONFIG" 2>/dev/null
+  pkill -f "xray run -config $LEGACY_HTTP_CONFIG" 2>/dev/null
   pkill -f "xray run -config $XRAY_CONFIG" 2>/dev/null
-  rm -rf "$WORK"
+  if [[ "${LATX_DEVICES_E2E_KEEP_WORK:-}" == "1" ]]; then echo "kept work dir: $WORK"; else rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
 
@@ -225,28 +246,71 @@ print(f"LINK_NET={query.get('type','tcp')}")
 print(f"LINK_SEC={query.get('security','none')}")
 PY
 }
+parse_userinfo_link() { python3 - "$1" <<'PY'
+import sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+print("USER=" + urllib.parse.unquote(u.username or ""))
+print("PASS=" + urllib.parse.unquote(u.password or ""))
+PY
+}
 link_to_client() { # link config socks_port
   python3 - "$1" "$2" "$3" <<'PY'
 import json,sys,urllib.parse
 link,out,socks=sys.argv[1],sys.argv[2],int(sys.argv[3])
-assert link.startswith("vless://")
-rest=link[len("vless://"):]
-cred,rest=rest.split("@",1)
-hostport,rest=rest.split("?",1)
-host,port=hostport.rsplit(":",1)
-query=dict(urllib.parse.parse_qsl(rest.split("#",1)[0]))
-user={"id":cred,"encryption":query.get("encryption","none")}
-flow=query.get("flow","")
-if flow and flow!="none": user["flow"]=flow
-stream={"network":query.get("type","tcp"),"security":query.get("security","none")}
-if stream["security"]!="none":
-    raise SystemExit("test client only supports security=none links")
+inbound={"listen":"127.0.0.1","port":socks,"protocol":"socks","settings":{"auth":"noauth","udp":False}}
+if link.startswith("vless://"):
+    rest=link[len("vless://"):]
+    cred,rest=rest.split("@",1)
+    hostport,rest=rest.split("?",1)
+    host,port=hostport.rsplit(":",1)
+    query=dict(urllib.parse.parse_qsl(rest.split("#",1)[0]))
+    user={"id":cred,"encryption":query.get("encryption","none")}
+    flow=query.get("flow","")
+    if flow and flow!="none": user["flow"]=flow
+    stream={"network":query.get("type","tcp"),"security":query.get("security","none")}
+    if stream["security"]!="none":
+        raise SystemExit("test client only supports security=none links")
+    outbound={"protocol":"vless","settings":{"vnext":[{"address":host,"port":int(port),"users":[user]}]},"streamSettings":stream}
+elif link.startswith(("socks://","http://")):
+    u=urllib.parse.urlsplit(link)
+    username=urllib.parse.unquote(u.username or "")
+    password=urllib.parse.unquote(u.password or "")
+    if not username or not password:
+        raise SystemExit("socks/http link missing userinfo")
+    proto="socks" if u.scheme=="socks" else "http"
+    outbound={"protocol":proto,"settings":{"servers":[{"address":u.hostname,"port":int(u.port),
+        "users":[{"user":username,"pass":password}]}]}}
+else:
+    raise SystemExit("unsupported test link scheme")
 cfg={
  "log":{"loglevel":"warning"},
- "inbounds":[{"listen":"127.0.0.1","port":socks,"protocol":"socks","settings":{"auth":"noauth","udp":False}}],
- "outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":host,"port":int(port),"users":[user]}]},"streamSettings":stream}],
+ "inbounds":[inbound],
+ "outbounds":[outbound],
 }
 open(out,"w").write(json.dumps(cfg))
+PY
+}
+http_roundtrip_ok() { # local_proxy_port
+  python3 - "$1" "$HTTP_TARGET_PORT" <<'PY'
+import socket,sys,struct,time
+proxy=int(sys.argv[1]); target=int(sys.argv[2])
+s=socket.create_connection(("127.0.0.1",proxy),timeout=4); s.settimeout(4)
+s.sendall(b"\x05\x01\x00")
+if s.recv(2)!=b"\x05\x00": raise SystemExit("socks greeting failed")
+s.sendall(b"\x05\x01\x00\x01"+socket.inet_aton("127.0.0.1")+struct.pack("!H",target))
+rep=s.recv(10)
+if len(rep)<2 or rep[1]!=0: raise SystemExit(f"socks connect failed: {rep!r}")
+s.sendall(b"GET /http-device-probe HTTP/1.0\r\nHost: localhost\r\n\r\n")
+data=b""
+deadline=time.time()+4
+while time.time()<deadline:
+    chunk=s.recv(4096)
+    if not chunk: break
+    data+=chunk
+    if b"pong:http-device-probe" in data: break
+s.close()
+if b"200 OK" not in data or b"pong:http-device-probe" not in data:
+    raise SystemExit(f"unexpected http payload: {data[:120]!r}")
 PY
 }
 start_xray_client() { # config logfile varname
@@ -285,9 +349,14 @@ roundtrip_must_fail() { # socks_port payload
   return 0
 }
 
+PROBE_INJECTED=0
 probe_with_config() { # config payload expect_ok(1|0)
   local cfg="$1" payload="$2" expect_ok="${3:-1}"
-  local port probecfg rc pid
+  local port probecfg rc pid probe_bin="$XRAY_BIN"
+  if [[ "${LATX_DEVICES_E2E_FORCE_PROBE_START_FAILURE:-}" == "1" && "$expect_ok" == "0" && "$PROBE_INJECTED" == "0" ]]; then
+    PROBE_INJECTED=1
+    probe_bin="/nonexistent/lattix-probe-xray"
+  fi
   port="$(free_port)"
   probecfg="$WORK/probe-$(date +%s%N).json"
   python3 - "$cfg" "$probecfg" "$port" <<'PYPROBE'
@@ -296,14 +365,88 @@ d=json.load(open(sys.argv[1]))
 d["inbounds"][0]["port"]=int(sys.argv[3])
 open(sys.argv[2],"w").write(json.dumps(d))
 PYPROBE
-  "$XRAY_BIN" run -config "$probecfg" >"$WORK/probe.log" 2>&1 &
+  # 必须能启动、通过配置自检并在预期端口监听；探测器故障不能被当成服务端拒绝。
+  if ! "$probe_bin" -test -config "$probecfg" >"$WORK/probe-test.log" 2>&1; then
+    echo "FAIL: temporary probe client failed config test (probe infrastructure fault, not server rejection)" >&2
+    rm -f "$probecfg"
+    if [[ "$expect_ok" == "0" ]]; then exit 2; fi
+    return 2
+  fi
+  "$probe_bin" run -config "$probecfg" >"$WORK/probe.log" 2>&1 &
   pid=$!
   disown "$pid" 2>/dev/null || true
-  for _ in $(seq 1 40); do nc -z 127.0.0.1 "$port" >/dev/null 2>&1 && break; sleep 0.1; done
+  local listening=0
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then listening=1; break; fi
+    sleep 0.1
+  done
+  if [[ "$listening" != "1" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    echo "FAIL: temporary probe client failed to start or listen on port $port (probe infrastructure fault, not server rejection)" >&2
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -f "$probecfg"
+    if [[ "$expect_ok" == "0" ]]; then exit 2; fi
+    return 2
+  fi
   if [[ "$expect_ok" == "1" ]]; then
     roundtrip_ok "$port" "$payload"; rc=$?
   else
-    roundtrip_must_fail "$port" "$payload"; rc=$?
+    if python3 - "$port" "$TARGET_PORT" "$payload" >/dev/null 2>&1 <<'PYREJ'
+import socket,sys,struct,time
+proxy=int(sys.argv[1]); target=int(sys.argv[2]); payload=sys.argv[3].encode()
+try:
+    s=socket.create_connection(("127.0.0.1",proxy),timeout=3)
+    s.settimeout(3)
+    s.sendall(b"\x05\x01\x00")
+    if s.recv(2)!=b"\x05\x00":
+        raise SystemExit(2)
+    s.sendall(b"\x05\x01\x00\x01"+socket.inet_aton("127.0.0.1")+struct.pack("!H",target))
+    rep=s.recv(10)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(2)
+if len(rep)>=2 and rep[1]==0:
+    try:
+        s.sendall(payload)
+        want=b"pong:"+payload
+        buf=b""; deadline=time.time()+3
+        while len(buf)<len(want) and time.time()<deadline:
+            chunk=s.recv(4096)
+            if not chunk: break
+            buf+=chunk
+    except Exception:
+        buf=b""
+    finally:
+        try: s.close()
+        except Exception: pass
+    if buf==want:
+        raise SystemExit(1)
+raise SystemExit(0)
+PYREJ
+    then
+      rc=0
+    else
+      rc=$?
+      if [[ "$rc" == "2" ]]; then
+        echo "FAIL: negative probe local SOCKS handshake failed (probe infrastructure fault, not server rejection)" >&2
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        rm -f "$probecfg"
+        exit 2
+      fi
+      # rc=1: still transfers (negative expectation failed); rc=0: rejected.
+      if [[ "$rc" == "0" ]]; then
+        if ! kill -0 "$pid" 2>/dev/null || ! nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
+          echo "FAIL: temporary probe client died or stopped listening after rejection (probe infrastructure fault)" >&2
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          rm -f "$probecfg"
+          exit 2
+        fi
+      fi
+    fi
   fi
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
@@ -348,6 +491,36 @@ PY
   printf -v "$3" '%s' "$pid"
   disown "$pid" 2>/dev/null || true
 }
+start_http_hold() { # socks_port ident varname
+  python3 - "$1" "$HTTP_TARGET_PORT" "$2" >"$WORK/http-hold-$2.log" 2>&1 <<'PY' &
+import socket,sys,struct,time
+proxy=int(sys.argv[1]); target=int(sys.argv[2]); ident=sys.argv[3]
+s=socket.create_connection(("127.0.0.1",proxy),timeout=4); s.settimeout(5)
+s.sendall(b"\x05\x01\x00"); assert s.recv(2)==b"\x05\x00"
+s.sendall(b"\x05\x01\x00\x01"+socket.inet_aton("127.0.0.1")+struct.pack("!H",target))
+rep=s.recv(10); assert len(rep)>=2 and rep[1]==0, rep
+print("http hold start", ident, time.time(), flush=True)
+for i in range(1200):
+    path=f"/{ident}-{i}"
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n".encode())
+    want=b"pong:"+path.lstrip("/").encode()
+    buf=b""
+    deadline=time.time()+5
+    while want not in buf and time.time()<deadline:
+        chunk=s.recv(4096)
+        if not chunk:
+            print("http hold closed", ident, time.time(), flush=True)
+            raise SystemExit("http hold connection closed")
+        buf+=chunk
+    if want not in buf:
+        raise SystemExit("http hold response missing")
+    time.sleep(0.5)
+s.close()
+PY
+  local pid=$!
+  printf -v "$3" '%s' "$pid"
+  disown "$pid" 2>/dev/null || true
+}
 dbg_info() { echo "  [$1]"; }
 
 echo ">> build"
@@ -375,9 +548,15 @@ NODE="$(rpc_data POST /api/node/create "{\"server_id\":1,\"name\":\"lab-vless\",
 NODE_ID="$(json_field "$NODE" id)"
 start_agent
 wait_node "$NODE_ID" active || { echo "FAIL: node not active"; tail -80 "$WORK/agent.log"; exit 1; }
-echo "OK node active"
+SOCKS_NODE="$(rpc_data POST /api/node/create "{\"server_id\":1,\"name\":\"lab-socks\",\"protocol\":\"socks\",\"port\":$SOCKS_NODE_PORT}")"
+SOCKS_NODE_ID="$(json_field "$SOCKS_NODE" id)"
+HTTP_NODE="$(rpc_data POST /api/node/create "{\"server_id\":1,\"name\":\"lab-http\",\"protocol\":\"http\",\"port\":$HTTP_NODE_PORT}")"
+HTTP_NODE_ID="$(json_field "$HTTP_NODE" id)"
+wait_node "$SOCKS_NODE_ID" active || { echo "FAIL: socks node not active"; tail -80 "$WORK/agent.log"; exit 1; }
+wait_node "$HTTP_NODE_ID" active || { echo "FAIL: http node not active"; tail -80 "$WORK/agent.log"; exit 1; }
+echo "OK nodes active (vless + socks + http)"
 
-USER_JSON="$(rpc_data POST /api/user/create "{\"name\":\"lab-user\",\"node_ids\":[$NODE_ID]}")"
+USER_JSON="$(rpc_data POST /api/user/create "{\"name\":\"lab-user\",\"node_ids\":[$NODE_ID,$SOCKS_NODE_ID,$HTTP_NODE_ID]}")"
 USER_ID="$(json_field "$USER_JSON" id)"
 USER_TOKEN="$(json_field "$USER_JSON" sub_token)"
 USER_UUID="$(json_field "$USER_JSON" uuid)"
@@ -398,7 +577,9 @@ DEV_A_SECRET="$(db "SELECT secret FROM user_devices WHERE id=$DEV_A_ID")"
 DEV_B_SECRET="$(db "SELECT secret FROM user_devices WHERE id=$DEV_B_ID")"
 wait_config_contains "device:$DEV_A_PUBLIC" || { echo "FAIL: device A credential missing"; tail -80 "$WORK/agent.log"; exit 1; }
 wait_config_contains "device:$DEV_B_PUBLIC" || { echo "FAIL: device B credential missing"; tail -80 "$WORK/agent.log"; exit 1; }
-echo "OK two device credentials on node"
+wait_config_contains "device_$DEV_A_PUBLIC" || { echo "FAIL: device A HTTP/SOCKS safe credential missing"; tail -80 "$WORK/agent.log"; exit 1; }
+wait_config_contains "device_$DEV_B_PUBLIC" || { echo "FAIL: device B HTTP/SOCKS safe credential missing"; tail -80 "$WORK/agent.log"; exit 1; }
+echo "OK device credentials on vless + socks + http nodes"
 
 cat > "$WORK/echo_server.py" <<'PY'
 import socket,sys,threading
@@ -425,6 +606,20 @@ PY
 python3 "$WORK/echo_server.py" "$TARGET_PORT" >"$WORK/echo.log" 2>&1 &
 HTTP_PID=$!
 disown "$HTTP_PID" 2>/dev/null || true
+cat > "$WORK/http_target.py" <<'PY'
+import http.server,socketserver,sys
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version="HTTP/1.1"
+    def do_GET(self):
+        body=("pong:"+self.path.lstrip("/")).encode()
+        self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self,*a): pass
+socketserver.TCPServer.allow_reuse_address=True
+socketserver.TCPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()
+PY
+python3 "$WORK/http_target.py" "$HTTP_TARGET_PORT" >"$WORK/http_target.log" 2>&1 &
+HTTP_TARGET_PID=$!
+disown "$HTTP_TARGET_PID" 2>/dev/null || true
 sleep 0.3
 
 echo ">> subscription isolation & initial telemetry"
@@ -444,9 +639,22 @@ eval "$(parse_link "$LEGACY_LINK" | sed 's/^/LEGACY_/')"
 DEV_A_CRED="$DEV_A_LINK_CRED"
 DEV_B_CRED="$DEV_B_LINK_CRED"
 LEGACY_CRED="$LEGACY_LINK_CRED"
-python3 - "$DEV_A_LINKS" "$DEV_B_LINKS" "$LEGACY_LINKS" "$DEV_A_CRED" "$DEV_B_CRED" "$LEGACY_CRED" "$DEV_A_TOKEN" "$DEV_B_TOKEN" "$USER_TOKEN" "$USER_UUID" "$DEV_A_SECRET" "$DEV_B_SECRET" "$DEV_A_PUBLIC" "$DEV_B_PUBLIC" <<'PY'
+DEV_A_SOCKS_LINK="$(read_link_env "$DEV_A_LINKS_B64" "lab-socks")"
+DEV_A_HTTP_LINK="$(read_link_env "$DEV_A_LINKS_B64" "lab-http")"
+DEV_B_SOCKS_LINK="$(read_link_env "$DEV_B_LINKS_B64" "lab-socks")"
+DEV_B_HTTP_LINK="$(read_link_env "$DEV_B_LINKS_B64" "lab-http")"
+LEGACY_SOCKS_LINK="$(read_link_env "$LEGACY_LINKS_B64" "lab-socks")"
+LEGACY_HTTP_LINK="$(read_link_env "$LEGACY_LINKS_B64" "lab-http")"
+eval "$(parse_userinfo_link "$DEV_A_SOCKS_LINK" | sed 's/^/DEV_A_SOCKS_/')"
+eval "$(parse_userinfo_link "$DEV_A_HTTP_LINK" | sed 's/^/DEV_A_HTTP_/')"
+eval "$(parse_userinfo_link "$DEV_B_SOCKS_LINK" | sed 's/^/DEV_B_SOCKS_/')"
+eval "$(parse_userinfo_link "$DEV_B_HTTP_LINK" | sed 's/^/DEV_B_HTTP_/')"
+eval "$(parse_userinfo_link "$LEGACY_SOCKS_LINK" | sed 's/^/LEGACY_SOCKS_/')"
+eval "$(parse_userinfo_link "$LEGACY_HTTP_LINK" | sed 's/^/LEGACY_HTTP_/')"
+python3 - "$DEV_A_LINKS" "$DEV_B_LINKS" "$LEGACY_LINKS" "$DEV_A_CRED" "$DEV_B_CRED" "$LEGACY_CRED" "$DEV_A_TOKEN" "$DEV_B_TOKEN" "$USER_TOKEN" "$USER_UUID" "$DEV_A_SECRET" "$DEV_B_SECRET" "$DEV_A_PUBLIC" "$DEV_B_PUBLIC" "$DEV_A_SOCKS_USER" "$DEV_A_SOCKS_PASS" "$DEV_A_HTTP_USER" "$DEV_A_HTTP_PASS" "$DEV_B_SOCKS_USER" "$DEV_B_SOCKS_PASS" "$DEV_B_HTTP_USER" "$DEV_B_HTTP_PASS" "$LEGACY_SOCKS_USER" "$LEGACY_SOCKS_PASS" "$LEGACY_HTTP_USER" "$LEGACY_HTTP_PASS" <<'PY'
 import base64,sys
-a,b,legacy,acred,bcred,lcred,atok,btok,utok,uu,asec,bsec,apub,bpub=sys.argv[1:]
+(a,b,legacy,acred,bcred,lcred,atok,btok,utok,uu,asec,bsec,apub,bpub,
+ asu,asp,ahu,ahp,bsu,bsp,bhu,bhp,lsu,lsp,lhu,lhp)=sys.argv[1:]
 def require(cond,msg):
     if not cond: raise SystemExit("FAIL: "+msg)
 ad,bd,ld=a,b,legacy
@@ -454,6 +662,14 @@ require(acred in ad, "device A subscription missing own credential")
 require(bcred in bd, "device B subscription missing own credential")
 require(lcred in ld, "legacy subscription missing legacy credential")
 require(acred!=bcred and acred!=lcred and bcred!=lcred, "credentials must be distinct")
+require(len({asu,bsu})==2 and asu==ahu and bsu==bhu, "socks/http safe usernames must identify device distinctly and consistently")
+require(len({asp,ahp,bsp,bhp})==4, f"protocol-scoped device credentials must differ per node/device")
+require("socks://" in ad and "http://" in ad and "socks://" in bd and "http://" in bd, "device subscriptions missing socks/http links")
+require("socks://" in ld and "http://" in ld, "legacy subscription missing socks/http links")
+require(asu.startswith("device_"+apub) and ahu.startswith("device_"+apub), "socks/http username must be protocol-safe device_<public_id>")
+require(":" not in asu and ":" not in ahu and ":" not in bsu and ":" not in bhu, "HTTP/SOCKS usernames must not contain colon")
+require(asu!=asp and ahu!=ahp, "socks/http username must not reuse credential password as statistics identity")
+require(lsu==uu and lhu==uu and lsp==uu and lhp==uu, "legacy socks/http link must keep main user UUID auth")
 for label,sub in (("A",ad),("B",bd)):
     require(utok not in sub and uu not in sub and "/sub/" not in sub, f"device {label} subscription leaks main user token/uuid/links")
     require(asec not in sub and bsec not in sub, f"device {label} subscription leaks device secret")
@@ -463,8 +679,29 @@ require(asec not in ad and bsec not in ad and bsec not in bd, "device secrets le
 require(apub not in bd and bpub not in ad, "other device public identity leaked into subscription")
 require(acred not in ld and bcred not in ld, "legacy subscription leaked device credentials")
 require(apub not in ld and bpub not in ld, "legacy subscription leaked device identities")
-print("OK decoded subscription isolation and credential separation")
+print("OK decoded subscription isolation and credential separation (vless/socks/http)")
 PY
+# 服务器侧账号必须与订阅凭据逐字段一致（HTTP/SOCKS 安全用户名 + 派生凭据密码）。
+python3 - "$XRAY_CONFIG" "$SOCKS_NODE_ID" "$HTTP_NODE_ID" "$DEV_A_PUBLIC" "$DEV_B_PUBLIC" "$USER_UUID" "$DEV_A_SOCKS_USER" "$DEV_A_SOCKS_PASS" "$DEV_A_HTTP_USER" "$DEV_A_HTTP_PASS" "$DEV_B_SOCKS_USER" "$DEV_B_SOCKS_PASS" "$DEV_B_HTTP_USER" "$DEV_B_HTTP_PASS" <<'PYCFG'
+import json,sys
+cfg=json.load(open(sys.argv[1]))
+socks_id,http_id=sys.argv[2],sys.argv[3]
+pub_a,pub_b,uu=sys.argv[4],sys.argv[5],sys.argv[6]
+expected={
+ "node_"+socks_id:[("device_"+pub_a,sys.argv[8]),("device_"+pub_b,sys.argv[12])],
+ "node_"+http_id:[("device_"+pub_a,sys.argv[10]),("device_"+pub_b,sys.argv[14])],
+}
+for tag,entries in expected.items():
+    ib=next((x for x in cfg["inbounds"] if x.get("tag")==tag), None)
+    assert ib is not None, f"missing inbound {tag}"
+    accounts=ib.get("settings",{}).get("accounts") or []
+    by_user={a.get("user"):a.get("pass") for a in accounts}
+    for user,pw in entries:
+        assert by_user.get(user)==pw, f"{tag} server account mismatch for {user}"
+        assert ":" not in user, f"{tag} username contains colon"
+    assert by_user.get(uu)==uu, f"{tag} legacy uuid auth missing"
+print("OK server socks/http accounts match subscription credentials and legacy main subscription")
+PYCFG
 
 wait_detail 0 0 0 0 >/dev/null || { echo "FAIL: baseline telemetry never established"; exit 1; }
 BASE_DETAIL="$(rpc_data GET "/api/user/online-detail?user_id=$USER_ID")"
@@ -472,6 +709,55 @@ printf '%s' "$BASE_DETAIL" >"$WORK/detail-baseline.json"
 read -r BASE_UP BASE_DOWN < <(user_traffic "$USER_ID")
 TRAFFIC_BASE=$((BASE_UP + BASE_DOWN))
 echo "OK baseline telemetry (0 devices / 0 IPs, traffic=$TRAFFIC_BASE)"
+
+echo ">> socks/http device subscriptions: real auth and online attribution (isolated)"
+link_to_client "$DEV_A_SOCKS_LINK" "$DEV_A_SOCKS_CONFIG" "$DEV_A_SOCKS_CLIENT_PORT"
+link_to_client "$DEV_A_HTTP_LINK" "$DEV_A_HTTP_CONFIG" "$DEV_A_HTTP_CLIENT_PORT"
+link_to_client "$DEV_B_SOCKS_LINK" "$DEV_B_SOCKS_CONFIG" "$DEV_B_SOCKS_CLIENT_PORT"
+link_to_client "$DEV_B_HTTP_LINK" "$DEV_B_HTTP_CONFIG" "$DEV_B_HTTP_CLIENT_PORT"
+link_to_client "$LEGACY_SOCKS_LINK" "$LEGACY_SOCKS_CONFIG" "$LEGACY_SOCKS_CLIENT_PORT"
+link_to_client "$LEGACY_HTTP_LINK" "$LEGACY_HTTP_CONFIG" "$LEGACY_HTTP_CLIENT_PORT"
+"$XRAY_BIN" run -config "$DEV_A_SOCKS_CONFIG" >"$WORK/client-a-socks.log" 2>&1 & DEV_A_SOCKS_PID=$!
+"$XRAY_BIN" run -config "$DEV_A_HTTP_CONFIG" >"$WORK/client-a-http.log" 2>&1 & DEV_A_HTTP_PID=$!
+"$XRAY_BIN" run -config "$DEV_B_SOCKS_CONFIG" >"$WORK/client-b-socks.log" 2>&1 & DEV_B_SOCKS_PID=$!
+"$XRAY_BIN" run -config "$DEV_B_HTTP_CONFIG" >"$WORK/client-b-http.log" 2>&1 & DEV_B_HTTP_PID=$!
+disown "$DEV_A_SOCKS_PID" "$DEV_A_HTTP_PID" "$DEV_B_SOCKS_PID" "$DEV_B_HTTP_PID" 2>/dev/null || true
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$DEV_A_SOCKS_CLIENT_PORT" >/dev/null 2>&1 && nc -z 127.0.0.1 "$DEV_A_HTTP_CLIENT_PORT" >/dev/null 2>&1 && nc -z 127.0.0.1 "$DEV_B_SOCKS_CLIENT_PORT" >/dev/null 2>&1 && nc -z 127.0.0.1 "$DEV_B_HTTP_CLIENT_PORT" >/dev/null 2>&1 && break
+  sleep 0.2
+done
+roundtrip_ok "$DEV_A_SOCKS_CLIENT_PORT" "socks-device-a" || { echo "FAIL: SOCKS device A real auth roundtrip failed"; tail -60 "$WORK/client-a-socks.log"; exit 1; }
+http_roundtrip_ok "$DEV_A_HTTP_CLIENT_PORT" || { echo "FAIL: HTTP device A real auth roundtrip failed"; tail -60 "$WORK/client-a-http.log"; exit 1; }
+roundtrip_ok "$DEV_B_SOCKS_CLIENT_PORT" "socks-device-b" || { echo "FAIL: SOCKS device B real auth roundtrip failed"; tail -60 "$WORK/client-b-socks.log"; exit 1; }
+http_roundtrip_ok "$DEV_B_HTTP_CLIENT_PORT" || { echo "FAIL: HTTP device B real auth roundtrip failed"; tail -60 "$WORK/client-b-http.log"; exit 1; }
+start_hold "$DEV_A_SOCKS_CLIENT_PORT" "hold-a-socks" HOLD_A_SOCKS_PID
+start_http_hold "$DEV_A_HTTP_CLIENT_PORT" "hold-a-http" HOLD_A_HTTP_PID
+start_hold "$DEV_B_SOCKS_CLIENT_PORT" "hold-b-socks" HOLD_B_SOCKS_PID
+start_http_hold "$DEV_B_HTTP_CLIENT_PORT" "hold-b-http" HOLD_B_HTTP_PID
+DETAIL_SOCKS_HTTP="$(wait_detail 1 2 0 0)" || { echo "FAIL: SOCKS/HTTP devices not attributed online as 1 IP / 2 devices"; tail -60 "$WORK/agent.log"; exit 1; }
+printf '%s' "$DETAIL_SOCKS_HTTP" >"$WORK/detail-socks-http.json"
+python3 - "$DETAIL_SOCKS_HTTP" "$LANIP" "$DEV_A_PUBLIC" "$DEV_B_PUBLIC" <<'PY'
+import json,sys
+d=json.loads(sys.argv[1]); rawip=sys.argv[2]; pub_a,pub_b=sys.argv[3],sys.argv[4]
+assert rawip not in json.dumps(d)
+assert d["online_ip_count"]==1 and d["online_device_count"]==2 and d["online_unidentified"] is False
+assert {x["public_id"] for x in d.get("devices") or []}=={pub_a,pub_b}
+print("OK SOCKS/HTTP device subscriptions authenticated real connections and attribute as online devices")
+PY
+kill_pid "${DEV_A_SOCKS_PID:-0}"; kill_pid "${DEV_A_HTTP_PID:-0}"; kill_pid "${DEV_B_SOCKS_PID:-0}"; kill_pid "${DEV_B_HTTP_PID:-0}"
+kill_pid "${HOLD_A_SOCKS_PID:-0}"; kill_pid "${HOLD_A_HTTP_PID:-0}"; kill_pid "${HOLD_B_SOCKS_PID:-0}"; kill_pid "${HOLD_B_HTTP_PID:-0}"
+# 等待已关闭的临时连接从下一快照消失，避免干扰后续隔离阶段
+for _ in $(seq 1 30); do
+  d="$(rpc_data GET "/api/user/online-detail?user_id=$USER_ID" 2>/dev/null || true)"
+  if [[ -n "$d" ]] && python3 - "$d" <<'PYZ'
+import json,sys
+d=json.loads(sys.argv[1])
+raise SystemExit(0 if d.get("online_has_sample") is True and d.get("online_ip_count")==0 and d.get("online_device_count")==0 else 1)
+PYZ
+  then break; fi
+  sleep 1
+done
+
 
 echo ">> device A standalone: only-device roundtrip + traffic attribution"
 link_to_client "$DEV_A_LINK" "$CLIENT_A_CONFIG" "$CLIENT_A_PORT"
@@ -649,13 +935,25 @@ print("OK mixed online detail: 1 masked IP shared by 2 devices + 1 unidentified 
 PY
 echo "OK legacy mixed in (1 IP / 2 devices / unidentified)"
 
+echo ">> legacy main subscription SOCKS/HTTP controls (real connections)"
+"$XRAY_BIN" run -config "$LEGACY_SOCKS_CONFIG" >"$WORK/client-legacy-socks.log" 2>&1 & LEGACY_SOCKS_PID=$!
+"$XRAY_BIN" run -config "$LEGACY_HTTP_CONFIG" >"$WORK/client-legacy-http.log" 2>&1 & LEGACY_HTTP_PID=$!
+disown "$LEGACY_SOCKS_PID" "$LEGACY_HTTP_PID" 2>/dev/null || true
+for _ in $(seq 1 40); do nc -z 127.0.0.1 "$LEGACY_SOCKS_CLIENT_PORT" >/dev/null 2>&1 && nc -z 127.0.0.1 "$LEGACY_HTTP_CLIENT_PORT" >/dev/null 2>&1 && break; sleep 0.2; done
+roundtrip_ok "$LEGACY_SOCKS_CLIENT_PORT" "legacy-socks-node" || { echo "FAIL: legacy main subscription SOCKS node broken"; tail -60 "$WORK/client-legacy-socks.log"; exit 1; }
+http_roundtrip_ok "$LEGACY_HTTP_CLIENT_PORT" || { echo "FAIL: legacy main subscription HTTP node broken"; tail -60 "$WORK/client-legacy-http.log"; exit 1; }
+echo "OK main legacy subscription still works on SOCKS and HTTP nodes"
+kill_pid "${LEGACY_SOCKS_PID:-0}"; kill_pid "${LEGACY_HTTP_PID:-0}"
+
 echo ">> revoke device A: credential removal, link 404, reject fresh connection, controls remain"
 REVOKE_RESP="$(rpc_raw POST /api/user/device/revoke "{\"device_id\":$DEV_A_ID}")"
 python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["code"]=="OK" and v.get("data",{}).get("revoked") is True' "$REVOKE_RESP" || { echo "FAIL: revoke response not OK: $REVOKE_RESP"; exit 1; }
 HTTP_A="$(curl -sS -o /dev/null -w '%{http_code}' "http://$ADDR/d/$DEV_A_TOKEN")"
 [[ "$HTTP_A" == "404" ]] || { echo "FAIL: revoked device link HTTP=$HTTP_A"; exit 1; }
 wait_config_absent "device:$DEV_A_PUBLIC" || { echo "FAIL: revoked device A identity still in node/shared endpoint config"; tail -80 "$WORK/agent.log"; exit 1; }
+wait_config_absent "device_$DEV_A_PUBLIC" || { echo "FAIL: revoked device A safe identity still in socks/http config"; tail -80 "$WORK/agent.log"; exit 1; }
 grep -Fq -- "device:$DEV_B_PUBLIC" "$XRAY_CONFIG" || { echo "FAIL: active device B credential lost after A revoke"; exit 1; }
+grep -Fq -- "device_$DEV_B_PUBLIC" "$XRAY_CONFIG" || { echo "FAIL: active device B safe credential lost after A revoke"; exit 1; }
 DETAIL_REVOKED="$(wait_detail 1 1 1 1)" || exit 1
 printf '%s' "$DETAIL_REVOKED" >"$WORK/detail-revoked.json"
 OVERVIEW_REVOKED="$(rpc_data GET /api/stats/traffic/overview)"
@@ -671,15 +969,22 @@ PY
 kill_pid "${HOLD_A_PID:-0}"; kill_pid "${CLIENT_A_PID:-0}"; kill_pid "${CHAIN_A_PID:-0}"; sleep 0.3
 probe_with_config "$CLIENT_A_CONFIG" "revoked-node-a" 0 || { echo "FAIL: revoked device A can still transfer via standalone node"; exit 1; }
 probe_with_config "$CHAIN_A_CONFIG" "revoked-chain-a" 0 || { echo "FAIL: revoked device A can still transfer via shared endpoint"; exit 1; }
+probe_with_config "$DEV_A_SOCKS_CONFIG" "revoked-socks-a" 0 || { echo "FAIL: revoked device A can still transfer via SOCKS node"; exit 1; }
+probe_with_config "$DEV_A_HTTP_CONFIG" "revoked-http-a" 0 || { echo "FAIL: revoked device A can still transfer via HTTP node"; exit 1; }
 probe_with_config "$CLIENT_B_CONFIG" "control-node-b" 1 || { echo "FAIL: device B control transfer broken"; exit 1; }
 probe_with_config "$CHAIN_B_CONFIG" "control-chain-b" 1 || { echo "FAIL: device B shared endpoint control broken"; exit 1; }
+probe_with_config "$DEV_B_SOCKS_CONFIG" "control-socks-b" 1 || { echo "FAIL: device B SOCKS control transfer broken"; exit 1; }
+probe_with_config "$DEV_B_HTTP_CONFIG" "control-http-b" 1 || { echo "FAIL: device B HTTP control transfer broken"; exit 1; }
 probe_with_config "$LEGACY_CLIENT_CONFIG" "control-legacy" 1 || { echo "FAIL: legacy subscription control transfer broken"; exit 1; }
+probe_with_config "$LEGACY_SOCKS_CONFIG" "control-legacy-socks" 1 || { echo "FAIL: legacy SOCKS control transfer broken"; exit 1; }
+probe_with_config "$LEGACY_HTTP_CONFIG" "control-legacy-http" 1 || { echo "FAIL: legacy HTTP control transfer broken"; exit 1; }
 echo "OK fresh connections using pre-revoke device A config rejected on node + shared endpoint; device B and legacy controls still transfer"
 
 echo ">> agent reconnect does not restore revoked identity"
 kill_pid "${APID:-0}"
 start_agent
 wait_config_absent "device:$DEV_A_PUBLIC" || { echo "FAIL: agent reconnect restored revoked device"; exit 1; }
+wait_config_absent "device_$DEV_A_PUBLIC" || { echo "FAIL: agent reconnect restored revoked device safe identity"; exit 1; }
 # 重连后的权威同步可能触发服务端进程重启，按客户端重连行为重启 B/旧订阅本地客户端并重建持连接
 kill_pid "${HOLD_B_PID:-0}"; kill_pid "${HOLD_LEGACY_PID:-0}"; kill_pid "${CLIENT_B_PID:-0}"; kill_pid "${LEGACY_CLIENT_PID:-0}"; sleep 0.3
 "$XRAY_BIN" run -config "$CLIENT_B_CONFIG" >"$WORK/client-b-reconnect2.log" 2>&1 &
@@ -721,10 +1026,11 @@ while time.time()<deadline:
     time.sleep(0.5)
 raise SystemExit("FAIL: standalone node still has unassigned user/device after reconnect")
 PY
+wait_config_absent "device_$DEV_B_PUBLIC" || { echo "FAIL: unassigned user safe device credential remains in socks/http config"; exit 1; }
 echo "OK unassign convergence"
 # 重新分配节点：离线/派发丢失场景下重连后应收敛回旧用户与设备凭据
 stop_agent
-rpc_data POST /api/user/set-nodes "{\"user_id\":$USER_ID,\"node_ids\":[$NODE_ID]}" >/dev/null
+rpc_data POST /api/user/set-nodes "{\"user_id\":$USER_ID,\"node_ids\":[$NODE_ID,$SOCKS_NODE_ID,$HTTP_NODE_ID]}" >/dev/null
 db "DELETE FROM commands WHERE server_id=1" >/dev/null
 start_agent
 python3 - "$XRAY_CONFIG" "node_$NODE_ID" "$USER_UUID" "device:$DEV_B_PUBLIC" <<'PY'
@@ -757,6 +1063,7 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 grep -Fq -- "device:$DEV_B_PUBLIC" "$XRAY_CONFIG" && { echo "FAIL: disabled user device identity remains in xray config"; tail -80 "$WORK/agent.log"; exit 1; }
+grep -Fq -- "device_$DEV_B_PUBLIC" "$XRAY_CONFIG" && { echo "FAIL: disabled user safe device identity remains in socks/http config"; tail -80 "$WORK/agent.log"; exit 1; }
 grep -Fq -- "$USER_UUID" "$XRAY_CONFIG" && { echo "FAIL: disabled user legacy identity remains in standalone node config"; exit 1; }
 grep -Fq -- "$LEGACY_CHAIN_CRED" "$XRAY_CONFIG" && { echo "FAIL: disabled user legacy credential remains in shared endpoint config"; exit 1; }
 # 停权后旧配置新建连接必须失败（节点 + 共享端点 + 旧订阅）。
@@ -769,6 +1076,7 @@ rpc_data POST /api/user/update "{\"user_id\":$USER_ID,\"disabled\":false}" >/dev
 db "DELETE FROM commands WHERE server_id=1" >/dev/null
 start_agent
 wait_config_contains "device:$DEV_B_PUBLIC" || { echo "FAIL: restore did not re-add device credential"; exit 1; }
+wait_config_contains "device_$DEV_B_PUBLIC" || { echo "FAIL: restore did not re-add safe device credential"; exit 1; }
 wait_config_contains "$USER_UUID" || { echo "FAIL: restore did not re-add legacy credential"; exit 1; }
 wait_probe_ok "$CLIENT_B_CONFIG" "restored-device-b" 20 || { echo "FAIL: restored device B cannot transfer"; exit 1; }
 wait_probe_ok "$CHAIN_B_CONFIG" "restored-chain-b" 20 || { echo "FAIL: restored device B chain cannot transfer"; exit 1; }
@@ -784,21 +1092,26 @@ HTTP_LEG_AFTER_DELETE="$(curl -sS -o /dev/null -w '%{http_code}' "http://$ADDR/s
 [[ "$HTTP_B_AFTER_DELETE" == "404" && "$HTTP_LEG_AFTER_DELETE" == "404" ]] || { echo "FAIL: deleted user/device links not 404 ($HTTP_B_AFTER_DELETE/$HTTP_LEG_AFTER_DELETE)"; exit 1; }
 start_agent
 for _ in $(seq 1 60); do
-  if ! grep -Fq -- "device:$DEV_B_PUBLIC" "$XRAY_CONFIG" && ! grep -Fq -- "$USER_UUID" "$XRAY_CONFIG" && ! grep -Fq -- "$LEGACY_CHAIN_CRED" "$XRAY_CONFIG"; then break; fi
+  if ! grep -Fq -- "device:$DEV_B_PUBLIC" "$XRAY_CONFIG" && ! grep -Fq -- "device_$DEV_B_PUBLIC" "$XRAY_CONFIG" && ! grep -Fq -- "$USER_UUID" "$XRAY_CONFIG" && ! grep -Fq -- "$LEGACY_CHAIN_CRED" "$XRAY_CONFIG"; then break; fi
   sleep 0.5
 done
 grep -Fq -- "device:$DEV_B_PUBLIC" "$XRAY_CONFIG" && { echo "FAIL: deleted user device identity remains in xray config"; exit 1; }
+grep -Fq -- "device_$DEV_B_PUBLIC" "$XRAY_CONFIG" && { echo "FAIL: deleted user safe device identity remains in socks/http config"; exit 1; }
 grep -Fq -- "$USER_UUID" "$XRAY_CONFIG" && { echo "FAIL: deleted user legacy identity remains in xray config"; exit 1; }
 grep -Fq -- "$LEGACY_CHAIN_CRED" "$XRAY_CONFIG" && { echo "FAIL: deleted user legacy chain credential remains in shared endpoint config"; exit 1; }
 probe_with_config "$CLIENT_B_CONFIG" "deleted-node-b" 0 || { echo "FAIL: deleted user device still transfers on node"; exit 1; }
 probe_with_config "$CHAIN_B_CONFIG" "deleted-chain-b" 0 || { echo "FAIL: deleted user device still transfers on shared endpoint"; exit 1; }
 probe_with_config "$LEGACY_CLIENT_CONFIG" "deleted-legacy" 0 || { echo "FAIL: deleted user legacy still transfers"; exit 1; }
+probe_with_config "$DEV_B_SOCKS_CONFIG" "deleted-socks-b" 0 || { echo "FAIL: deleted user SOCKS device still transfers"; exit 1; }
+probe_with_config "$DEV_B_HTTP_CONFIG" "deleted-http-b" 0 || { echo "FAIL: deleted user HTTP device still transfers"; exit 1; }
+probe_with_config "$LEGACY_SOCKS_CONFIG" "deleted-legacy-socks" 0 || { echo "FAIL: deleted user legacy SOCKS still transfers"; exit 1; }
+probe_with_config "$LEGACY_HTTP_CONFIG" "deleted-legacy-http" 0 || { echo "FAIL: deleted user legacy HTTP still transfers"; exit 1; }
 echo "OK delete offline+lost-command convergence: links 404, node/shared endpoint credentials removed, all old connections fail"
 
 echo ">> sensitive fields, plaintext IP and logs"
-python3 - "$WORK/detail-a.json" "$WORK/detail-b.json" "$WORK/detail-mixed.json" "$WORK/detail-revoked.json" "$WORK/list-a.json" "$WORK/overview-b.json" "$LANIP" "$DEV_A_CRED" "$DEV_B_CRED" "$CHAIN_A_CRED" "$CHAIN_B_CRED" "$DEV_A_SECRET" "$DEV_B_SECRET" <<'PY'
+python3 - "$WORK/detail-a.json" "$WORK/detail-b.json" "$WORK/detail-mixed.json" "$WORK/detail-revoked.json" "$WORK/list-a.json" "$WORK/overview-b.json" "$WORK/detail-socks-http.json" "$LANIP" "$DEV_A_CRED" "$DEV_B_CRED" "$CHAIN_A_CRED" "$CHAIN_B_CRED" "$DEV_A_SOCKS_PASS" "$DEV_A_HTTP_PASS" "$DEV_B_SOCKS_PASS" "$DEV_B_HTTP_PASS" "$DEV_A_SECRET" "$DEV_B_SECRET" <<'PY'
 import json,sys,glob,os
-files=sys.argv[1:7]; rawip=sys.argv[7]; secrets=sys.argv[8:]
+files=sys.argv[1:8]; rawip=sys.argv[8]; secrets=sys.argv[9:]
 # 所有在线 API 响应不得出现明文来源 IP 或敏感设备字段。
 for f in files:
     raw=open(f).read()
@@ -821,11 +1134,11 @@ PY
 #     派生凭据、设备密钥或明文来源 IP；
 #   - agent.log 中节点本地 Xray 子进程的访问/拒绝日志为 Xray 原生输出（按协议会打印源地址与
 #     被拒 email/credential ID），但不得出现订阅/设备令牌或设备密钥。
-python3 - "$WORK" "$LANIP" "$USER_TOKEN" "$DEV_A_TOKEN" "$DEV_B_TOKEN" "$DEV_A_CRED" "$DEV_B_CRED" "$CHAIN_A_CRED" "$CHAIN_B_CRED" "$DEV_A_SECRET" "$DEV_B_SECRET" <<'PY'
+python3 - "$WORK" "$LANIP" "$USER_TOKEN" "$DEV_A_TOKEN" "$DEV_B_TOKEN" "$DEV_A_CRED" "$DEV_B_CRED" "$CHAIN_A_CRED" "$CHAIN_B_CRED" "$DEV_A_SOCKS_PASS" "$DEV_A_HTTP_PASS" "$DEV_B_SOCKS_PASS" "$DEV_B_HTTP_PASS" "$DEV_A_SECRET" "$DEV_B_SECRET" <<'PY'
 import os,re,sys
 work=sys.argv[1]; rawip=sys.argv[2]
 all_secrets=sys.argv[3:]
-tokens_and_secrets=all_secrets[:3] + all_secrets[7:]  # sub/device tokens + device secrets
+tokens_and_secrets=all_secrets[:3] + all_secrets[11:]  # sub/device tokens + device secrets
 panel_files=[]
 agent_file=os.path.join(work,"agent.log")
 backend_file=os.path.join(work,"backend.log")
@@ -835,7 +1148,7 @@ if os.path.isdir(logs_dir):
     for root,_,files in os.walk(logs_dir):
         for name in files:
             if name.endswith(".log"): panel_files.append(os.path.join(root,name))
-names=["user_token","dev_a_token","dev_b_token","dev_a_cred","dev_b_cred","chain_a_cred","chain_b_cred","dev_a_secret","dev_b_secret"]
+names=["user_token","dev_a_token","dev_b_token","dev_a_cred","dev_b_cred","chain_a_cred","chain_b_cred","dev_a_socks_cred","dev_a_http_cred","dev_b_socks_cred","dev_b_http_cred","dev_a_secret","dev_b_secret"]
 def check(path, data, secrets, check_ip):
     for idx,s in enumerate(secrets):
         if s and s in data:
