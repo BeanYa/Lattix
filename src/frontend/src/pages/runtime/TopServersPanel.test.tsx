@@ -258,3 +258,26 @@ describe('TopServersPanel', () => {
     assertNoBadNumbers(host)
   })
 })
+
+describe('TopServersPanel online_has_sample=false', () => {
+  it('无样本时 aria 与 tooltip 显示暂无样本而非 0', async () => {
+    const view = buildTopServersView(
+      makeItems(),
+      [makeServer(1, 'alias-ignored')],
+      { '1': 0 },
+      { '1': 0 },
+      false,
+    )
+    const { host } = await renderPanel(view)
+    const row = host.querySelector('button.rt-ts-row')!
+    expect(row.getAttribute('aria-label')).toContain('在线 IP 暂无样本')
+    expect(row.getAttribute('aria-label')).toContain('在线设备 暂无样本')
+    expect(row.getAttribute('aria-label')).not.toContain('在线 IP 0')
+    expect(host.textContent).toContain('暂无新鲜在线样本时在线列显示暂无样本/—')
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 20, clientY: 20 }))
+    })
+    expect(document.body.textContent).toContain('暂无在线样本')
+    expect(document.body.textContent).not.toContain('0 个（节点内去重）')
+  })
+})

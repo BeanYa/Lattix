@@ -33,6 +33,13 @@ import './online-detail.css'
 
 const ONLINE_POLL_MS = 5000
 
+interface OnlineDialogSession {
+  id: number
+  open: boolean
+  userId: number | null
+  key: string
+}
+
 function formatClock(value: string | null | undefined, timezone: string): string {
   if (!value) return ''
   const date = new Date(value)
@@ -124,63 +131,123 @@ export function OnlineDetailDialog({
   const requestSeq = useRef(0)
   const activeAbort = useRef<AbortController | null>(null)
   const userId = user?.id ?? null
-
-  const loadDetail = useCallback(async (targetUserId: number, silent: boolean) => {
-    activeAbort.current?.abort()
-    const controller = new AbortController()
-    activeAbort.current = controller
-    const request = ++requestSeq.current
-    try {
-      const next = await api.userOnlineDetail(targetUserId, {
-        signal: controller.signal,
-        ...(silent ? { display: 'silent' as const } : {}),
-      })
-      if (request !== requestSeq.current) return
-      setDetail(next)
-      setError('')
-    } catch (err) {
-      if (controller.signal.aborted || request !== requestSeq.current) return
-      setError(errorMessage(err))
-    } finally {
-      if (request === requestSeq.current) setLoading(false)
+  const sessionKey = `${open ? 'open' : 'closed'}:${userId ?? ''}`
+  const sessionRef = useRef<OnlineDialogSession>({
+    id: 0,
+    open: false,
+    userId: null,
+    key: 'closed:',
+  })
+  // 渲染期检测 open/userId 变化即推进代际：旧异步回调在新用户/关闭的首帧起
+  // 立刻失效（不等 effect 清理），从而不能刷新/覆盖/中止新会话请求。
+  if (sessionRef.current.key !== sessionKey) {
+    sessionRef.current = {
+      id: sessionRef.current.id + 1,
+      open,
+      userId,
+      key: sessionKey,
     }
+  }
+  const session = sessionRef.current
+  const isSessionActive = useCallback((candidate: OnlineDialogSession, targetUserId?: number) => {
+    const current = sessionRef.current
+    if (current.id !== candidate.id || !current.open || current.userId === null) return false
+    return targetUserId === undefined || current.userId === targetUserId
   }, [])
 
+  const loadDetail = useCallback(
+    async (targetUserId: number, silent: boolean, targetSession: OnlineDialogSession) => {
+      if (!isSessionActive(targetSession, targetUserId)) return
+      activeAbort.current?.abort()
+      const controller = new AbortController()
+      activeAbort.current = controller
+      const request = ++requestSeq.current
+      try {
+        const next = await api.userOnlineDetail(targetUserId, {
+          signal: controller.signal,
+          ...(silent ? { display: 'silent' as const } : {}),
+        })
+        if (request !== requestSeq.current || !isSessionActive(targetSession, targetUserId)) return
+        setDetail(next)
+        setError('')
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          request !== requestSeq.current ||
+          !isSessionActive(targetSession, targetUserId)
+        ) {
+          return
+        }
+        setError(errorMessage(err))
+      } finally {
+        if (request === requestSeq.current && isSessionActive(targetSession, targetUserId)) {
+          setLoading(false)
+        }
+      }
+    },
+    [isSessionActive],
+  )
+
   useEffect(() => {
+    const currentSession = sessionRef.current
     requestSeq.current += 1
     activeAbort.current?.abort()
     activeAbort.current = null
     setDetail(null)
+    setLoading(false)
     setError('')
     setActionError('')
+    setBusy(false)
+    setRetryingId(null)
     setAdding(false)
     setNewName('')
     setRenamingId(null)
     setRenameValue('')
     setCopiedId(null)
     if (!open || userId === null) {
-      setLoading(false)
-      return
+      return () => {
+        if (sessionRef.current.id === currentSession.id) {
+          sessionRef.current = {
+            ...currentSession,
+            id: currentSession.id + 1,
+            open: false,
+            userId: null,
+            key: `invalidated:${currentSession.id + 1}`,
+          }
+        }
+        activeAbort.current?.abort()
+        activeAbort.current = null
+      }
     }
     setLoading(true)
-    void loadDetail(userId, false)
+    void loadDetail(userId, false, currentSession)
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return
-      void loadDetail(userId, true)
+      if (!isSessionActive(currentSession, userId)) return
+      void loadDetail(userId, true, currentSession)
     }, ONLINE_POLL_MS)
     return () => {
       window.clearInterval(timer)
+      if (sessionRef.current.id === currentSession.id) {
+        sessionRef.current = {
+          ...currentSession,
+          id: currentSession.id + 1,
+          open: false,
+          userId: null,
+          key: `invalidated:${currentSession.id + 1}`,
+        }
+      }
       activeAbort.current?.abort()
       activeAbort.current = null
     }
-  }, [open, userId, loadDetail])
+  }, [open, userId, loadDetail, isSessionActive])
 
   const refresh = useCallback(
-    async (silent = true) => {
-      if (userId === null) return
-      await loadDetail(userId, silent)
+    async (targetUserId: number, targetSession: OnlineDialogSession, silent = true) => {
+      if (!isSessionActive(targetSession, targetUserId)) return
+      await loadDetail(targetUserId, silent, targetSession)
     },
-    [loadDetail, userId],
+    [isSessionActive, loadDetail],
   )
 
   const deviceCountText = useMemo(() => {
@@ -196,7 +263,9 @@ export function OnlineDetailDialog({
 
   const handleAdd = async (event: FormEvent) => {
     event.preventDefault()
-    if (userId === null || busy) return
+    if (userId === null || busy || !isSessionActive(session, userId)) return
+    const targetUserId = userId
+    const actionSession = session
     const name = newName.trim()
     if (!name) {
       setActionError('请填写设备名称')
@@ -205,19 +274,23 @@ export function OnlineDetailDialog({
     setBusy(true)
     setActionError('')
     try {
-      await api.createUserDevice(userId, name)
+      await api.createUserDevice(targetUserId, name)
+      if (!isSessionActive(actionSession, targetUserId)) return
       setNewName('')
       setAdding(false)
-      await refresh()
+      await refresh(targetUserId, actionSession)
     } catch (err) {
+      if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
     } finally {
-      setBusy(false)
+      if (isSessionActive(actionSession, targetUserId)) setBusy(false)
     }
   }
 
   const handleRename = async (device: UserDeviceDetail) => {
-    if (busy) return
+    if (userId === null || busy || !isSessionActive(session, userId)) return
+    const targetUserId = userId
+    const actionSession = session
     const name = renameValue.trim()
     if (!name) {
       setActionError('请填写设备名称')
@@ -227,63 +300,83 @@ export function OnlineDetailDialog({
     setActionError('')
     try {
       await api.renameUserDevice(device.id, name)
+      if (!isSessionActive(actionSession, targetUserId)) return
       setRenamingId(null)
       setRenameValue('')
-      await refresh()
+      await refresh(targetUserId, actionSession)
     } catch (err) {
+      if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
     } finally {
-      setBusy(false)
+      if (isSessionActive(actionSession, targetUserId)) setBusy(false)
     }
   }
 
   const handleRevoke = async (device: UserDeviceDetail) => {
-    if (busy) return
+    if (userId === null || busy || !isSessionActive(session, userId)) return
+    const targetUserId = userId
+    const actionSession = session
     const confirmed = await confirm({
       title: '撤销设备',
-      description: `确认撤销设备「${device.name}」？其专属订阅链接将立即失效，已下发的设备凭据会从受管节点移除，该设备不再计入在线设备。`,
+      description: `确认撤销设备「${device.name}」？其专属订阅链接将立即失效；凭据移除会下发到受管节点，离线节点将在重连后同步，既有连接可能存活至节点应用或连接关闭。该设备立即不再计入在线设备。`,
       confirmLabel: '撤销设备',
       destructive: true,
       initialFocus: 'cancel',
     })
-    if (!confirmed) return
+    if (!confirmed || !isSessionActive(actionSession, targetUserId)) return
     setBusy(true)
     setActionError('')
     try {
       await api.revokeUserDevice(device.id)
-      await refresh()
+      if (!isSessionActive(actionSession, targetUserId)) return
+      await refresh(targetUserId, actionSession)
     } catch (err) {
+      if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
     } finally {
-      setBusy(false)
+      if (isSessionActive(actionSession, targetUserId)) setBusy(false)
     }
   }
 
   const handleRegenerate = async (device: UserDeviceDetail) => {
-    if (retryingId !== null) return
+    if (userId === null || retryingId !== null || !isSessionActive(session, userId)) return
+    const targetUserId = userId
+    const actionSession = session
     setRetryingId(device.id)
     setActionError('')
     try {
       await api.regenerateUserDevice(device.id)
-      await refresh()
+      if (!isSessionActive(actionSession, targetUserId)) return
+      await refresh(targetUserId, actionSession)
     } catch (err) {
+      if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
     } finally {
-      setRetryingId(null)
+      if (isSessionActive(actionSession, targetUserId)) setRetryingId(null)
     }
   }
 
   const handleCopy = async (device: UserDeviceDetail) => {
+    if (userId === null || !isSessionActive(session, userId)) return
+    const targetUserId = userId
+    const actionSession = session
     try {
       await navigator.clipboard.writeText(device.sub_url)
+      if (!isSessionActive(actionSession, targetUserId)) return
       setCopiedId(device.id)
-      window.setTimeout(
-        () => setCopiedId((current) => (current === device.id ? null : current)),
-        1600,
-      )
+      window.setTimeout(() => {
+        if (!isSessionActive(actionSession, targetUserId)) return
+        setCopiedId((current) => (current === device.id ? null : current))
+      }, 1600)
     } catch {
+      if (!isSessionActive(actionSession, targetUserId)) return
       setActionError('复制失败，请长按或手动复制订阅地址')
     }
+  }
+
+  const handleShowQr = (subUrl: string) => {
+    if (userId === null || !isSessionActive(session, userId)) return
+    onShowQr(subUrl)
   }
 
   const staleServers = (detail?.servers ?? []).filter((server) => !server.fresh)
@@ -313,7 +406,7 @@ export function OnlineDetailDialog({
                 variant="outline"
                 size="sm"
                 className="cg-online-action"
-                onClick={() => userId !== null && void loadDetail(userId, false)}
+                onClick={() => userId !== null && void loadDetail(userId, false, session)}
               >
                 <RefreshCwIcon />
                 重试
@@ -530,7 +623,7 @@ export function OnlineDetailDialog({
                                 <CopyIcon />
                                 {copiedId === device.id ? '已复制专属订阅' : '复制专属订阅'}
                               </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => onShowQr(device.sub_url)}>
+                              <DropdownMenuItem onClick={() => handleShowQr(device.sub_url)}>
                                 <QrCodeIcon />
                                 展示二维码
                               </DropdownMenuItem>
@@ -553,9 +646,13 @@ export function OnlineDetailDialog({
                           </DropdownMenu>
                         </header>
 
-                        {device.generation_status === 'error' ? (
+                        {device.generation_status === 'error' || device.sync_error ? (
                           <div className="cg-online-device-error" role="status">
-                            <span>专属订阅生成失败：{device.generation_error || '未知错误'}</span>
+                            <span>
+                              {device.generation_status === 'error'
+                                ? `专属订阅生成失败：${device.generation_error || '未知错误'}`
+                                : device.sync_error}
+                            </span>
                             <Button
                               variant="outline"
                               size="sm"

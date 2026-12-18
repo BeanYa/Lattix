@@ -148,7 +148,7 @@ export function TopServersPanel({
                   onMouseLeave={clearTip}
                   onFocus={(event) => showFocusTip(row, event.currentTarget)}
                   onBlur={clearTip}
-                  aria-label={`第 ${row.rank} 名 ${row.label}，上传 ${humanizeBytes(row.up)}，下载 ${humanizeBytes(row.down)}，合计 ${humanizeBytes(row.total)}，占上榜流量 ${formatSharePercent(row.share)}${row.connections !== null ? `，在线 IP ${row.connections}` : ''}${row.devices !== null ? `，在线设备 ${row.devices}` : ''}。点击查看流量下钻`}
+                  aria-label={`第 ${row.rank} 名 ${row.label}，上传 ${humanizeBytes(row.up)}，下载 ${humanizeBytes(row.down)}，合计 ${humanizeBytes(row.total)}，占上榜流量 ${formatSharePercent(row.share)}${row.connections !== null ? `，在线 IP ${row.connections}` : view.onlineSample === false ? '，在线 IP 暂无样本' : ''}${row.devices !== null ? `，在线设备 ${row.devices}` : view.onlineSample === false ? '，在线设备 暂无样本' : ''}。点击查看流量下钻`}
                 >
                   <span className="rt-ts-rank" data-rank={row.rank}>
                     {String(row.rank).padStart(2, '0')}
@@ -236,7 +236,7 @@ export function TopServersPanel({
       {view.hasData ? (
         <p className="rt-note rt-ts-note">
           在线 IP / 在线设备为单节点读数（节点内分别按 用户+IP、用户+设备
-          去重），不是跨节点全局数；勿将各节点相加作为全局数。
+          去重），不是跨节点全局数；勿将各节点相加作为全局数；暂无新鲜在线样本时在线列显示暂无样本/—。
         </p>
       ) : null}
 
@@ -268,7 +268,9 @@ export function TopServersPanel({
               <dd>
                 {tip.row.connections !== null
                   ? `${tip.row.connections.toLocaleString('zh-CN')} 个（节点内去重）`
-                  : '暂无数据'}
+                  : view.onlineSample === false
+                    ? '暂无在线样本'
+                    : '暂无数据'}
               </dd>
             </div>
             <div>
@@ -276,7 +278,9 @@ export function TopServersPanel({
               <dd>
                 {tip.row.devices !== null
                   ? `${tip.row.devices.toLocaleString('zh-CN')} 台（节点内去重）`
-                  : '暂无数据'}
+                  : view.onlineSample === false
+                    ? '暂无在线样本'
+                    : '暂无数据'}
               </dd>
             </div>
             <div>

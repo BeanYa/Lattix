@@ -1506,6 +1506,7 @@ export interface UserDeviceDetail {
   sub_links_url: string
   generation_status: 'pending' | 'ready' | 'error' | string
   generation_error?: string
+  sync_error?: string
   online: boolean | null
   ip_count: number
   address_hidden?: boolean

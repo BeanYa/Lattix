@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isUserOnline, onlineReadout } from './online'
+import { commandPaletteOnlineLabel, isUserOnline, onlineReadout } from './online'
 import type { SubUser } from './types'
 
 function user(overrides: Partial<SubUser> = {}): SubUser {
@@ -120,5 +120,47 @@ describe('onlineReadout / isUserOnline', () => {
       unidentified: false,
     })
     expect(isUserOnline(relayOnly)).toBe(true)
+  })
+
+  it('命令面板与卡片口径一致：混合未识别提示、旧后端回退、无样本不显示', () => {
+    expect(
+      commandPaletteOnlineLabel(
+        user({
+          online_ip_count: 6,
+          online_device_count: 4,
+          online_has_sample: true,
+          online_unidentified: true,
+        }),
+      ),
+    ).toBe('在线 6 IP · 4 设备 · 另有未识别')
+    expect(
+      commandPaletteOnlineLabel(
+        user({
+          online_ip_count: 2,
+          online_device_count: 0,
+          online_has_sample: true,
+          online_unidentified: true,
+        }),
+      ),
+    ).toBe('在线 2 IP · — 未识别')
+    expect(
+      commandPaletteOnlineLabel(
+        user({
+          online_ip_count: 0,
+          online_device_count: 0,
+          online_has_sample: true,
+          online_unidentified: false,
+        }),
+      ),
+    ).toBe('在线 0 IP · 0 设备')
+    expect(
+      commandPaletteOnlineLabel(
+        user({ online_ip_count: 0, online_device_count: null, online_has_sample: false }),
+      ),
+    ).toBe(undefined)
+    const legacyUser = { ...user({}), online_connections: 4 } as never
+    delete (legacyUser as Record<string, unknown>).online_ip_count
+    delete (legacyUser as Record<string, unknown>).online_device_count
+    expect(commandPaletteOnlineLabel(legacyUser)).toBe('在线 4 IP')
   })
 })

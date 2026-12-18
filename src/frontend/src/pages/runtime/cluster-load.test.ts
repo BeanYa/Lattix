@@ -621,3 +621,63 @@ describe('buildClusterLoad 视图不变量', () => {
     }
   })
 })
+
+describe('online_has_sample 样本有效性', () => {
+  it('online_has_sample=false 即便带 0 总数/空映射也不伪造真实 0', () => {
+    const view = buildClusterLoad({
+      overview: makeOverview({
+        agents_online: 2,
+        agents_total: 2,
+        online_has_sample: false,
+        online_connections: 0,
+        online_connections_by_server: {},
+        online_devices: 0,
+        online_devices_by_server: { '1': 0, '2': 0 },
+      }),
+      servers: [makeServer(1, { used: 100 }), makeServer(2, { used: 100 })],
+    })
+    expect(view.onlineSample).toBe(false)
+    expect(view.hasConnectionData).toBe(false)
+    expect(view.hasDeviceData).toBe(false)
+    expect(view.totals.connections).toBe(0)
+    expect(view.totals.devices).toBe(0)
+    expect(view.components.connectionSkew.available).toBe(false)
+    expect(view.components.connectionSkew.detail).toBe('暂无在线 IP 样本')
+    expect(view.nodes.every((node) => node.connections === 0 && node.devices === 0)).toBe(true)
+    expect(view.nodes.every((node) => node.hotspot === null)).toBe(true)
+    assertFinite(view)
+  })
+
+  it('online_has_sample=true 且确为 0 时保留真实 0（可用维度但不产生倾斜）', () => {
+    const view = buildClusterLoad({
+      overview: makeOverview({
+        agents_online: 2,
+        agents_total: 2,
+        online_has_sample: true,
+        online_connections: 0,
+        online_connections_by_server: { '1': 0, '2': 0 },
+        online_devices: 0,
+        online_devices_by_server: { '1': 0, '2': 0 },
+      }),
+      servers: [makeServer(1, { used: 100 }), makeServer(2, { used: 100 })],
+    })
+    expect(view.onlineSample).toBe(true)
+    expect(view.hasConnectionData).toBe(true)
+    expect(view.hasDeviceData).toBe(true)
+    expect(view.totals.connections).toBe(0)
+    expect(view.components.connectionSkew.available).toBe(false)
+    expect(view.components.connectionSkew.detail).toBe('当前无在线 IP')
+    assertFinite(view)
+  })
+
+  it('旧后端缺字段且无连接映射时显示不可用（—）而非 0', () => {
+    const view = buildClusterLoad({
+      overview: makeOverview({ agents_online: 1, agents_total: 1 }),
+      servers: [makeServer(1, { used: 100 })],
+    })
+    expect(view.onlineSample).toBeNull()
+    expect(view.hasConnectionData).toBe(false)
+    expect(view.hasDeviceData).toBe(false)
+    expect(view.components.connectionSkew.detail).toBe('暂无在线 IP 数据')
+  })
+})

@@ -64,6 +64,8 @@ export interface TopServersView {
   top3Share: number
   hasData: boolean
   count: number
+  /** 后端 online_has_sample：false 表示暂无可信在线样本（在线列显示暂无样本）；null=旧后端缺字段。 */
+  onlineSample: boolean | null
 }
 
 function rowRateBps(server: Server | undefined): number | null {
@@ -94,6 +96,7 @@ export function buildTopServersView(
   servers: Server[] | null | undefined,
   connectionsByServer?: Map<number, number> | Record<string, number> | null,
   devicesByServer?: Map<number, number> | Record<string, number> | null,
+  onlineHasSample?: boolean | null,
 ): TopServersView {
   const empty: TopServersView = {
     rows: [],
@@ -104,6 +107,7 @@ export function buildTopServersView(
     top3Share: 0,
     hasData: false,
     count: 0,
+    onlineSample: null,
   }
   const serverList = Array.isArray(servers) ? servers : []
   const serversById = new Map<number, Server>()
@@ -119,9 +123,11 @@ export function buildTopServersView(
       serversById.set(server.id, server)
     }
   }
-  const connections = toConnectionsMap(connectionsByServer)
+  const onlineSample = typeof onlineHasSample === 'boolean' ? onlineHasSample : null
+  const onlineDataAllowed = onlineSample !== false
+  const connections = onlineDataAllowed ? toConnectionsMap(connectionsByServer) : null
   const hasConnectionData = connections !== null
-  const devices = toConnectionsMap(devicesByServer)
+  const devices = onlineDataAllowed ? toConnectionsMap(devicesByServer) : null
   const hasDeviceData = devices !== null
 
   const sanitized = (Array.isArray(items) ? items : [])
@@ -215,6 +221,7 @@ export function buildTopServersView(
     top3Share,
     hasData: true,
     count: rows.length,
+    onlineSample,
   }
 }
 

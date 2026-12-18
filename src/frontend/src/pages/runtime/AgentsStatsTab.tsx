@@ -211,6 +211,7 @@ export default function AgentsStatsTab() {
         servers,
         loadOverview?.online_connections_by_server,
         loadOverview?.online_devices_by_server,
+        loadOverview?.online_has_sample,
       ),
     [loadOverview, servers],
   )

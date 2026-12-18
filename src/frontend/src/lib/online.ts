@@ -59,3 +59,22 @@ export function isUserOnline(user: SubUser | null | undefined): boolean {
   }
   return typeof user.online_connections === 'number' && user.online_connections > 0
 }
+
+/** commandPaletteOnlineLabel 返回命令面板用户项的在线描述（与卡片/双读数口径一致，
+ * 混合未识别标注「另有未识别」，旧后端回退 online_connections，旧后端无则不显示）。 */
+export function commandPaletteOnlineLabel(user: SubUser | null | undefined): string | undefined {
+  const online = onlineReadout(user)
+  if (!online.hasSample) return undefined
+  if (!online.dual) {
+    return user && typeof user.online_connections === 'number'
+      ? `在线 ${user.online_connections} IP`
+      : undefined
+  }
+  const parts: string[] = []
+  if (online.ips !== null) parts.push(`${online.ips} IP`)
+  if (online.devices !== null) {
+    parts.push(online.unidentified && online.devices === 0 ? '— 未识别' : `${online.devices} 设备`)
+  }
+  if (online.unidentified && (online.devices ?? 0) > 0) parts.push('另有未识别')
+  return parts.length > 0 ? `在线 ${parts.join(' · ')}` : undefined
+}

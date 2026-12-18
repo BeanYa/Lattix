@@ -1340,7 +1340,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description 为用户新增命名设备，返回专属订阅地址（独立令牌）与设备公开信息；不下发无设备凭据能力的旧 Agent。 */
+        /**
+         * @description 为用户新增命名设备，返回专属订阅地址（独立令牌）与设备公开信息；不下发无设备凭据能力的旧 Agent。
+         *     凭据下发/命令入队失败时设备仍落库（201），DTO 的 `sync_error` 显式记录可重试状态，成功重试后清除（Agent 重连会执行权威同步补偿下发）。
+         */
         post: operations["userDeviceCreate"];
         delete?: never;
         options?: never;
@@ -1374,7 +1377,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description 撤销设备：摘除节点与共享端点上的设备凭据、清空专属订阅快照并立即使设备链接失效。 */
+        /**
+         * @description 撤销设备：清空专属订阅快照并使设备链接立即失效（404）；节点与共享端点凭据下发是异步命令，
+         *     在线 Agent 逐节点/端点应用（带单调代际拒绝旧同步），离线节点等待重连权威同步后摘除。
+         *     接口可靠返回失败并保留可重试状态；已建立的残留连接最长存活到 Xray 关闭（不承诺立即断连），
+         *     期间仍按原账户计费但不再计为在线设备。
+         */
         post: operations["userDeviceRevoke"];
         delete?: never;
         options?: never;
@@ -1391,7 +1399,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description 重新发布设备专属订阅快照（生成失败后的重试入口）。 */
+        /** @description 重试设备专属订阅快照生成，并重试设备凭据权威下发（失败时保留 `sync_error` 并返回错误）。 */
         post: operations["userDeviceRegenerate"];
         delete?: never;
         options?: never;

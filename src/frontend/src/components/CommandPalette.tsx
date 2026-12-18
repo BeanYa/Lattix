@@ -1,4 +1,4 @@
-import { onlineReadout } from '@/lib/online'
+import { commandPaletteOnlineLabel } from '@/lib/online'
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
 import {
@@ -152,18 +152,7 @@ function userItems(users: SubUser[], query: string): PaletteItem[] {
     items.push({
       id: `user-${user.id}`,
       label: user.name || `用户 #${user.id}`,
-      description: (() => {
-        const online = onlineReadout(user)
-        if (!online.hasSample) return undefined
-        const parts: string[] = []
-        if (online.ips !== null) parts.push(`${online.ips} IP`)
-        if (online.devices !== null) {
-          parts.push(
-            online.unidentified && online.devices === 0 ? '— 未识别' : `${online.devices} 设备`,
-          )
-        }
-        return parts.length > 0 ? `在线 ${parts.join(' · ')}` : undefined
-      })(),
+      description: commandPaletteOnlineLabel(user),
       to: `/access/users?sel=${user.id}`,
       icon: UsersIcon,
       meta: `#${user.id}`,

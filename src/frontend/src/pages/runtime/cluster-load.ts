@@ -118,6 +118,8 @@ export interface ClusterLoadView {
   hotspots: ClusterLoadHotspot[]
   hasConnectionData: boolean
   hasDeviceData: boolean
+  /** 后端 online_has_sample：true=有新鲜样本（真实 0 也显示 0）；false=无新鲜样本（—）；null=旧后端未提供。 */
+  onlineSample: boolean | null
   trafficBasis: ClusterLoadBasis
   totals: {
     connections: number
@@ -392,6 +394,11 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     if (!serversById.has(server.id)) serversById.set(server.id, server)
   }
 
+  const onlineSample =
+    typeof overview?.online_has_sample === 'boolean' ? overview.online_has_sample : null
+  // 显式 online_has_sample=false 表示尚无新鲜样本：即使后端附空 map/0 总数，
+  // 也绝不当成真实 0（显示 —/暂无样本）；旧后端缺字段时沿用 map/总数字段探测。
+  const onlineDataAllowed = onlineSample !== false
   const connectionMapPresent =
     Boolean(overview?.online_connections_by_server) &&
     typeof overview?.online_connections_by_server === 'object' &&
@@ -400,8 +407,10 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     typeof overview?.online_connections === 'number' &&
     Number.isFinite(overview.online_connections) &&
     overview.online_connections >= 0
-  const hasConnectionData = connectionMapPresent || hasOverviewTotal
-  const connectionsByServer = sanitizeConnectionsByServer(overview?.online_connections_by_server)
+  const hasConnectionData = onlineDataAllowed && (connectionMapPresent || hasOverviewTotal)
+  const connectionsByServer = onlineDataAllowed
+    ? sanitizeConnectionsByServer(overview?.online_connections_by_server)
+    : new Map<number, number>()
   const deviceMapPresent =
     Boolean(overview?.online_devices_by_server) &&
     typeof overview?.online_devices_by_server === 'object' &&
@@ -410,8 +419,10 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     typeof overview?.online_devices === 'number' &&
     Number.isFinite(overview.online_devices) &&
     overview.online_devices >= 0
-  const hasDeviceData = deviceMapPresent || hasOverviewDeviceTotal
-  const devicesByServer = sanitizeConnectionsByServer(overview?.online_devices_by_server)
+  const hasDeviceData = onlineDataAllowed && (deviceMapPresent || hasOverviewDeviceTotal)
+  const devicesByServer = onlineDataAllowed
+    ? sanitizeConnectionsByServer(overview?.online_devices_by_server)
+    : new Map<number, number>()
 
   const cycleTotal = servers.reduce(
     (sum, server) => sum + finiteNonNegative(server.traffic_plan?.used_bytes),
@@ -629,7 +640,9 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     detail: connectionSkewAvailable
       ? `峰值节点 ${formatSharePercent(peakConnectionShare)} · 节点内 IP 合计 ${nodeConnections}`
       : !hasConnectionData
-        ? '暂无在线 IP 数据'
+        ? onlineSample === false
+          ? '暂无在线 IP 样本'
+          : '暂无在线 IP 数据'
         : nodeCount < 2
           ? '需至少 2 个节点'
           : '当前无在线 IP',
@@ -677,14 +690,14 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
 
   const overviewConnections = overview?.online_connections
   const clusterConnections =
-    hasOverviewTotal && typeof overviewConnections === 'number'
+    onlineDataAllowed && hasOverviewTotal && typeof overviewConnections === 'number'
       ? Math.round(overviewConnections)
       : nodeConnections
   const meanDenominator = activeNodes > 0 ? activeNodes : nodeCount
   const meanConnections = meanDenominator > 0 ? clusterConnections / meanDenominator : 0
   const overviewDevices = overview?.online_devices
   const clusterDevices =
-    hasOverviewDeviceTotal && typeof overviewDevices === 'number'
+    onlineDataAllowed && hasOverviewDeviceTotal && typeof overviewDevices === 'number'
       ? Math.round(overviewDevices)
       : nodeDevices
   const meanDevices = meanDenominator > 0 ? clusterDevices / meanDenominator : 0
@@ -725,6 +738,7 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     hotspots,
     hasConnectionData,
     hasDeviceData,
+    onlineSample,
     trafficBasis,
     totals: {
       connections: clusterConnections,

@@ -93,7 +93,10 @@ function NodeDistribution({
               : '暂无节点'}
           </span>
         </div>
-        <div className="rt-cl-legend" aria-label="图例">
+        <div
+          className="rt-cl-legend"
+          aria-label={view.onlineSample === false ? '图例（在线读数为暂无样本）' : '图例'}
+        >
           <span>
             <i className="is-conn" aria-hidden="true" />
             在线 IP 占比
@@ -256,7 +259,9 @@ function NodeDistribution({
               <dd>
                 {view.hasConnectionData
                   ? `${formatCount(tip.node.connections)} · ${formatSharePercent(tip.node.connectionShare)}`
-                  : '暂无 IP 数据'}
+                  : view.onlineSample === false
+                    ? '暂无在线样本'
+                    : '暂无 IP 数据'}
               </dd>
             </div>
             <div>
@@ -264,7 +269,9 @@ function NodeDistribution({
               <dd>
                 {view.hasDeviceData
                   ? `${formatCount(tip.node.devices)} · ${formatSharePercent(tip.node.deviceShare)}`
-                  : '暂无设备数据'}
+                  : view.onlineSample === false
+                    ? '暂无在线样本'
+                    : '暂无设备数据'}
               </dd>
             </div>
             <div>
@@ -343,6 +350,17 @@ function HotspotBanner({ view }: { view: ClusterLoadView }) {
     )
   }
   if (view.totals.trafficBytes <= 0 && view.totals.connections <= 0) {
+    if (view.onlineSample === false) {
+      return (
+        <div className="rt-cl-hotspot" data-tone="muted" role="status">
+          <InfoIcon aria-hidden="true" />
+          <p>
+            <strong>暂无在线样本</strong>
+            <span>尚未收到可信在线遥测样本；产生流量或收到遥测后自动评估热点倾斜</span>
+          </p>
+        </div>
+      )
+    }
     return (
       <div className="rt-cl-hotspot" data-tone="muted" role="status">
         <InfoIcon aria-hidden="true" />
@@ -392,10 +410,14 @@ export function ClusterLoadPanel({
     : '暂无趋势采样'
   const connectionsDetail = view.hasConnectionData
     ? `跨节点按 用户+IP 去重 · 节点内合计 ${formatCount(view.totals.nodeConnections)}`
-    : '暂无在线 IP 遥测'
+    : view.onlineSample === false
+      ? '暂无在线样本'
+      : '暂无在线 IP 遥测'
   const devicesDetail = view.hasDeviceData
     ? `跨节点按 用户+设备 去重 · 节点内合计 ${formatCount(view.totals.nodeDevices)}`
-    : '暂无在线设备遥测'
+    : view.onlineSample === false
+      ? '暂无在线样本'
+      : '暂无在线设备遥测'
   const nodeDetail =
     view.totals.peakConnectionNode && view.totals.peakConnections > 0
       ? `峰值 ${view.totals.peakConnectionNode.label} · ${view.totals.activeNodes}/${view.totals.nodesTotal} 节点在线`
@@ -549,7 +571,7 @@ export function ClusterLoadPanel({
         倾斜度按各节点相对均衡分布的偏离折算；任一节点流量或在线 IP 占比超过 60%
         记为热点，状态至少为「偏高」。 实时带宽按所选趋势粒度折算为桶平均速率；在线 IP 跨节点按
         用户+IP 去重、在线设备跨节点按 用户+设备 去重，单节点读数为节点内去重计数，
-        不将各节点数相加作为全局数。
+        不将各节点数相加作为全局数；尚无新鲜在线样本时在线读数显示 —（暂无样本），不会当成真实 0。
       </p>
     </section>
   )

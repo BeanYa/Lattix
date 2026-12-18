@@ -319,3 +319,353 @@ describe('OnlineDetailDialog', () => {
     expect(text).toContain('添加第一台设备')
   })
 })
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function detailFor(id: number, deviceName: string) {
+  return makeDetail({
+    user_id: id,
+    devices: [
+      {
+        ...makeDetail().devices[0],
+        id: id * 100,
+        public_id: `dev-${id}`,
+        name: deviceName,
+        sub_url: `http://panel/d/token-${id}`,
+      },
+    ],
+  })
+}
+
+function findButtonByText(text: string): HTMLButtonElement | undefined {
+  return [...document.body.querySelectorAll('button')].find((button) =>
+    button.textContent?.trim().includes(text),
+  ) as HTMLButtonElement | undefined
+}
+
+function findMenuItemByText(text: string): HTMLElement | undefined {
+  return [...document.body.querySelectorAll('[role="menuitem"]')].find((item) =>
+    item.textContent?.trim().includes(text),
+  ) as HTMLElement | undefined
+}
+
+describe('OnlineDetailDialog session isolation', () => {
+  it('A 撤销在途切到 B、关闭再重开 A：旧成功/失败均不刷新旧用户或覆盖新会话', async () => {
+    const revokeA = deferred<{ device_id: number; revoked: boolean }>()
+    const detailSpy = vi
+      .spyOn(api, 'userOnlineDetail')
+      .mockImplementation((uid) =>
+        Promise.resolve(uid === 1 ? detailFor(1, 'alice 的手机') : detailFor(2, 'bob 的设备')),
+      )
+    const revokeSpy = vi.spyOn(api, 'revokeUserDevice').mockImplementation(() => revokeA.promise)
+    const onClose = vi.fn()
+    await mount(<Harness open user={makeUser(1, 'alice')} onClose={onClose} />)
+    const manage = [...document.body.querySelectorAll('button')].find((item) =>
+      item.getAttribute('aria-label')?.includes('管理设备 alice 的手机'),
+    )
+    expect(manage).toBeTruthy()
+    await act(async () => manage!.click())
+    await act(async () => {})
+    await act(async () => findMenuItemByText('撤销设备')!.click())
+    await act(async () => {})
+    // 确认框打开后先切到 B：确认仍属于 A 会话，旧回调不得开始撤销/刷新 B。
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(2, 'bob')} onClose={onClose} />)
+    })
+    await act(async () => {})
+    const confirmButton = [...document.body.querySelectorAll('button')].find(
+      (button) => button.textContent?.trim() === '撤销设备',
+    )
+    if (confirmButton) {
+      await act(async () => confirmButton.click())
+      await act(async () => {})
+      expect(revokeSpy).not.toHaveBeenCalled()
+      // 关闭确认框（若仍在 DOM，点击取消）。
+      const cancel = [...document.body.querySelectorAll('button')].find(
+        (button) => button.textContent?.trim() === '取消',
+      )
+      if (cancel) await act(async () => cancel.click())
+    }
+    expect(document.body.textContent).toContain('bob 的设备')
+    expect(document.body.textContent).not.toContain('alice 的手机')
+
+    // 在当前 B 会话启动一个真实在途撤销，随后切走并关闭/重开 A。
+    await act(async () => {
+      const manageB = [...document.body.querySelectorAll('button')].find((item) =>
+        item.getAttribute('aria-label')?.includes('管理设备 bob 的设备'),
+      )
+      manageB!.click()
+    })
+    await act(async () => {})
+    await act(async () => findMenuItemByText('撤销设备')!.click())
+    await act(async () => {})
+    const confirmB = [...document.body.querySelectorAll('button')].find(
+      (button) => button.textContent?.trim() === '撤销设备',
+    )
+    await act(async () => confirmB!.click())
+    await act(async () => {})
+    expect(revokeSpy).toHaveBeenCalledTimes(1)
+    const callsBeforeSwitch = detailSpy.mock.calls.length
+    await act(async () => {
+      root!.render(<Harness open={false} user={null} onClose={onClose} />)
+    })
+    await act(async () => {})
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(1, 'alice')} onClose={onClose} />)
+    })
+    await act(async () => {})
+    expect(document.body.textContent).toContain('alice 的手机')
+    const callsAfterReopen = detailSpy.mock.calls.length
+    await act(async () => {
+      revokeA.reject(new Error('旧撤销失败'))
+    })
+    await act(async () => {})
+    // 旧会话失败不得改动重开后的 A 会话：无错误、无旧 refresh、未取消新请求。
+    expect(document.body.textContent).not.toContain('旧撤销失败')
+    expect(detailSpy.mock.calls.length).toBe(callsAfterReopen)
+    expect(detailSpy.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeSwitch)
+    expect(document.body.textContent).toContain('alice 的手机')
+    expect(document.body.textContent).toContain('在线明细 · alice')
+    // 重开的 A 会话操作仍可用（busy 已按会话重置）。
+    const addBtn = findButtonByText('添加设备')!
+    expect(addBtn.disabled).toBe(false)
+  })
+
+  it('A→B→A 的旧加载成功与失败均不覆盖同名新会话，旧请求不取消新请求', async () => {
+    const first = deferred<UserOnlineDetail>()
+    const second = deferred<UserOnlineDetail>()
+    const spy = vi
+      .spyOn(api, 'userOnlineDetail')
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockResolvedValueOnce(detailFor(1, '新 alice 设备'))
+      .mockImplementation((uid) =>
+        Promise.resolve(
+          uid === 2 ? detailFor(2, 'bob 的设备') : detailFor(uid, `user-${uid} 的设备`),
+        ),
+      )
+    await mount(<Harness open user={makeUser(1, 'alice')} />)
+    const firstSignal = (spy.mock.calls[0]?.[1] as { signal?: AbortSignal } | undefined)?.signal
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(2, 'bob')} />)
+    })
+    await act(async () => {})
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(1, 'alice')} />)
+    })
+    await act(async () => {})
+    expect(firstSignal?.aborted).toBe(true)
+    // 旧 A 请求迟到成功：不得覆盖新 A 会话。
+    await act(async () => first.resolve(detailFor(1, '旧 alice 设备')))
+    await act(async () => {})
+    expect(document.body.textContent).not.toContain('旧 alice 设备')
+    // 新 A 会话仍可继续（第二次请求成功展示）。
+    await act(async () => second.resolve(detailFor(1, '新 alice 设备')))
+    await act(async () => {})
+    expect(document.body.textContent).toContain('新 alice 设备')
+
+    // 再测旧请求迟到失败：不得显示错误。
+    const failing = deferred<UserOnlineDetail>()
+    spy.mockImplementationOnce(() => failing.promise)
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(3, 'carol')} />)
+    })
+    await act(async () => {})
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(2, 'bob')} />)
+    })
+    await act(async () => {})
+    await act(async () => {
+      failing.reject(new Error('旧 carol 失败'))
+    })
+    await act(async () => {})
+    expect(document.body.textContent).not.toContain('旧 carol 失败')
+    expect(document.body.textContent).toContain('bob 的设备')
+  })
+
+  it('挂起的添加/改名/重试/复制在切换与关闭后不回写新会话状态，忙碌与错误按会话重置', async () => {
+    const add = deferred<{ id: number; public_id: string; name: string }>()
+    const rename = deferred<{ id: number; public_id: string; name: string }>()
+    const regen = deferred<{ id: number; public_id: string; name: string }>()
+    const copy = deferred<void>()
+    const clipboard = { writeText: vi.fn(() => copy.promise) }
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true })
+    const detailSpy = vi
+      .spyOn(api, 'userOnlineDetail')
+      .mockImplementation((uid) =>
+        Promise.resolve(uid === 1 ? detailFor(1, 'alice 的手机') : detailFor(2, 'bob 的设备')),
+      )
+    const createSpy = vi
+      .spyOn(api, 'createUserDevice')
+      .mockImplementation(() => add.promise as never)
+    const renameSpy = vi
+      .spyOn(api, 'renameUserDevice')
+      .mockImplementation(() => rename.promise as never)
+    const regenSpy = vi
+      .spyOn(api, 'regenerateUserDevice')
+      .mockImplementation(() => regen.promise as never)
+    const onShowQr = vi.fn()
+    await mount(<Harness open user={makeUser(1, 'alice')} onShowQr={onShowQr} />)
+    // 添加挂起
+    await act(async () => findButtonByText('添加设备')!.click())
+    await act(async () => {})
+    const nameInput = document.body.querySelector<HTMLInputElement>('#online-add-device-name')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(nameInput, '新设备')
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('.cg-online-add-form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await act(async () => {})
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    // 切到 B：忙碌/错误/表单状态重置，旧 add 迟到成功不得刷新 A 或影响 B。
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(2, 'bob')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    const callsAfterB = detailSpy.mock.calls.length
+    await act(async () => add.resolve({ id: 99, public_id: 'newdev', name: '新设备' }))
+    await act(async () => {})
+    expect(detailSpy.mock.calls.length).toBe(callsAfterB)
+    expect(document.body.textContent).toContain('bob 的设备')
+    expect(document.body.textContent).not.toContain('新设备')
+    expect(findButtonByText('添加设备')!.disabled).toBe(false)
+    // 切回 A，在改名挂起时关闭再重开；旧失败不得污染新会话，busy 重置。
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(1, 'alice')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    const manage = [...document.body.querySelectorAll('button')].find((item) =>
+      item.getAttribute('aria-label')?.includes('管理设备 alice 的手机'),
+    )!
+    await act(async () => manage.click())
+    await act(async () => {})
+    await act(async () => findMenuItemByText('改名')!.click())
+    await act(async () => {})
+    const renameInput = document.body.querySelector<HTMLInputElement>('#rename-100')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(renameInput, '改名后')
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      renameInput
+        .closest('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await act(async () => {})
+    expect(renameSpy).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      root!.render(<Harness open={false} user={null} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(1, 'alice')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    await act(async () => rename.reject(new Error('旧改名失败')))
+    await act(async () => {})
+    expect(document.body.textContent).not.toContain('旧改名失败')
+    expect(findButtonByText('添加设备')!.disabled).toBe(false)
+
+    // 重试挂起：新会话展示 sync_error（凭据下发失败可见可重试）与重试按钮。
+    detailSpy.mockImplementationOnce(() =>
+      Promise.resolve(
+        makeDetail({
+          user_id: 3,
+          devices: [
+            {
+              ...detailFor(3, 'carol 的手机').devices[0],
+              sync_error: '设备凭据下发失败，请重试或等待节点重连同步',
+            },
+          ],
+        }),
+      ),
+    )
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(3, 'carol')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    expect(document.body.textContent).toContain('设备凭据下发失败')
+    const retryButton = findButtonByText('重试')
+    expect(retryButton).toBeTruthy()
+    await act(async () => retryButton!.click())
+    await act(async () => {})
+    expect(regenSpy).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(2, 'bob')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    await act(async () => regen.reject(new Error('旧重试失败')))
+    await act(async () => {})
+    expect(document.body.textContent).not.toContain('旧重试失败')
+    expect(findButtonByText('添加设备')!.disabled).toBe(false)
+
+    // 复制挂起：切用户后旧失败不得把 actionError 写入新会话。
+    await act(async () => {
+      const manageB = [...document.body.querySelectorAll('button')].find((item) =>
+        item.getAttribute('aria-label')?.includes('管理设备 bob 的设备'),
+      )!
+      manageB.click()
+    })
+    await act(async () => {})
+    await act(async () => findMenuItemByText('复制专属订阅')!.click())
+    await act(async () => {})
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1)
+    expect(clipboard.writeText).toHaveBeenCalledWith('http://panel/d/token-2')
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(1, 'alice')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    await act(async () => copy.reject(new Error('剪贴板失败')))
+    await act(async () => {})
+    expect(document.body.textContent).not.toContain('复制失败')
+    // 二维码回调仅由当前会话触发（旧会话的按钮已随切换卸载）。
+    expect(onShowQr).not.toHaveBeenCalled()
+  })
+
+  it('二维码回调绑定当前会话/当前设备，切换用户后不会操作旧设备；标题随用户更新', async () => {
+    vi.spyOn(api, 'userOnlineDetail').mockImplementation((uid) =>
+      Promise.resolve(detailFor(uid, uid === 1 ? 'alice 的手机' : 'bob 的设备')),
+    )
+    const onShowQr = vi.fn()
+    await mount(<Harness open user={makeUser(1, 'alice')} onShowQr={onShowQr} />)
+    expect(document.body.textContent).toContain('在线明细 · alice')
+    let manage = [...document.body.querySelectorAll('button')].find((item) =>
+      item.getAttribute('aria-label')?.includes('管理设备 alice 的手机'),
+    )!
+    await act(async () => manage.click())
+    await act(async () => {})
+    await act(async () => findMenuItemByText('展示二维码')!.click())
+    await act(async () => {})
+    expect(onShowQr).toHaveBeenCalledTimes(1)
+    expect(onShowQr).toHaveBeenLastCalledWith(expect.stringContaining('/d/'))
+    await act(async () => {
+      root!.render(<Harness open user={makeUser(2, 'bob')} onShowQr={onShowQr} />)
+    })
+    await act(async () => {})
+    expect(document.body.textContent).toContain('在线明细 · bob')
+    expect(document.body.textContent).not.toContain('alice 的手机')
+    manage = [...document.body.querySelectorAll('button')].find((item) =>
+      item.getAttribute('aria-label')?.includes('管理设备 bob 的设备'),
+    )!
+    await act(async () => manage.click())
+    await act(async () => {})
+    await act(async () => findMenuItemByText('展示二维码')!.click())
+    await act(async () => {})
+    expect(onShowQr).toHaveBeenCalledTimes(2)
+    expect(onShowQr.mock.calls[1][0]).not.toBe(onShowQr.mock.calls[0][0])
+  })
+})
