@@ -169,9 +169,11 @@ type RemoveNodePayload struct {
 // ss method+password / socks+http user+pass）；dokodemo 节点无用户概念，不在其中。
 // Nodes 必填：缺失/为空时 Agent 回执错误（不做全量作用）。
 type AddUserPayload struct {
-	UUID    string                        `json:"uuid"`
-	Nodes   map[string]UserNodeParams     `json:"nodes,omitempty"`
-	Clients map[string][]ClientCredential `json:"clients,omitempty"` // 按 node tag 的设备凭据列表（与 UUID 独立；UUID 可为空）
+	UUID        string                        `json:"uuid"`
+	Nodes       map[string]UserNodeParams     `json:"nodes,omitempty"`
+	Clients     map[string][]ClientCredential `json:"clients,omitempty"`      // 按 node tag 的设备凭据列表（与 UUID 独立；UUID 可为空）
+	Users       map[string][]string           `json:"users,omitempty"`        // 按 node tag 的旧用户 UUID 期望集合（SyncClients 时使用）
+	SyncClients bool                          `json:"sync_clients,omitempty"` // true 时以 Users+Clients 为该节点全部业务客户端期望状态（保留 tunnel:* 技术身份），清掉未列出/已撤销/停用/删除/解除分配的旧用户与设备
 }
 
 // UserNodeParams 描述一个节点的用户条目构造参数。

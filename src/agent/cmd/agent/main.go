@@ -1241,12 +1241,12 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("user.add request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
-		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
+		log.Printf("user.add request_id=%s uuid_present=%t clients=%d sync_clients=%t", env.RequestID, p.UUID != "", credentialCount(p.Clients), p.SyncClients)
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0 && !p.SyncClients) {
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return
 		}
-		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Add: true, Params: p.Nodes}})[0]
+		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Users: p.Users, SyncClients: p.SyncClients, Add: true, Params: p.Nodes}})[0]
 		replyResult(sc, env, resultOf(0, nil), err) // NodeID 0 = 非节点命令
 
 	case shared.TypeRemoveUser:
@@ -1254,7 +1254,7 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("user.remove request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
+		log.Printf("user.remove request_id=%s uuid_present=%t clients=%d", env.RequestID, p.UUID != "", credentialCount(p.Clients))
 		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return

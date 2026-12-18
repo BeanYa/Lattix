@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 
 	"lattix/shared"
@@ -309,4 +310,230 @@ func mutateInboundCredentialList(raw json.RawMessage, creds []shared.ClientCrede
 		return raw, false
 	}
 	return out, true
+}
+
+// nodeClientDelta 是一次节点业务客户端权威同步相对当前配置的增删集合（按 node tag）。
+type nodeClientDelta struct {
+	AddUsers    map[string][]string
+	RemoveUsers map[string][]string
+	Removals    map[string][]shared.ClientCredential
+	Additions   map[string][]shared.ClientCredential
+}
+
+// syncNodeClients 以 usersByTag + clientsByTag 为各节点“业务客户端”的完整期望
+// 状态：保留 tunnel:* 技术身份（链路隧道），删除未列出的旧用户 UUID 与 device:*
+// 身份（覆盖撤销/停权/删除/解除分配后的漏删），并补齐缺失或凭据变化的条目。
+func (fc fullConfig) syncNodeClients(params map[string]shared.UserNodeParams, usersByTag map[string][]string, clientsByTag map[string][]shared.ClientCredential) (fullConfig, nodeClientDelta, []string) {
+	delta := nodeClientDelta{
+		AddUsers: map[string][]string{}, RemoveUsers: map[string][]string{},
+		Removals: map[string][]shared.ClientCredential{}, Additions: map[string][]shared.ClientCredential{},
+	}
+	if len(params) == 0 {
+		return fc, delta, nil
+	}
+	var changed []string
+	out := make([]json.RawMessage, 0, len(fc.inbounds()))
+	for _, raw := range fc.inbounds() {
+		tag := inboundTag(raw)
+		if !strings.HasPrefix(tag, "node_") {
+			out = append(out, raw)
+			continue
+		}
+		p, ok := params[tag]
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		newRaw, d, changedOne := syncInboundNodeClients(raw, p, usersByTag[tag], clientsByTag[tag])
+		if changedOne {
+			changed = append(changed, tag)
+			if len(d.RemoveUsers) > 0 {
+				delta.RemoveUsers[tag] = d.RemoveUsers
+			}
+			if len(d.AddUsers) > 0 {
+				delta.AddUsers[tag] = d.AddUsers
+			}
+			if len(d.Removals) > 0 {
+				delta.Removals[tag] = d.Removals
+			}
+			if len(d.Additions) > 0 {
+				delta.Additions[tag] = d.Additions
+			}
+			raw = newRaw
+		}
+		out = append(out, raw)
+	}
+	if len(changed) == 0 {
+		return fc, delta, nil
+	}
+	nc := fc.clone()
+	nc.setInbounds(out)
+	return nc, delta, changed
+}
+
+type inboundClientDelta struct {
+	AddUsers    []string
+	RemoveUsers []string
+	Removals    []shared.ClientCredential
+	Additions   []shared.ClientCredential
+}
+
+// syncInboundNodeClients 把单个 inbound 的业务条目调整为期望集合；tunnel:* 保留。
+func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUUIDs []string, clients []shared.ClientCredential) (json.RawMessage, inboundClientDelta, bool) {
+	var d inboundClientDelta
+	var ib map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &ib); err != nil {
+		return raw, d, false
+	}
+	var protocol string
+	_ = json.Unmarshal(ib["protocol"], &protocol)
+	if protocol == "" || protocol == shared.ProtocolDokodemo {
+		return raw, d, false
+	}
+	if p.Protocol == "" {
+		p.Protocol = protocol
+	}
+	key := "clients"
+	if protocol == shared.ProtocolSocks || protocol == shared.ProtocolHTTP {
+		key = "accounts"
+	}
+	settingsRaw, ok := ib["settings"]
+	if !ok {
+		return raw, d, false
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return raw, d, false
+	}
+	var list []json.RawMessage
+	if c, ok := settings[key]; ok {
+		if err := json.Unmarshal(c, &list); err != nil {
+			return raw, d, false
+		}
+	}
+	method := p.Method
+	if method == "" && p.Protocol == shared.ProtocolShadowsocks {
+		_ = json.Unmarshal(settings["method"], &method) // 兜底取 inbound 顶层 method
+	}
+	type desiredEntry struct {
+		entry []byte
+	}
+	desiredByIdentity := make(map[string]desiredEntry, len(userUUIDs)+len(clients))
+	order := make([]string, 0, len(userUUIDs)+len(clients))
+	for _, userUUID := range userUUIDs {
+		if userUUID == "" || strings.HasPrefix(userUUID, "tunnel:") || strings.HasPrefix(userUUID, shared.DeviceIdentityPrefix) {
+			continue
+		}
+		if _, seen := desiredByIdentity[userUUID]; seen {
+			continue
+		}
+		entry, err := json.Marshal(clientEntry(p.Protocol, p.Flow, method, userUUID))
+		if err != nil {
+			continue
+		}
+		desiredByIdentity[userUUID] = desiredEntry{entry: entry}
+		order = append(order, userUUID)
+	}
+	for _, cred := range clients {
+		identity := cred.Email
+		if identity == "" {
+			identity = cred.ID
+		}
+		if identity == "" || cred.ID == "" || !strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+			continue
+		}
+		entry, err := json.Marshal(clientCredentialEntry(p.Protocol, p.Flow, method, shared.ClientCredential{ID: cred.ID, Email: identity}))
+		if err != nil {
+			continue
+		}
+		if _, seen := desiredByIdentity[identity]; !seen {
+			order = append(order, identity)
+		}
+		desiredByIdentity[identity] = desiredEntry{entry: entry}
+	}
+	kept := make([]json.RawMessage, 0, len(list)+len(order))
+	present := map[string]bool{}
+	for _, current := range list {
+		var probe struct {
+			Email string `json:"email"`
+			User  string `json:"user"`
+		}
+		_ = json.Unmarshal(current, &probe)
+		identity := probe.Email
+		if identity == "" {
+			identity = probe.User
+		}
+		if strings.HasPrefix(identity, "tunnel:") {
+			kept = append(kept, current)
+			continue
+		}
+		want, ok := desiredByIdentity[identity]
+		if !ok {
+			if strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+				d.Removals = append(d.Removals, shared.ClientCredential{Email: identity})
+			} else {
+				d.RemoveUsers = append(d.RemoveUsers, identity)
+			}
+			continue
+		}
+		if jsonValuesEqual(current, want.entry) {
+			kept = append(kept, current)
+			present[identity] = true
+		} else {
+			if strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+				d.Removals = append(d.Removals, shared.ClientCredential{Email: identity})
+			} else {
+				d.RemoveUsers = append(d.RemoveUsers, identity)
+			}
+		}
+	}
+	for _, identity := range order {
+		if present[identity] {
+			continue
+		}
+		want := desiredByIdentity[identity]
+		kept = append(kept, want.entry)
+		if strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+			// 从 clients 期望集合中取原始凭据 ID（由 entry 无法还原，按顺序映射）。
+			for _, cred := range clients {
+				credIdentity := cred.Email
+				if credIdentity == "" {
+					credIdentity = cred.ID
+				}
+				if credIdentity == identity {
+					d.Additions = append(d.Additions, shared.ClientCredential{ID: cred.ID, Email: identity})
+					break
+				}
+			}
+		} else {
+			d.AddUsers = append(d.AddUsers, identity)
+		}
+	}
+	if len(d.AddUsers) == 0 && len(d.RemoveUsers) == 0 && len(d.Removals) == 0 && len(d.Additions) == 0 {
+		return raw, d, false
+	}
+	c, err := json.Marshal(kept)
+	if err != nil {
+		return raw, d, false
+	}
+	settings[key] = c
+	s, err := json.Marshal(settings)
+	if err != nil {
+		return raw, d, false
+	}
+	ib["settings"] = s
+	out, err := json.Marshal(ib)
+	if err != nil {
+		return raw, d, false
+	}
+	return out, d, true
+}
+
+// jsonValuesEqual 对比两段 JSON 的结构化值（忽略键顺序/空白）。
+func jsonValuesEqual(left, right []byte) bool {
+	var a, b any
+	if json.Unmarshal(left, &a) != nil || json.Unmarshal(right, &b) != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
 }

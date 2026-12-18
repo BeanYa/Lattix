@@ -1482,7 +1482,9 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 	capabilityChanged := !seenCapability || prevSupported != deviceCapable
 	d.deviceCapabilityActive.Store(serverID, deviceCapable)
 	if deviceCapable {
-		d.syncServerDeviceCredentials(ctx, serverID)
+		if syncErr := d.syncServerCredentials(ctx, serverID); syncErr != nil {
+			log.Printf("dispatch: sync device credentials server %d: %v", serverID, syncErr)
+		}
 	}
 	if capabilityChanged && d.events.OnAgentCapabilitiesChanged != nil {
 		d.events.OnAgentCapabilitiesChanged(ctx, serverID)
@@ -1492,9 +1494,16 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 	_, alreadySynced := d.catalogAccessSynced.LoadOrStore(serverID, true)
 	var endpoints []store.SharedEndpoint
 	var err error
-	if alreadySynced && !capabilityChanged {
+	switch {
+	case deviceCapable:
+		// 支持设备凭据的服务器：syncServerCredentials 已下发节点业务客户端权威
+		// 期望状态；每次重连都重算全部已引用共享端点，确保离线期间撤销/停权/删除/
+		// 解除分配或派发失败遗留的旧用户/设备客户端与路由身份被权威清理
+		//（端点配置未变时 Agent 复用现有进程，不触发无谓重启）。
+		endpoints, err = d.st.SharedEndpointsByServer(ctx, serverID)
+	case alreadySynced && !capabilityChanged:
 		endpoints, err = d.st.NonActiveEndpointsByServer(ctx, serverID)
-	} else {
+	default:
 		endpoints, err = d.st.SharedEndpointsByServer(ctx, serverID)
 		if !alreadySynced {
 			if nodeErr := d.provisionCatalogNodes(ctx, serverID); nodeErr != nil {

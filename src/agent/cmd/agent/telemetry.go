@@ -529,8 +529,8 @@ func buildTelemetryEnvelopes(payload shared.TelemetryPayload) []shared.Envelope 
 			continue
 		}
 		// 单条 counter 自身体积超过帧限（异常超大字段）：告警并跳过。
-		log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user=%q (limit=%d)",
-			traffic[i].NodeID, traffic[i].EndpointID, traffic[i].HopID, traffic[i].User, limit)
+		log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user_present=%t (limit=%d)",
+			traffic[i].NodeID, traffic[i].EndpointID, traffic[i].HopID, traffic[i].User != "", limit)
 		i++
 		currentStart = i
 		currentTrafficBytes = 0
@@ -620,8 +620,8 @@ func buildTelemetryEnvelopes(payload shared.TelemetryPayload) []shared.Envelope 
 				return
 			}
 			// 单条 counter 无法装入空帧：告警并跳过该条，余下继续保留。
-			log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user=%q (limit=%d)",
-				traffic[spec.start].NodeID, traffic[spec.start].EndpointID, traffic[spec.start].HopID, traffic[spec.start].User, limit)
+			log.Printf("telemetry: drop anomalously oversized traffic counter node=%d endpoint=%d hop=%d user_present=%t (limit=%d)",
+				traffic[spec.start].NodeID, traffic[spec.start].EndpointID, traffic[spec.start].HopID, traffic[spec.start].User != "", limit)
 			if spec.end-spec.start > 1 {
 				materialize(telemetryFrameSpec{start: spec.start + 1, end: spec.end, online: spec.online})
 			} else if spec.online {

@@ -55,21 +55,21 @@ func (c *agentContext) prepareQueuedUserEnvelope(
 		if !parseData(writer, env, &p) {
 			return queuedUserBatchItem{}, false
 		}
-		log.Printf("user.add request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
-		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
+		log.Printf("user.add request_id=%s uuid_present=%t clients=%d sync_clients=%t", env.RequestID, p.UUID != "", credentialCount(p.Clients), p.SyncClients)
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0 && !p.SyncClients) {
 			replyCode(writer, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return queuedUserBatchItem{}, false
 		}
 		return queuedUserBatchItem{
 			env:      env,
-			mutation: xray.UserMutation{UUID: p.UUID, Clients: p.Clients, Add: true, Params: p.Nodes},
+			mutation: xray.UserMutation{UUID: p.UUID, Clients: p.Clients, Users: p.Users, SyncClients: p.SyncClients, Add: true, Params: p.Nodes},
 		}, true
 	case shared.TypeRemoveUser:
 		var p shared.RemoveUserPayload
 		if !parseData(writer, env, &p) {
 			return queuedUserBatchItem{}, false
 		}
-		log.Printf("user.remove request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
+		log.Printf("user.remove request_id=%s uuid_present=%t clients=%d", env.RequestID, p.UUID != "", credentialCount(p.Clients))
 		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(writer, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return queuedUserBatchItem{}, false
@@ -151,8 +151,8 @@ func (c *agentContext) executeQueuedCommandBatch(envelopes []shared.Envelope, fa
 			err = errs[i]
 		}
 		if err != nil {
-			log.Printf("%s failed request_id=%s uuid=%s: %v",
-				item.env.Type, item.env.RequestID, item.mutation.UUID, err)
+			log.Printf("%s failed request_id=%s uuid_present=%t: %v",
+				item.env.Type, item.env.RequestID, item.mutation.UUID != "", err)
 		}
 		replyUserBatchSafely(writer, item.env, func() {
 			replyResult(writer, item.env, resultOf(0, nil), err)
