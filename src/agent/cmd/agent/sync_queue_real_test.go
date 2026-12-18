@@ -161,8 +161,8 @@ func makeLargeRealSyncNodePayload(t *testing.T, generation int64) ([]byte, share
 	t.Helper()
 	// 约 420 个长身份设备：真实 UUID/device 身份语法 + 合成长公开身份，使序列化
 	// 载荷超过 16MiB；避免在隔离回归里触发正常配置同步的 O(N²) 凭据映射成本。
-	longTail := strings.Repeat("ab", 22000)
-	clients := make([]shared.ClientCredential, 420)
+	longTail := strings.Repeat("ab", 400000)
+	clients := make([]shared.ClientCredential, 24)
 	for i := range clients {
 		clients[i] = shared.ClientCredential{
 			ID:    fmt.Sprintf("aaaaaaaa-bbbb-cccc-dddd-%012d", i),
@@ -188,8 +188,8 @@ func makeLargeRealSyncNodePayload(t *testing.T, generation int64) ([]byte, share
 
 func makeLargeRealSyncEndpointPayload(t *testing.T, generation int64) ([]byte, shared.ApplySharedEndpointPayload, []shared.ClientCredential) {
 	t.Helper()
-	longTail := strings.Repeat("cd", 22000)
-	clients := make([]shared.ClientCredential, 420)
+	longTail := strings.Repeat("cd", 400000)
+	clients := make([]shared.ClientCredential, 24)
 	for i := range clients {
 		clients[i] = shared.ClientCredential{
 			ID:    fmt.Sprintf("eeeeeeee-ffff-0000-1111-%012d", i),
