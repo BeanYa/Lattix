@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react'
+import { StrictMode, act, useLayoutEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -667,5 +667,71 @@ describe('OnlineDetailDialog session isolation', () => {
     await act(async () => {})
     expect(onShowQr).toHaveBeenCalledTimes(2)
     expect(onShowQr.mock.calls[1][0]).not.toBe(onShowQr.mock.calls[0][0])
+  })
+  it('切换用户首个 commit 不会同时提交 B 标题与 A 的明细、操作或二维码', async () => {
+    vi.spyOn(api, 'userOnlineDetail').mockImplementation((uid) =>
+      Promise.resolve(detailFor(uid, uid === 1 ? 'alice 的手机' : 'bob 的设备')),
+    )
+    const snapshots: { title: string; text: string; controls: string }[] = []
+    function FirstCommitProbe() {
+      useLayoutEffect(() => {
+        snapshots.push({
+          title: document.querySelector('[role="dialog"] h2')?.textContent ?? '',
+          text: document.body.textContent ?? '',
+          controls: [...document.body.querySelectorAll('button')]
+            .map((button) => button.getAttribute('aria-label') || button.textContent || '')
+            .join('|'),
+        })
+      })
+      return null
+    }
+    await mount(
+      <>
+        <Harness open user={makeUser(1, 'alice')} />
+        <FirstCommitProbe />
+      </>,
+    )
+    await act(async () => {})
+    expect(document.body.textContent).toContain('alice 的手机')
+    snapshots.length = 0
+    await act(async () => {
+      root!.render(
+        <>
+          <Harness open user={makeUser(2, 'bob')} />
+          <FirstCommitProbe />
+        </>,
+      )
+    })
+    await act(async () => {})
+    const bobFirstCommits = snapshots.filter((item) => item.title.includes('bob'))
+    expect(bobFirstCommits.length).toBeGreaterThan(0)
+    for (const snapshot of bobFirstCommits) {
+      expect(snapshot.text).not.toContain('alice 的手机')
+      expect(snapshot.text).not.toContain('alice 的设备')
+      expect(snapshot.controls).not.toContain('管理设备 alice')
+      expect(snapshot.controls).not.toContain('alice 的手机')
+    }
+    expect(document.body.textContent).toContain('bob 的设备')
+  })
+
+  it('StrictMode 首次 open=true 经 cleanup 失效后二次 setup 仍加载并继续轮询', async () => {
+    vi.useFakeTimers()
+    const spy = vi
+      .spyOn(api, 'userOnlineDetail')
+      .mockImplementation((uid) => Promise.resolve(detailFor(uid, 'alice 的手机')))
+    await mount(
+      <StrictMode>
+        <Harness open user={makeUser(1, 'alice')} />
+      </StrictMode>,
+    )
+    await act(async () => {})
+    expect(spy.mock.calls.length).toBeGreaterThan(0)
+    expect(document.body.textContent).toContain('alice 的手机')
+    const afterInitial = spy.mock.calls.length
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(spy.mock.calls.length).toBeGreaterThan(afterInitial)
+    expect(document.body.textContent).toContain('alice 的手机')
   })
 })

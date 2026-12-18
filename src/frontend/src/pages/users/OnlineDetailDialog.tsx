@@ -118,9 +118,12 @@ export function OnlineDetailDialog({
   const { timezone } = useTimezone()
   const { confirm } = useAppDialog()
   const [detail, setDetail] = useState<UserOnlineDetail | null>(null)
+  const [detailOwner, setDetailOwner] = useState<{ sessionId: number; userId: number } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [errorOwner, setErrorOwner] = useState<number | null>(null)
   const [actionError, setActionError] = useState('')
+  const [actionErrorOwner, setActionErrorOwner] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
   const [newName, setNewName] = useState('')
   const [renamingId, setRenamingId] = useState<number | null>(null)
@@ -154,6 +157,17 @@ export function OnlineDetailDialog({
     if (current.id !== candidate.id || !current.open || current.userId === null) return false
     return targetUserId === undefined || current.userId === targetUserId
   }, [])
+  // 渲染期按 owner 过滤：切换用户/会话的首个 commit 也不会把旧用户明细、错误或
+  // 操作状态与 B 标题同时提交（不依赖 effect 事后清空）。
+  const visibleDetail =
+    detail &&
+    detailOwner &&
+    detailOwner.sessionId === session.id &&
+    detailOwner.userId === session.userId
+      ? detail
+      : null
+  const visibleError = errorOwner === session.id ? error : ''
+  const visibleActionError = actionErrorOwner === session.id ? actionError : ''
 
   const loadDetail = useCallback(
     async (targetUserId: number, silent: boolean, targetSession: OnlineDialogSession) => {
@@ -169,7 +183,9 @@ export function OnlineDetailDialog({
         })
         if (request !== requestSeq.current || !isSessionActive(targetSession, targetUserId)) return
         setDetail(next)
+        setDetailOwner({ sessionId: targetSession.id, userId: targetUserId })
         setError('')
+        setErrorOwner(targetSession.id)
       } catch (err) {
         if (
           controller.signal.aborted ||
@@ -179,6 +195,7 @@ export function OnlineDetailDialog({
           return
         }
         setError(errorMessage(err))
+        setErrorOwner(targetSession.id)
       } finally {
         if (request === requestSeq.current && isSessionActive(targetSession, targetUserId)) {
           setLoading(false)
@@ -189,14 +206,35 @@ export function OnlineDetailDialog({
   )
 
   useEffect(() => {
-    const currentSession = sessionRef.current
+    let currentSession = sessionRef.current
+    // StrictMode 会在 setup → cleanup（把 session 置 invalid）→ setup 之间重放
+    // effect；二次 setup 必须按当前 props 恢复活跃会话，否则 isSessionActive
+    // 永远为 false，首次加载与轮询都不会启动。
+    if (
+      open &&
+      userId !== null &&
+      (!currentSession.open ||
+        currentSession.userId !== userId ||
+        currentSession.key !== sessionKey)
+    ) {
+      currentSession = {
+        id: currentSession.id + 1,
+        open: true,
+        userId,
+        key: sessionKey,
+      }
+      sessionRef.current = currentSession
+    }
     requestSeq.current += 1
     activeAbort.current?.abort()
     activeAbort.current = null
     setDetail(null)
+    setDetailOwner(null)
     setLoading(false)
     setError('')
+    setErrorOwner(null)
     setActionError('')
+    setActionErrorOwner(null)
     setBusy(false)
     setRetryingId(null)
     setAdding(false)
@@ -240,7 +278,7 @@ export function OnlineDetailDialog({
       activeAbort.current?.abort()
       activeAbort.current = null
     }
-  }, [open, userId, loadDetail, isSessionActive])
+  }, [open, userId, sessionKey, loadDetail, isSessionActive])
 
   const refresh = useCallback(
     async (targetUserId: number, targetSession: OnlineDialogSession, silent = true) => {
@@ -251,15 +289,26 @@ export function OnlineDetailDialog({
   )
 
   const deviceCountText = useMemo(() => {
-    if (!detail || !detail.online_has_sample || detail.online_device_count === null) return '—'
-    if (detail.online_device_count === 0 && detail.online_unidentified) return '— 未识别'
-    return String(detail.online_device_count)
-  }, [detail])
+    if (
+      !visibleDetail ||
+      !visibleDetail.online_has_sample ||
+      visibleDetail.online_device_count === null
+    )
+      return '—'
+    if (visibleDetail.online_device_count === 0 && visibleDetail.online_unidentified)
+      return '— 未识别'
+    return String(visibleDetail.online_device_count)
+  }, [visibleDetail])
 
   const ipCountText = useMemo(() => {
-    if (!detail || !detail.online_has_sample || detail.online_ip_count === null) return '—'
-    return String(detail.online_ip_count)
-  }, [detail])
+    if (
+      !visibleDetail ||
+      !visibleDetail.online_has_sample ||
+      visibleDetail.online_ip_count === null
+    )
+      return '—'
+    return String(visibleDetail.online_ip_count)
+  }, [visibleDetail])
 
   const handleAdd = async (event: FormEvent) => {
     event.preventDefault()
@@ -269,10 +318,12 @@ export function OnlineDetailDialog({
     const name = newName.trim()
     if (!name) {
       setActionError('请填写设备名称')
+      setActionErrorOwner(actionSession.id)
       return
     }
     setBusy(true)
     setActionError('')
+    setActionErrorOwner(actionSession.id)
     try {
       await api.createUserDevice(targetUserId, name)
       if (!isSessionActive(actionSession, targetUserId)) return
@@ -282,6 +333,7 @@ export function OnlineDetailDialog({
     } catch (err) {
       if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
+      setActionErrorOwner(actionSession.id)
     } finally {
       if (isSessionActive(actionSession, targetUserId)) setBusy(false)
     }
@@ -294,10 +346,12 @@ export function OnlineDetailDialog({
     const name = renameValue.trim()
     if (!name) {
       setActionError('请填写设备名称')
+      setActionErrorOwner(actionSession.id)
       return
     }
     setBusy(true)
     setActionError('')
+    setActionErrorOwner(actionSession.id)
     try {
       await api.renameUserDevice(device.id, name)
       if (!isSessionActive(actionSession, targetUserId)) return
@@ -307,6 +361,7 @@ export function OnlineDetailDialog({
     } catch (err) {
       if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
+      setActionErrorOwner(actionSession.id)
     } finally {
       if (isSessionActive(actionSession, targetUserId)) setBusy(false)
     }
@@ -326,6 +381,7 @@ export function OnlineDetailDialog({
     if (!confirmed || !isSessionActive(actionSession, targetUserId)) return
     setBusy(true)
     setActionError('')
+    setActionErrorOwner(actionSession.id)
     try {
       await api.revokeUserDevice(device.id)
       if (!isSessionActive(actionSession, targetUserId)) return
@@ -333,6 +389,7 @@ export function OnlineDetailDialog({
     } catch (err) {
       if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
+      setActionErrorOwner(actionSession.id)
     } finally {
       if (isSessionActive(actionSession, targetUserId)) setBusy(false)
     }
@@ -344,6 +401,7 @@ export function OnlineDetailDialog({
     const actionSession = session
     setRetryingId(device.id)
     setActionError('')
+    setActionErrorOwner(actionSession.id)
     try {
       await api.regenerateUserDevice(device.id)
       if (!isSessionActive(actionSession, targetUserId)) return
@@ -351,6 +409,7 @@ export function OnlineDetailDialog({
     } catch (err) {
       if (!isSessionActive(actionSession, targetUserId)) return
       setActionError(errorMessage(err))
+      setActionErrorOwner(actionSession.id)
     } finally {
       if (isSessionActive(actionSession, targetUserId)) setRetryingId(null)
     }
@@ -371,6 +430,7 @@ export function OnlineDetailDialog({
     } catch {
       if (!isSessionActive(actionSession, targetUserId)) return
       setActionError('复制失败，请长按或手动复制订阅地址')
+      setActionErrorOwner(actionSession.id)
     }
   }
 
@@ -379,12 +439,14 @@ export function OnlineDetailDialog({
     onShowQr(subUrl)
   }
 
-  const staleServers = (detail?.servers ?? []).filter((server) => !server.fresh)
-  const notes = detail?.coverage.notes ?? []
-  const unsupported = detail?.coverage.unsupported_servers ?? []
+  const staleServers = (visibleDetail?.servers ?? []).filter((server) => !server.fresh)
+  const notes = visibleDetail?.coverage.notes ?? []
+  const unsupported = visibleDetail?.coverage.unsupported_servers ?? []
   const hasContent =
-    detail !== null &&
-    (detail.devices.length > 0 || detail.unidentified_ips.length > 0 || detail.online_has_sample)
+    visibleDetail !== null &&
+    (visibleDetail.devices.length > 0 ||
+      visibleDetail.unidentified_ips.length > 0 ||
+      visibleDetail.online_has_sample)
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
@@ -397,11 +459,11 @@ export function OnlineDetailDialog({
         </DialogHeader>
 
         <div className="cg-online-body">
-          {loading && !detail ? <p className="cg-hint">读取中…</p> : null}
+          {loading || (!visibleDetail && !visibleError) ? <p className="cg-hint">读取中…</p> : null}
 
-          {error ? (
+          {visibleError ? (
             <div className="cg-online-error" role="alert">
-              <span>在线明细加载失败：{error}</span>
+              <span>在线明细加载失败：{visibleError}</span>
               <Button
                 variant="outline"
                 size="sm"
@@ -414,13 +476,13 @@ export function OnlineDetailDialog({
             </div>
           ) : null}
 
-          {actionError ? (
+          {visibleActionError ? (
             <div className="cg-online-error" role="alert">
-              <span>{actionError}</span>
+              <span>{visibleActionError}</span>
             </div>
           ) : null}
 
-          {detail ? (
+          {visibleDetail ? (
             <>
               <div className="cg-online-summary">
                 <div className="cg-online-stat">
@@ -431,10 +493,10 @@ export function OnlineDetailDialog({
                   <span>在线设备</span>
                   <strong>
                     {deviceCountText}
-                    {detail.online_has_sample &&
-                    detail.online_device_count !== null &&
-                    detail.online_device_count > 0 &&
-                    detail.online_unidentified ? (
+                    {visibleDetail.online_has_sample &&
+                    visibleDetail.online_device_count !== null &&
+                    visibleDetail.online_device_count > 0 &&
+                    visibleDetail.online_unidentified ? (
                       <small>另有未识别</small>
                     ) : null}
                   </strong>
@@ -476,7 +538,7 @@ export function OnlineDetailDialog({
                 同一条专属订阅在多台设备上使用时，只计为一台。
               </p>
 
-              {!detail.online_has_sample ? (
+              {!visibleDetail.online_has_sample ? (
                 <div className="cg-online-empty">
                   <WifiOffIcon aria-hidden="true" />
                   <div>
@@ -486,7 +548,7 @@ export function OnlineDetailDialog({
                 </div>
               ) : null}
 
-              {detail.devices.length === 0 ? (
+              {visibleDetail.devices.length === 0 ? (
                 <div className="cg-online-empty">
                   <div>
                     <strong>还没有专属设备</strong>
@@ -508,7 +570,7 @@ export function OnlineDetailDialog({
                 </div>
               ) : (
                 <section className="cg-online-devices" aria-label="设备列表">
-                  {detail.devices.map((device) => {
+                  {visibleDetail.devices.map((device) => {
                     const onlineText =
                       device.online === null ? '— 暂无读数' : device.online ? '在线' : '离线'
                     const lastActive = lastActiveLabel(
@@ -691,22 +753,22 @@ export function OnlineDetailDialog({
                 </section>
               )}
 
-              {detail.unidentified_ips.length > 0 ? (
+              {visibleDetail.unidentified_ips.length > 0 ? (
                 <section className="cg-online-unidentified" aria-label="未识别来源">
                   <header>
                     <h4>未识别来源</h4>
                     <span>旧订阅或不支持识别的连接；未知来源不按台数推测。</span>
                   </header>
-                  <IPRows ips={detail.unidentified_ips} timezone={timezone} />
+                  <IPRows ips={visibleDetail.unidentified_ips} timezone={timezone} />
                 </section>
               ) : null}
 
               <footer className="cg-online-foot">
                 <p>
-                  {detail.updated_at
-                    ? `读数更新于 ${formatClock(detail.updated_at, timezone)}（新鲜度 ${detail.freshness_seconds} 秒）`
+                  {visibleDetail.updated_at
+                    ? `读数更新于 ${formatClock(visibleDetail.updated_at, timezone)}（新鲜度 ${visibleDetail.freshness_seconds} 秒）`
                     : '尚无在线读数样本'}
-                  {!detail.online_has_sample ? ' · 过期读数不计入' : ''}
+                  {!visibleDetail.online_has_sample ? ' · 过期读数不计入' : ''}
                 </p>
                 {staleServers.length > 0 ? (
                   <p className="cg-online-stale">
@@ -729,9 +791,9 @@ export function OnlineDetailDialog({
                     </ul>
                   </details>
                 ) : null}
-                {detail.coverage.supported_servers > 0 ? (
+                {visibleDetail.coverage.supported_servers > 0 ? (
                   <p className="cg-online-supported">
-                    已覆盖 {detail.coverage.supported_servers}{' '}
+                    已覆盖 {visibleDetail.coverage.supported_servers}{' '}
                     台支持设备凭据的受管服务器；集群读数按用户与
                     IP、用户与设备分别去重，单机读数只在节点内去重，不将各节点数相加当全局数。
                   </p>
