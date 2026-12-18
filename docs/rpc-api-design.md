@@ -22,6 +22,8 @@
 - `GET /sub/{token}/rules/{version}/{format}/{name}`；
 - `GET /api/backup/download` 的成功文件响应；
 - `GET /api/agent/ws` 的 HTTP Upgrade；
+- 高频只读 RPC 的条件请求 304 响应（`If-None-Match` 命中时无信封、空 body）；
+- `GET /api/events` 的 SSE 事件流（连接建立后为 `text/event-stream`，鉴权失败仍返回协议错误）；
 - SPA 静态资源；
 - `GET /healthz` 和 `GET /readyz`；
 - GitHub Release、Webhook、Telegram、文件下载等第三方 HTTP。
@@ -81,6 +83,26 @@ HTTP 状态码只表达 HTTP、路由、协议解析和进程是否成功完成�
 
 JSON 合法但字段缺失、值越界或业务约束不满足，返回
 `HTTP 200 + INVALID_ARGUMENT`。
+
+### 2.4 缓存、压缩与 SSE
+
+- **弱 ETag / 304**：高频只读列表路由（`/api/server/list`、`/api/chain/list`、`/api/user/list`、
+  `/api/provider/list`、`/api/node/list`、`/api/chain/orchestration-template/list`、
+  `/api/subscription/categories`、`/api/subscription/templates`、
+  `/api/external-subscription/list`、`/api/link-group/list`）基于响应 `data` 计算弱 ETag
+  （忽略每次变化的 `request_id`/`trace_id`/`observe_id`）；请求带匹配的 `If-None-Match`
+  时返回 HTTP 304、空响应体，不再返回 RPC 信封。前端 Requester 对缓存命中直接复用上次 `data`。
+- **gzip**：`/api` 下 JSON/文本响应大于 2 KiB 且请求 `Accept-Encoding: gzip` 时压缩；
+  压缩后的响应按约定使用弱 ETag，304 返回同一弱标识。SSE 流路由绕过 gzip 缓冲以保证实时 flush。
+- **SSE 事件流**：`GET /api/events` 需管理员 session 鉴权；建连立即返回 `event: snapshot`，
+  `data` 为六个资源域（`servers`/`chains`/`users`/`groups`/`panel`/`stats`）的当前版本号映射；
+  写 RPC 成功及 Agent 上下线等状态变化会递增对应 topic 版本并推送 `event: version`，
+  `data` 仅 `{"topic":"...","version":N}`。每 25s 发送 `: keepalive` 注释心跳；响应头包含
+  `Content-Type: text/event-stream`、`Cache-Control: no-cache, no-transform`、
+  `Connection: keep-alive`、`X-Accel-Buffering: no`。默认最多 32 个并发订阅者，超出返回
+  HTTP 503；慢客户端只保留每 topic 最新待发版本，版本事件不携带业务载荷，也不保证逐版本不丢失。
+  面板重启后版本号从 0 重新递增，客户端检测到回退时按新纪元刷新全部 topic；会话失效时客户端
+  通过 `/api/auth/me` 探活区分并停止重连。
 
 ### 2.3 统一响应信封
 
@@ -152,18 +174,22 @@ POST /api/auth/logout
 GET  /api/auth/me
 
 GET  /api/dashboard/get
+GET  /api/events  # SSE 资源域版本事件流
 
 GET  /api/server/list
 GET  /api/server/list-metric-samples?limit=
 GET  /api/server/get-metric-history?server_id=&hours=
 GET  /api/server/list-commands?server_id=&limit=
 GET  /api/server/get-test?server_id=
+GET  /api/server/inspections
 POST /api/server/run-test
 GET  /api/server/catalog-probes
 GET  /api/server-test/catalog-status
 POST /api/server-test/refresh-catalog
+POST /api/server/parse-link
 POST /api/server/create
 POST /api/server/update
+POST /api/server/reorder
 POST /api/server/delete
 POST /api/server/rotate-token
 POST /api/server/repair
@@ -204,6 +230,12 @@ POST /api/chain/reset-traffic
 GET  /api/chain/get-traffic-history?chain_id={id}&hop_id={id|0}&days={1..730}
 GET  /api/chain/get-stats
 GET  /api/chain/share-link?chain_id={id}&user_id={id}
+POST /api/chain/switch-hop
+POST /api/chain/hop-orchestration/save
+GET  /api/chain/orchestration-template/list
+POST /api/chain/orchestration-template/preview
+POST /api/chain/orchestration-template/save
+POST /api/chain/orchestration-template/delete
 
 GET  /api/user/list
 POST /api/user/create
@@ -277,10 +309,16 @@ GET  /api/stats/errors/summary
 ```
 
 其中 `catalog-probes` 返回三网目录测速统计（各服务器到目录目标的 RTT 与丢包率）；
-`chain/get-stats` 返回链路聚合统计；`user/reset-traffic` 清零指定用户流量计数；
+`server/inspections` 返回直连机周体检摘要；`server/parse-link` 解析外部直链为服务器表单；
+`server/reorder` 持久化服务器卡片顺序；`chain/get-stats` 返回链路聚合统计；
+`chain/switch-hop` 手动切换跳位、`chain/hop-orchestration/save` 保存跳位编排图，
+`chain/orchestration-template/*` 管理共享编排模板（预览/保存/删除要求 `revision` 与
+`preview_proof`，见 §12）；`user/reset-traffic` 清零指定用户流量计数；
 `subscription/template/unforce` 取消订阅模板的强制指派；`subscription/template/default`
 读写默认订阅模板；`stats/traffic` 四端点分别返回被控流量的总量概览、时间序列、维度拆分与
-单服务器历史；`stats/errors/summary` 汇总请求侧错误。
+单服务器历史；`stats/errors/summary` 汇总请求侧错误。`stats/traffic/overview` 额外提供
+被控服务器流量额度汇总 `traffic_quota` 与在线连接只读字段 `online_connections` /
+`online_connections_by_server`（供运行监控集群连接负载使用）。
 
 端点以 `docs/openapi.yaml` 为权威（`panel/contract_test.go` 强制两者一致），本节仅作速览；query 参数为路由白名单，非全部可选组合。
 
@@ -288,6 +326,7 @@ GET  /api/stats/errors/summary
 
 ```text
 GET /api/agent/ws
+GET /api/events
 GET /sub/{token}
 GET /sub/{token}/rules/{version}/{format}/{name}
 GET /api/sub/{token}/info
@@ -336,9 +375,13 @@ Frontend `Requester` 与 React UI 状态分离。Requester 只负责：
 - 构造 GET、POST 和文件下载请求；
 - cookie、CSRF、request/trace ID 和幂等键；
 - 超时、取消和仅限 GET 的安全自动重试；
+- 对标记 `etag: true` 的 GET 发送 `If-None-Match`、缓存响应 ETag 与 `data`（最多 128 条，
+  登出/会话失效清空），304 命中时复用缓存数据且不视为错误；
 - 严格解析统一响应信封；
-- 转换业务错误、传输错误和协议错误；
-- 发出请求开始/结束生命周期事件。
+- 转换业务错误、传输错误和协议错误（超时/取消映射为 `REQUEST_TIMEOUT`/`REQUEST_CANCELLED`，
+  非 JSON 反代错误页给出带 HTTP 状态的可读错误）；
+- 发出请求开始/结束生命周期事件（`display: 'silent'` 的轮询不触发全局 loading）；
+- `probeSession()` 以 5s 超时轻量调用 `/api/auth/me`，供 SSE 断线时区分会话失效与临时网络异常。
 
 React `requestState` 适配层可订阅生命周期事件并维护 pending 计数。loading
 只影响显示，不改变请求是否发送、取消、重试或成功。
@@ -438,6 +481,15 @@ Agent 主动事件：
 - JSON 损坏或缺少关键协议字段才关闭连接；
 - 心跳继续使用 WS ping/pong 控制帧。
 
+### 9.1 大帧分片（frame_chunk_v1）
+
+双方在 WS 握手 HTTP 头 `X-Lattix-Capabilities: frame_chunk_v1` 协商能力（未知头被旧对端忽略，
+未协商保持 1 MiB 单帧）。协商后超过 512 KiB 的业务信封由发送端拆成 `frame.chunk` 传输帧
+（`{type:"frame.chunk", chunk_id, index, total, total_bytes, sha256, data}`，data 为 256 KiB
+原始字节的 base64 分片），接收端按 `chunk_id` 重组并校验长度与 SHA-256 后交回原信封解码路径；
+单条消息硬上限 16 MiB、最多 128 片、单连接最多 8 条并发重组、未完成缓冲总量 32 MiB、30s 组装超时。
+接收端不依赖对端能力头（容忍反代剥离），发送端严格按协商能力启用。详见[控制通道](framework/control-channel.md)。
+
 初始动作包括：
 
 ```text
@@ -499,7 +551,7 @@ config.drift
 - Backend、Frontend、Agent、脚本、README 和设计文档必须在同一改动中更新。
 
 
-### 编排模板预览与并发确认（未发布接口）
+### 编排模板预览与并发确认
 
 `POST /api/chain/orchestration-template/preview` 接收保存草稿，或删除预览 `{id, operation:"delete"}`，返回 `{revision, preview_proof, affected_chains}`。删除预览只列出现有绑定，不运行模板更新校验，部署中链路及无效模板仍可分离。每项影响包含 `chain_id`、`chain_name`、`seq`、`redeploy`；删除预览中的项均表示分离，`redeploy=false`。
 
@@ -511,4 +563,7 @@ RPC 使用 `CONFLICT` 信封。客户端在影响变化后重新请求预览，�
 
 链路尚有模板同步记录时，普通链路编辑返回可操作的 `CONFLICT`，要求等待 Agent 恢复或重试原部署并确认成功后再编辑。不会清空原同步基线/目标、端口预留或共享入口确认门槛；只有原部署的匹配成功回执才推进确认版本。
 
-兼容策略：这些模板 RPC 尚未发布，因此不接受缺少预览证明的旧式已有模板保存/ID-only 删除。新建模板无需证明；原链路请求省略编排字段的行为不变（待同步时受上述编辑保护）。公开 RPC 始终要求证明，删除存储事务还要求显式提供期望修订与绑定集合。无新数据库表、迁移或证明缓存。
+模板、参数绑定与待同步状态持久化在 schema v36 新增的 `orchestration_templates`、`orchestration_bindings`、
+`orchestration_sync` 表；`preview_proof` 不落库，每次按当前状态重新计算并校验。模板 RPC 随该表结构同版本发布，
+不接受缺少预览证明的旧式已有模板保存或仅按 ID 删除。新建模板无需证明；原链路请求省略编排字段的行为不变
+（待同步时受上述编辑保护）。公开 RPC 始终要求证明，删除存储事务还要求显式提供期望修订与绑定集合。

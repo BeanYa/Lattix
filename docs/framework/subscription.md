@@ -20,7 +20,7 @@
 - **（链路场景，见[代理链与 NAT](chain-nat.md)）**：引入链后，proxies 条目的 `server`/端口取链**入口**的 address 与 public_port（非 1:1 映射时），public-key/short-id/UUID 取链**出口**；命名中的别名与端口取入口。链 degraded 不剔除入口条目，靠客户端测速规避。
 - **跳过原因可见**：发布时收集可见链路未纳入订阅的原因（已发布条目构造失败），持久化在订阅快照 `warnings`（schema v10 新增列），经预览与"重新生成"API 返回，前端以"部分条目未纳入本次订阅"提示，不再静默丢弃。
 - **mihomo 开箱即用**：`clash` 格式内置 fake-ip DNS（`enhanced-mode: fake-ip`、198.18.0.1/16、本地域名 filter 与默认/DoH nameserver；节点域名经 `proxy-server-nameserver` 用国内可达解析器直查，不设境外回退，避免节点测速超时）；策略含 GEOSITE/GEOIP 规则时另输出 `geodata-mode` + `geo-auto-update` 与 `geox-url`（MetaCubeX/meta-rules-dat），规则在客户端直接生效。
-- **响应头**：`/sub/{token}` 的所有文件格式返回 `subscription-userinfo`，包含 upload、download 以及可选 total、expire、reset_day、plan_name、app_url；同时返回 `profile-update-interval`。
+- **响应头与条件请求**：`/sub/{token}` 的所有文件格式返回 `subscription-userinfo`，包含 upload、download 以及可选 total、expire、reset_day、plan_name、app_url；同时返回 `profile-update-interval`、`ETag`、`Last-Modified` 与 `X-Lattix-Subscription-Revision`。`If-None-Match` 命中返回 304 空响应体；超过 2 KiB 的可压缩文本/JSON 响应在 `Accept-Encoding: gzip` 时压缩并改用弱 ETag（304 返回同一弱标识）。
 - **用户有效期**：创建或更新用户可带 `expires_at`；过去时间返回 `HTTP 200 + INVALID_ARGUMENT`。`POST /api/user/update` 可修改或清除（null = 长期；省略字段保持不变）。列表 DTO 带 `expires_at`/`expired`/`disabled`。backend sweeper（1 分钟周期，`LATTIX_EXPIRY_SWEEP_INTERVAL` 可覆盖）：`expires_at` 已过且 `expired=0` → 置 1 → 对其已分配节点所在服务器扇出 `user.remove`（显式 nodes 载荷；已 disabled 的用户只补记标记不重复扇出）；管理员延长/清除有效期（expired 1→0）→ 扇出 `user.add` 恢复（disabled 用户除外，见[用户与分组](users-and-groups.md)有效停权态）。过期用户订阅内容请求返回 403（见下方订阅更新拦截），浏览器状态页与 info API 仍可见；`node.apply` 的 `NodeUserUUIDs` 不下发 expired/disabled/quota_exhausted 或未生效用户。
 - **用户生命周期（试用/生效时刻/流量配额）**：`users` 另有 `effective_at`
   （NULL=创建即生效）、`started_at`、`is_trial` 与 `quota_exhausted`。生命周期扫描
@@ -98,6 +98,15 @@
   （mihomo YAML / sing-box JSON / Quantumult X / base64 分享链接，与解析器互逆）；
   客户端格式无法表达的协议跳过并记入快照 warning。外部订阅同步成功后自动重发布
   用户订阅快照（通过异步重生成队列）。
+
+## 生成规模、缓存与按需预览
+
+- **共享目录快照**：每次发布批次只加载一次只读 `SubscriptionCatalog`（固定数量批量 SQL，与用户数无关），包含已发布节点、服务器、链/修订、共享端点、外部订阅/节点、模板/规则、默认配置与面板缩写等目录数据；批次内并发 worker 共享该快照，用户行、profile、分配与隐藏名单按用户查询。目录变更通过 `catalogEpoch` 使旧快照失效，`source_sha256` 计算与 `allowSkip` 判定必须使用不落后于最新 epoch 的目录。
+- **内容寻址存储（schema v41）**：`subscription_content_blobs` 以 SHA-256 为主键保存文件内容，`subscription_files` / `subscription_rule_files` 以 `content_sha256` 引用 blob（旧的内联 `content` 行继续可读），相同内容在库中只保留一份。每个用户只保留最近两条快照；发布事务在删除旧快照/旧内联 `-pre` 行后回收不再被任何快照文件、规则文件或规则缓存引用的 blob，另有孤儿 blob 安全清理入口。
+- **规则制品缓存**：规则按 `(source_sha256, render_version, format)` 缓存编译产物（`subscription_rule_artifact_cache` 指向内容 blob）；内存层使用有界 LRU（条目与字节预算）并带 generation 校验，数据库层作为冷启动回退；同一规则输入的并发编译通过 singleflight 合并，leader panic 转为错误，避免批量发布重复编译大规则集。`render_version` 在规则渲染语义变化时递增，旧版本产物不复用。
+- **发布读路径缓存**：已发布订阅文件使用每用户 generation 校验的有界内存 LRU（条目与字节上限）；读穿开始后若发生发布失效，不允许把旧快照/旧 ETag 写回缓存。ETag 由文件内容 SHA-256 计算；规则制品响应同样带 ETag/Last-Modified。
+- **重生成并发控制**：后台重生成使用有界 4-worker 队列，按用户分桶的发布锁保证同一用户串行、不同用户并行；以 `source_sha256` 跳过内容未变的用户（有待处理/强制任务时不得跳过）。手动/强制重生成与 `regenerate-all` 通过显式 pending force 标记覆盖跳过逻辑。
+- **按需 `-pre` 预览**：新版发布不再落盘 `<format>-pre` 中间态文件；已存在的历史 `-pre` 行仍优先返回。当前快照没有 `-pre` 行时，从共享目录快照与规则缓存按需实时渲染（复用快照保存的 `base_url`，返回原 revision、生成时间与 warnings），内容与改动前的落盘产物一致，同样支持 ETag/304。`GET /api/user/subscription-preview?stage=pre` 与订阅端点 `?format=<base>-pre` 调试路径共用该渲染器；公共读取仍受订阅 token 保护。
 
 ## 链路可见性与发布任务
 

@@ -3,11 +3,18 @@
 多服务器 xray 代理管理面板：主控面板（Backend）统一管理多台受控服务器（Agent），
 可视化创建代理节点，按用户生成订阅。
 
-- 单条 WebSocket 长连接承担全部双向通信（Agent 主动拨出，Backend 永不外连）
+- 单条 WebSocket 长连接承担全部双向通信（Agent 主动拨出，Backend 永不外连；
+  大帧经 `frame_chunk_v1` 分片，旧对端保持 1 MiB 单帧兼容）
 - 虚拟配置模板下发，Agent 落地为 xray 实际配置并上报生效值
 - 节点创建/删除、用户增删全部零重启热操作（xray gRPC API），重启兜底 + 失败回滚
-- 直连与中转（代理链/NAT）链路、Reality 安全层、多格式订阅与分流模板、
-  流量统计与事件告警
+- 直连与中转（代理链/NAT）链路、未托管外部直链出口、跳位自动编排图与共享编排模板、
+  服务器类型互转、Reality 安全层、多格式订阅与分流模板、流量统计与事件告警
+- 可靠性：Last-Known-Good 自动回滚与发布副作用 outbox、命令超时重发/死信收敛、
+  Agent xray 崩溃守护与损坏文件隔离自愈
+- 实时与性能：登录后经 SSE `/api/events` 接收资源域版本推送，高频只读 API 支持
+  弱 ETag/304 与 gzip，遥测 group-commit 批量落库，订阅共享目录快照与内容寻址缓存
+- 运行监控提供集群连接负载指数与 Top 服务器图形化视图；链路页为统一可展开列表
+  （原概览/详情双 tab 已合并），支持搜索筛选、深链定位与刷新恢复
 - 参考 3x-ui / s-ui 的交互模式，不做商业化
 
 ## 架构
@@ -27,7 +34,8 @@
 
 - `src/backend/`：Go，面板 HTTP API + Agent WS 端点 + SQLite
 - `src/agent/`：Go，独立二进制，systemd 托管
-- `src/frontend/`：Vite + React + TypeScript + shadcn/ui（包管理器 bun）
+- `src/frontend/`：Vite + React + TypeScript + shadcn/ui（包管理器 bun）；通过
+  HTTP RPC 访问 Backend，并建立 `GET /api/events` SSE 长连接接收资源域版本变更
 - `src/shared/`：Go module，WS 消息结构体与虚拟配置类型，backend/agent 共用
 
 ## 快速开始
@@ -84,10 +92,10 @@ Docker 模式默认只监听 `127.0.0.1:8080`，需经 Nginx/OpenResty 反向代
 | [RPC API、Requester 与 Agent 通道](docs/rpc-api-design.md) | 面板 API 形态、requester 约定与 agent 动作协议 |
 | [OpenAPI](docs/openapi.yaml) | 面板 HTTP API 契约（前端类型由此生成，路由权威） |
 | [WS 协议 Schema](docs/ws-protocol.schema.json) | Panel ↔ Agent WebSocket 消息结构（部分参考） |
-| [链路 Revision 与流量统计](docs/chain-revisions-traffic-design.md) | 链路编辑、离线 revision 与流量口径 |
+| [链路 Revision 与流量统计](docs/chain-revisions-traffic-design.md) | 链路编辑、离线 revision、LKG 回滚与流量口径 |
 | [链路统计](docs/chain-link-stats-design.md) | 服务器对测速（latency.probe 轮次、有向延迟表）与链路一览统计 |
-| [订阅分流与模板](docs/subscription-routing-design.md) | 订阅模板四级配置、规则缓存与原子发布 |
-| [代理链与 NAT](docs/framework/chain-nat.md) | 入口 → 中转 → 出口链路、NAT 两档与实现契约 |
+| [订阅分流与模板](docs/subscription-routing-design.md) | 订阅模板四级配置、内容寻址缓存与原子发布 |
+| [代理链与 NAT](docs/framework/chain-nat.md) | 入口 → 中转 → 出口链路、NAT 两档、编排图/模板与服务器类型互转 |
 | [服务器测试](docs/server-testing-design.md) | IP 质量/回程/测速/流媒体/连通性测试与三网目录测速的设计契约 |
 | [服务器探针监控](docs/server-probe-monitoring-design.md) | CPU/内存/磁盘/延迟探针与 24 小时历史 |
 | [日志系统](docs/logging-design.md) | 操作日志与请求日志的存储、过滤与容量限制 |

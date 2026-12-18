@@ -50,7 +50,9 @@ Lattix 是控制面，用户流量不经过 Panel。所有代理入口统一建�
 - 修改链级代理协议及完整协议参数；
 - 修改流量倍率。
 
-同一服务器不能在一条链内重复。服务器地址、NAT 端口范围和标签仍在服务器管理中修改。
+同一服务器不能在一条链内重复。服务器地址、NAT 端口范围和标签仍在服务器管理中修改；
+服务器类型或端口段变更后，引用它的链路自动执行 TryExchange 重排，无法自动完成的置
+`exchange_failed`（见[代理链与 NAT](framework/chain-nat.md)）。
 内部 transport 由 planner 自动选择，不开放逐跳手工配置。
 
 ## 差分 Planner
@@ -106,7 +108,7 @@ Panel 的 Agent 在线状态只表示 Agent→Panel 控制通道可达，不代�
 
 ### 状态定义
 
-链路共有 11 个状态：
+链路共有 12 个状态：
 
 | 状态 | 含义 |
 |------|------|
@@ -117,23 +119,25 @@ Panel 的 Agent 在线状态只表示 Agent→Panel 控制通道可达，不代�
 | `failed` | 首次编排失败 |
 | `waiting_for_agent` | 编辑所需的任一 Agent 不可达，编排暂停（revision 同步置 waiting_for_agent） |
 | `active_unconfirmed` | 管理员强制发布了未确认配置 |
-| `active_failed` | 已发布链的部署失败：强制发布后的任务失败，或已发布链编辑（applying/waiting_for_agent）期间的失败 |
+| `active_failed` | 已发布链的部署失败：强制发布后的任务失败，或已发布链编辑（applying/waiting_for_agent）期间的失败；随后触发 LKG 自动回滚 |
 | `cleanup_pending` | 新 revision 已生效，旧配置仍在清理（仅由「目标在线、命令可投递且未终结」的清理任务维持；运行时不健康优先表现为 `degraded`，不掩盖降级） |
+| `exchange_failed` | 服务器类型/端口段转换后该链路无法自动 TryExchange；保留拓扑与历史 published revision 供管理员修复，退出订阅与探测（见[代理链与 NAT](framework/chain-nat.md)） |
 | `invalid` | 引用的服务器已被删除 |
 | `deleted` | 链路已软删除（终态） |
 
 ### 转换表
 
 ```text
-pending            → applying | invalid | deleted
-applying           → active | active_unconfirmed（强制发布）| failed | active_failed（已发布链编辑失败）| waiting_for_agent（编辑所需 Agent 离线）| invalid | deleted
-active             → degraded | active_failed | cleanup_pending | applying（编辑）| invalid | deleted
-degraded           → active | active_failed | applying（编辑）| invalid | deleted
-failed             → applying（重试）| active_unconfirmed（强制发布失败编辑）| invalid | deleted
-active_unconfirmed → active（agent 确认）| applying（重试）| failed | active_failed（强制发布后任务失败）| invalid | deleted
-active_failed      → applying（重试）| active（重新评估恢复）| active_unconfirmed（强制发布）| invalid | deleted
-waiting_for_agent  → applying（Agent 上线恢复编排）| active_unconfirmed（强制发布）| failed | active_failed（等待期间在途命令失败回执）| invalid | deleted
-cleanup_pending    → active（清理完成或无阻塞清理任务）| degraded（运行时不健康优先可见）| applying（编辑）| deleted | invalid
+pending            → applying | exchange_failed | invalid | deleted
+applying           → active | active_unconfirmed（强制发布）| failed | active_failed（已发布链编辑失败）| waiting_for_agent（编辑所需 Agent 离线）| exchange_failed | invalid | deleted
+active             → degraded | active_failed | cleanup_pending | applying（编辑）| exchange_failed | invalid | deleted
+degraded           → active | active_failed | applying（编辑）| exchange_failed | invalid | deleted
+failed             → applying（重试）| active_unconfirmed（强制发布失败编辑）| exchange_failed | invalid | deleted
+active_unconfirmed → active（agent 确认）| applying（重试）| failed | active_failed（强制发布后任务失败）| exchange_failed | invalid | deleted
+active_failed      → applying（重试）| active（重新评估恢复）| active_unconfirmed（强制发布）| exchange_failed | invalid | deleted
+waiting_for_agent  → applying（Agent 上线恢复编排）| active_unconfirmed（强制发布）| failed | active_failed（等待期间在途命令失败回执）| exchange_failed | invalid | deleted
+cleanup_pending    → active（清理完成或无阻塞清理任务）| degraded（运行时不健康优先可见）| applying（编辑）| exchange_failed | deleted | invalid
+exchange_failed    → applying（管理员编辑修复链路）| invalid（服务器删除）| deleted（管理员删除链路）
 invalid            → applying（替换缺失 hop 重新发布）| deleted
 deleted            →（终态，无出边）
 ```
@@ -152,6 +156,7 @@ CAS 形式再次断言，并发修改返回 `ErrChainStatusChanged`（TOCTOU 防
 | 编排推进 | advanceChain / handleChainHopResult | Transition（applying→active/failed 等） |
 | 管理员操作 | RetryChain / 删链 | Transition（failed→applying / *→deleted） |
 | 服务器删除 | panel.handleDeleteServer | InvalidateForServerDeletion（事务级联 → invalid） |
+| 服务器类型/端口段变更 | panel.handleUpdateServer → TryExchange | 重排受影响链；无法自动完成时 MarkExchangeFailed（→ exchange_failed） |
 | 周期自愈 | 60s ticker → ReconcileStaleEndpoints / ReconcileChainCleanups / ReconcileAgentVersions | 间接触发 Evaluate；清理任务补入队、悬空命令重新入队、终态结果补写、超时命令重发、已删服务器任务废弃；版本门控补偿升级 |
 
 ### 条件评估（Evaluate）
@@ -173,6 +178,39 @@ Evaluate 对 `active`、`degraded` 与 `cleanup_pending` 状态的链生效，�
 | 连接自愈 | OnAgentConnect → reconcile 该服务器全部未 active 端点 + 恢复编排 | 死信命令、Agent 重启、编排停滞 |
 | 周期兜底 | 60s ReconcileStaleEndpoints 遍历所有在线服务器 | 上述两层未覆盖的边缘情况 |
 | 清理任务自愈 | 启动 ResumeChains / Agent 重连 / 60s ticker → ReconcileChainCleanups（+ ReconcileAgentVersions 补偿升级） | 旧 revision 清理命令丢失/回执丢失/版本门控、目标服务器删除或离线、cleanup_pending 残留与降级不可见 |
+
+### `exchange_failed` 语义
+
+`TryExchange` 判定无法自动修复时（托管↔外部直链互转、失去入站能力却担任入口/中转/单跳、链路正在并发部署、端口/端点约束失败等）
+不阻断服务器保存，而是把引用链路转入 `exchange_failed` 并记录原因：退出订阅目录与服务器对延迟探测，`Evaluate` 跳过该状态；
+同时废弃在途 `commands`、`chain_revision_tasks` 与 `desired_revision_id`，但保留 `chain_hops` 与历史 `published_revision_id`，
+使链路详情可读、管理员可编辑修复（`exchange_failed → applying`）或删除。详见[代理链与 NAT](framework/chain-nat.md)。
+
+### 已发布链失败回滚（Last-Known-Good）
+
+已发布链（`published_revision_id != 0`）编辑/升级在部分 piece 已成功下发后失败时，除将链置 `active_failed` 外还自动执行幂等 LKG 回滚：
+
+- 识别新 revision 已确认（acked task/command）的 piece：不属于旧 published revision 的脏 piece 入队 `remove_*` 并复位 apply 任务；
+  与旧 revision 重叠但被覆盖的 piece 用旧 revision 的已确认载荷重新下发恢复（旧快照重建兜底，兼容旧命令已过保留期）；
+- 共享入口 staged 路由回滚到旧端点（排除带 rollback 的失败 revision），清理失败 revision 新增入口/hy2 端点并恢复旧 `ServiceEndpointID`；
+- 复位受影响节点/跳的 realized 状态，使 `RetryChain` 幂等重新编排；订阅始终停留在旧 `published_revision_id`，不触发新 revision 发布；
+- 回滚状态持久化在失败 revision 快照 `Rollback` 与 `chain_revision_rollbacks` 表，写操作日志并发出 `chain_rollback` 告警（失败发
+  `chain_rollback_failed`）；启动 `ResumeChains` 与周期对账会补做崩溃窗口内未落地的回滚/补偿任务；
+- `failChain`、回滚、`RetryChain`、强制发布、编辑与删除通过 `rollbackMu` 串行化；入队补偿命令后的 Flush/reconcile 在释放锁后执行，
+  避免持锁触发 `failChain` 自死锁；回滚完成后重试幂等。强制发布仍是不可自动回滚的单向操作。
+
+### 发布 outbox 与命令恢复
+
+- **发布 outbox**：store 在同一发布写事务内写入后续副作用（`publish_outbox`：`chain_published`、`endpoint_published`、
+  `node_published`、`endpoint_reconcile`、`cleanup_published`）。正常路径同步执行成功后标记完成；进程崩溃或同步失败留下的 pending 条目
+  由启动拉起的有界 worker（每批 32 条、最多 4 批、5s 轮询、2s 起指数退避至 5 分钟、最多 10 次）幂等消费；等待在途端点 apply 的条目
+  只顺延 `available_at` 不消耗重试次数。优雅关停时等待 worker 退出。
+- **命令超时与死信**：普通命令 `sent` 超过 2 分钟无回执复位 `queued` 并复用 `request_id` 重发；长耗时命令（`xray.upgrade`、
+  `agent.upgrade`、`server-test.run`、`xray.rebuild`）使用独立阈值，且同服务器存在在途长命令时其他命令有效超时同步上调。重发计入
+  `attempts`，达到 10 次进入 `failed` 死信并驱动节点/链/端点状态机收敛。启动与 60s 周期自愈扫描长期 `sent` 命令；回执落库的
+  SQLite BUSY 采用有界退避重试，重试耗尽保留 `sent` 交由超时恢复。
+- **投递窗口**：每服务器最多 32 条在途命令，回执按 `request_id` 释放槽位；发送队列背压返回可重试错误并延后本轮投递，陈旧槽位
+  按命令类型超时回收并触发重发/死信收敛，不再因瞬态背压断开 Agent 连接。
 
 ### 共享端点状态机（endpointFSM）
 
@@ -351,7 +389,9 @@ Panel 更新后向所有在线 Agent 下发同步到相同版本的更新命令�
 
 - Planner：增删、替换、重排、协议变化、正向/反向变化、完整重建回退；
 - 状态机：正常编辑、离线等待、重启续跑、强制发布、迟到回执、失败、cleanup、服务器删除、
-  非法转换拒绝、Agent 重连恢复编排、端点自愈三层保障、degraded↔active 往返；
+  非法转换拒绝、Agent 重连恢复编排、端点自愈三层保障、degraded↔active 往返、exchange_failed 进出；
+- 可靠性：LKG 自动回滚（脏 piece/重叠 piece/共享端点/订阅不切换）、发布 outbox 崩溃补做、sent 超时重发与死信、
+  在途窗口满/陈旧槽位回收与背压续投；
 - Agent：revision piece 共存、幂等、入口最后切换、清理与 Xray 回滚；
 - 流量：绝对值去重、丢帧补差、实例切换、倍率分段、跨日/月、时区和 reset；
 - API/前端：预览、提交、强制发布、重试、删除、流量查询、类型检查和生产构建；

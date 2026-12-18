@@ -77,6 +77,7 @@ XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/panel.sh          # 当前 Panel �
 bash scripts/e2e/control-channel.sh                             # Agent 控制通道：凭证换发、离线命令滞留补发、apply_result 回写
 XRAY_BIN=/usr/local/bin/xray bash scripts/dev/poc-reverse.sh    # xray reverse bridge/portal 可行性 PoC（§21）
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/chains.sh         # 代理链 + NAT：建链/真实流量/降级自愈/重试/拆链
+EXTERNAL_EXIT_SKIP_EXTERNAL=1 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/external-exit.sh  # 外部直链出口：建档/建链/socks 出站/流量/拒绝 Agent 动作（离线路由可跳过外网断言）
 bash scripts/e2e/install-panel.sh                               # 面板一键安装 + latx 管理程序（本地假 release，无外网）
 bash scripts/e2e/install-entry.sh                               # 根安装入口参数/版本转发（无外网）
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/install-agent.sh  # Agent 引导安装 + latx-ag（本地假 release，LATX_DEV=1）
@@ -93,24 +94,31 @@ Agent 常用参数：`-panel`（固定面板 WS 地址）、`-token`（bootstrap
 
 ## CI/CD 与版本发布
 
-- **CI**：PR 与 main push 触发 `.github/workflows/ci.yml`——前端
-  `bun run format:check` / `test` / `lint` / `build` 与 `bun audit`；Go 侧
+- **CI**：PR 与 main push 触发 `.github/workflows/ci.yml`——前端使用 Bun 1.3.14，执行
+  `bun install --frozen-lockfile`、`bun run format:check` / `test` / `lint` / `build` 与
+  `bun audit`（当前忽略无修复版本的 picomatch 构建期通告）；Go 侧使用 Go 1.26.12，执行
   `go test`（含 `-race`）、`go vet`、`govulncheck`，并对 `install.sh` 与
   `scripts/` 全部 shell 脚本做 `bash -n` 语法检查。
-- **发版**：push `v*` tag 触发 `.github/workflows/release.yml`——先过两段式
-  发布闸门：校验 tag 指向 `main` 上的提交，再等待该提交的 main CI 变绿
+- **发版**：版本 tag 指向的提交必须已有 main CI 绿灯。日常发版 bump patch；显式 milestone
+  发布 bump minor 并归零 patch（如 v0.1.69 → v0.2.0），发布前复核 README/docs 并按需整理
+  CHANGELOG，暂存区与工作树须干净。push `v*` tag 触发 `.github/workflows/release.yml`——
+  先过两段式发布闸门：校验 tag 指向 `main` 上的提交，再等待该提交的 main CI 变绿
   （至多 15 分钟；CI 结论非成功即快速失败，超时同样拒绝发布）。随后构建前后端并
-  注入版本（前端嵌入单个 Go 面板二进制）、打包 amd64/arm64 的 panel 与 agent
-  tarball、生成 `checksums.txt`，并以 matrix 执行 `scripts/e2e/` 中可在 CI
-  环境运行的 e2e 回归（`telemetry.sh`、`vlessenc.sh` 依赖真实外网数据通路不进
-  CI；`groups.sh`、`alerts.sh` 的外部夹具起在 loopback，matrix 条目注入
-  `LATX_ALLOW_PRIVATE_OUTBOUND=1` 测试钩子放行 SSRF 私网拨号；`chains.sh` 的
-  真实流量断言打外网，CI 注入 `skip_external=1` 跳过该断言、其余断言全量保留；
-  失败自动重试至多 3 次、间隔 20 秒，连续失败仍判失败；xray 统一用
+  注入版本（前端嵌入单个 Go 面板二进制，build job 还会运行 `scripts/e2e/install-entry.sh`
+  与 Go 单测）、打包 amd64/arm64 的 panel 与 agent tarball、生成 `checksums.txt`，并以
+  matrix 执行 `scripts/e2e/` 中可在 CI 环境运行的 e2e 回归（当前 18 个脚本：panel、
+  install-panel、install-agent、control-channel、xray、tls、settings、usernodes、links、
+  alerts、event-log、reconcile、upgrade、agent-migrate、panel-update、protocols、chains、groups；
+  `telemetry.sh`、`vlessenc.sh` 依赖真实外网数据通路不进 CI；`external-exit.sh` 当前未纳入
+  matrix，可在本地以 `EXTERNAL_EXIT_SKIP_EXTERNAL=1` 离线运行；`groups.sh`、`alerts.sh` 的
+  外部夹具起在 loopback，matrix 条目注入 `LATX_ALLOW_PRIVATE_OUTBOUND=1` 测试钩子放行
+  SSRF 私网拨号；`chains.sh` 的真实流量断言打外网，CI 注入 `skip_external=1` 跳过该断言、
+  其余断言全量保留；失败自动重试至多 3 次、间隔 20 秒，连续失败仍判失败；xray 统一用
   `XRAY_E2E_VERSION` 钉版基线）。通过后先发布 GitHub Release，再发布
-  `ghcr.io/beanya/lattix:<version>` 与 `latest` 多架构镜像（image job 依赖
-  release 完成）。Release 另附带仓库原样的 `install-panel.sh` / `install-agent.sh` /
-  `latx.sh` / `latx-ag.sh`，其 sha256 一并纳入 `checksums.txt`，供根安装器
+  `ghcr.io/beanya/lattix:<version>` 与 `latest` 多架构镜像（image job 依赖 release 完成）。
+  发布验收以该 tag 的 release run 中 build、全部 e2e、release、image 全部成功且 GitHub
+  Release 为正式发布（非 draft）为准。Release 另附带仓库原样的 `install-panel.sh` /
+  `install-agent.sh` / `latx.sh` / `latx-ag.sh`，其 sha256 一并纳入 `checksums.txt`，供根安装器
   校验子安装脚本。Release notes 依次取自 `docs/CHANGELOG.md` 的对应版本段、
   `[Unreleased]` 段（皆空回退自动生成），`scripts/dev/changelog-cut.sh vX.Y.Z`
   发布前后执行均可：日常变更累计在 `[Unreleased]`，固化后归入对应版本段。

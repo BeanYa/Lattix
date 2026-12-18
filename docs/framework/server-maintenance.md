@@ -26,6 +26,11 @@
 
 下载基址可用 `-xray-release-base` 指向镜像/代理（官方 GitHub 不可达的被控机场景）。
 
+**xray 运行守护**：Agent 侧的 xray guardian 在受管 xray 预期运行期间周期探测进程状态，确认非计划退出后使 HotClient 失效并按
+1s → 2s → 5s → 15s → 30s 退避重启（稳定运行 30s 后重置退避）；计划内 stop/restart/upgrade/uninstall 会暂停/关闭守护，systemd
+`activating`/自动重启与探测超时不会被误判为崩溃。`xray.upgrade`/`agent.upgrade` 结果按 `request_id` 持久化，重连后重放回执；
+升级或重放期间保留存活 xray 并在跨世代进程身份校验通过后继续使用。详见[控制通道](control-channel.md)。
+
 ## 事件告警
 
 单人运维的离线通知（设置页"告警"区块，Webhook URL / Telegram token+chat id 三项全空 = 关闭）。
@@ -34,8 +39,9 @@
 
 | 分类 | 覆盖事件 |
 |---|---|
-| `runtime` 运行警告 | `server_offline`、`config_drift`、`node_failed`、`chain_degraded`（未知事件默认归此类） |
+| `runtime` 运行警告 | `server_offline`、`config_drift`、`node_failed`、`chain_degraded`、`chain_auto_failover`、`chain_failover_exhausted`（未登记事件默认归此类，例如 `chain_orchestration_failed`、`chain_rollback`/`chain_rollback_failed`） |
 | `expiry` 到期预警 | `billing_due_soon`（续费日 7 天内，每日提醒直至到期或续费）、`billing_due_today`（续费日为今天）、`billing_expired`（续费日已过且服务器离线，标记已过期） |
+| `ban` Ban 告警 | `server_ban_suspected`、`server_banned`、`server_ban_recovered` |
 
 **触发事件**（仅状态跃迁，不周期重发）：
 
@@ -44,7 +50,9 @@
   `LATTIX_OFFLINE_DEBOUNCE` 可覆盖）仍离线才触发，窗口内重连则静默）；
 - `config_drift`：dispatcher 收到 `config.drift` true；
 - `node_failed`：RPC response 失败或命令死信导致节点置 failed；
-- `chain_degraded`：链任一跳 server 离线导致 active→degraded（见[代理链与 NAT](chain-nat.md)）。
+- `chain_degraded`：链任一跳 server 离线导致 active→degraded（见[代理链与 NAT](chain-nat.md)）；
+- `chain_auto_failover` / `chain_failover_exhausted`：跳位自动编排发生故障切换/回切，或触发器命中但无可用健康目标时发出；
+- `chain_orchestration_failed` / `chain_rollback`：自动编排进入 failed 暂停、或已发布链失败后 LKG 自动回滚时发出（未登记事件按运行警告分类）。
 
 **Ban 观察状态机**（v0.1.26 起，`server.ban-watch` 任务，与三网目录测速同频——
 `chain-latency.probe` 轮次，默认 5 分钟）：
@@ -61,7 +69,7 @@
 - **非直连豁免**：`NonDirect`（大陆不可直连）属性的服务器三网丢包属预期，跳过评估并
   清除既有观察状态（含 suspected/banned 徽标与推送）。
 - **链路页联动**：入口（第一跳）服务器处于 `banned` 且未标记非直连的链路，链路页
-  （详情卡与概览行）打「Banned」标（hover 详情带测速省市地域，市级目标显示市）；
+  （统一列表行与展开详情）打「Banned」标（hover 详情带测速省市地域，市级目标显示市）；
   用户订阅页链路状态同步带标（随 5 分钟状态缓存刷新）；恢复后随状态自动消失
   （见[代理链与 NAT](chain-nat.md)）。
 

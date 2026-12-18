@@ -64,7 +64,7 @@ fake-ip-filter，默认/DoH nameserver；节点域名经 `proxy-server-nameserve
 GET /sub/{token}/rules/{source_sha256}/{mihomo|singbox|quanx}/{rule_name}
 ```
 
-规则地址同时受订阅 token 保护，并按源内容 SHA-256 固定版本。响应包含 ETag、Last-Modified 和 `X-Lattix-Subscription-Revision`。
+规则地址同时受订阅 token 保护，并按源内容 SHA-256 固定版本。响应包含 ETag、Last-Modified 和 `X-Lattix-Subscription-Revision`，支持 `If-None-Match` → 304 与 gzip（弱 ETag）。
 
 订阅页模板配置（仅凭 token 鉴权）：
 
@@ -125,6 +125,8 @@ POST 只写用户级槽位：面板侧各级配置不受影响；错误返回 `{
 地区分组设置的数据库列由 schema v22 在启动时自动迁移，已有 v21 数据库也会补列，无需手工迁移。用户页区分“尚未生成”“生成中”和“订阅异常”，异常可展开查看具体原因；状态读取失败同样返回明确错误，不再以空状态掩盖。
 
 每个 snapshot 同时保存 `clash`、`singbox`、`quanx`、`quanx-config`、`links` 和引用的客户端原生规则制品。任何文件生成或数据库写入失败时，事务回滚，published 指针仍指向上一 revision。停用或到期用户会发布节点为空的新 snapshot。
+
+发布批次共享一次加载的只读目录快照（`catalogEpoch` 失效），快照文件与规则文件在新版以内容寻址 blob 存储（`subscription_content_blobs`，按 SHA-256 去重；旧内联行保持可读），每个用户保留最近两条快照并在事务内回收无引用 blob；规则制品按 `(source_sha256, render_version, format)` 缓存（内存 LRU + 数据库 + singleflight）。后台重生成使用有界 4-worker 队列和按用户分桶发布锁，内容未变的用户按 `source_sha256` 跳过（有待处理/强制任务除外）。读取路径对已发布文件使用带 generation 的有界 LRU，支持 ETag/304 与 gzip。完整契约见[框架设计·订阅](framework/subscription.md#生成规模缓存与按需预览)。
 
 ## 4. 模板来源与刷新
 
@@ -196,7 +198,7 @@ Quantumult X 原生模板必须包含 `__LATTIX_SERVERS__`，发布时替换为 
 
 原生模板作者可手写上述占位符控制注入位置（例如让外部订阅节点排在面板节点之前）；未写时按默认规则注入，行为与此前一致。空来源（无面板节点/无外部订阅）的占位符条目在解压时删除，不产出空分组。交付内容不允许残留占位符，残留即发布失败。
 
-每个 snapshot 除正式文件外另存 `<format>-pre` 中间态文件（同 snapshot 级联清理，公共订阅端点不可达），面板用户订阅预览对话框可切换「正式交付 / 预编译中间态」查看（`GET /api/user/subscription-preview` 加 `stage=pre`）。
+预编译中间态不再随每次发布落盘：新版按需由共享目录快照与规则缓存实时渲染（历史快照中的 `<format>-pre` 行仍优先返回），复用快照保存的 `base_url` 并保持原 revision、生成时间与 warnings；面板用户订阅预览对话框可切换「正式交付 / 预编译中间态」查看（`GET /api/user/subscription-preview` 加 `stage=pre`），订阅端点 `?format=<base>-pre` 调试路径共用同一渲染器，ETag/304 语义与正式文件一致。
 
 ## 7. ACL4SSR 支持范围
 

@@ -78,7 +78,8 @@ curl -fsSL https://raw.githubusercontent.com/BeanYa/Lattix/main/install.sh |
   amd64/arm64）；`latx uninstall [--purge-db]` 卸载（默认保留数据库并提示路径）。
 - Docker 面板：页面"设置 → 面板维护"更新并重启；页面更新不拉取 GHCR 镜像，
   强制重建容器会恢复 `.env` 所钉版本，详见
-  [已知问题与部署边界](KNOWN_ISSUES.md)。
+  [已知问题与部署边界](KNOWN_ISSUES.md)。Compose 模板为容器设置
+  `stop_grace_period: 20s`，避免默认 10s 后 SIGKILL 截断优雅停机期间的队列冲刷与清理。
 - Agent：面板服务器页"升级 agent"下发原子自替换；也可在节点上执行
   `latx-ag update [version]`。`latx-ag uninstall [--purge-xray] [--yes]` 卸载
   （默认保留 xray 与节点运行；`--purge-xray` 连同 xray 删除）。面板自升级、
@@ -169,6 +170,27 @@ location /api/agent/ws {
     proxy_buffering off;
 }
 ```
+
+登录后前端还会建立 `GET /api/events` 的 SSE 长连接（资源域版本推送），反代同样需要
+关闭缓冲并放宽读超时；源站已返回 `X-Accel-Buffering: no`，Nginx 仍建议显式配置：
+
+```nginx
+location /api/events {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 1h;
+}
+```
+
+未正确配置时 SSE 会被缓冲或周期性切断，前端会自动回退到普通轮询间隔（功能仍可用，但失去
+实时推送与降频效果）。
 
 面板 TLS 三选一：自带证书 / 内置 ACME 自动证书（Let's Encrypt，TLS-ALPN-01，
 需 443 公网可达）/ 反代终止 TLS。另有域名路径模式（`tls_mode=path`）：面板按

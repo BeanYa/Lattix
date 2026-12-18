@@ -5,14 +5,15 @@
 产品概念统一为**链路**：
 直连是长度 1 的链路，中转是 `入口 → [中转...] → 出口 → Internet`，客户端仅见入口。
 
-**链路页**是唯一的产品入口，不保留 `/nodes` 页面或重定向（概览/详情双 tab，概览为默认）。创建时先选择：
+**链路页**是唯一的产品入口，不保留 `/nodes` 页面（`/network/nodes/:id` 深链由链路页定位到所属链路）。
+原「概览 / 详情」双 tab 已合并为**统一可展开列表**：每行展示名称、类型、状态、主/备跳、段延迟、今日负载与常用操作（重试、流量历史、编辑、重置流量、分享、删除），点击展开逐跳卡片、编排备份堆叠（保留全部备选候选）、容灾切换记录与任务队列；支持搜索、状态筛选、批量展开/收起，深链自动展开并定位对应行，仅浏览器刷新时在会话级恢复展开状态与滚动位置。创建时先选择：
 
 - **直连**：一台服务器即完整链路，拓扑卡片只显示 `直连 <服务器>:<端口>`，不标入口/出口。
 - **中转**：显示 `入口 → 中转（0-2 台）→ 出口`；原 role `middle` 的用户文案统一为“中转”。
 - 两类链路混排为同一种卡片，顶部统一显示名称、类型、整体状态、创建时间与业务流量；
   中转内部出口业务 node 不作为直连重复展示。状态文案统一为部署中/正常/异常/降级。
 - **Banned tag**（§告警分类 Ban告警）：入口（第一跳）服务器被 Ban 巡检判定（`banned`）
-  且为可直连服务器时，详情卡与概览行对对应链路打红色「Banned」tag（hover 详情随
+  且为可直连服务器时，链路行与展开详情对对应链路打红色「Banned」tag（hover 详情随
   三网测速目标省市设置显示地域：市级目标显示市，否则省，见 §三网测速）；用户订阅页链路状态
   （`/api/sub/{token}/status` 的 `entry_banned` + `unreachable_region`）同步打标；
   服务器恢复（`recovering`/`normal`）后标记自动消失。判定逻辑见[服务器维护](server-maintenance.md)。
@@ -68,8 +69,22 @@
   非 1:1 时 `realized_config` 区分 `listen_port` / `public_port`，订阅取 `public_port`。
 - NAT 类型 `servers.address` **强制必填**（共享 IP 由 IDC 提供），禁用 RemoteAddr 自动学习
   （多出口/负载均衡 NAT 会学错地址，导致订阅静默失效）。
-- 端口段建后可改（`POST /api/server/update`）：缩小区间时校验存量节点/链跳/共享端点不越界，越界拒绝；
-  机器类型建后不互转。
+- 端口段与服务器类型建后可改（`POST /api/server/update`）：支持独立 IP / NAT / 外部直链互转与端口段增删改，
+  不再以「越界拒绝」阻断保存，而是保存后对引用该服务器的链路执行 `TryExchange`（见下节）。
+
+**服务器类型互转与链路 TryExchange**：
+
+- 类型矩阵：独立 IP（`kind=managed, machine_type=direct`）、NAT（`managed, nat`，端口段可空=仅出口档）、
+  外部直链（`external, nat, allowed_ports=""`）。互转保留服务器 ID、节点/链路/账单/流量计划与公共资料。
+- 托管 ↔ 外部直链：转为托管时清空外部字段、轮换凭证并生成一次性 bootstrap token 与安装命令；
+  转为外部直链时写入外部规格、吊销旧凭证/断开 WS、废弃未终结命令（不向 Host 发送 uninstall）。
+  外部直链被引用时修改规格仍返回 409。
+- 引用链路的 `TryExchange`：按新端口段/入站能力重规划受影响链（重新分配越界监听端口、重推导 direct/encrypted/reverse/hy2 传输、
+  按需重建/清理共享端点、非 1:1 映射公网端口变化时重发上游 forward/bridge 并重建订阅）；所需 Agent 全部在线则立即编排，
+  否则进入 `waiting_for_agent`。同时协调引用该服务器的编排图节点（地址/端口按新约束复位，不再兼容的图被清除并记录错误）。
+- 无法自动转换的链路（托管与外部直链互转、失去入站能力却担任入口/中转/单跳、并发部署中或端口/端点约束失败）不阻断服务器保存，
+  而是置链状态 `exchange_failed`（「转换失败」）并写明原因：立即退出订阅与延迟探测、跳过 `Evaluate`，但保留 `chain_hops`
+  与历史 published revision，管理员可编辑链路修复或删除。
 
 **存储**：
 
@@ -91,7 +106,45 @@
   未确认 revision。已发布 active 链任一 hop 离线时由链路状态机（chainFSM）
   推导为 `degraded`，但不退出订阅；服务器删除经 FSM 校验后使引用链路 `invalid` 并退出订阅。
   状态重算由 Agent 连接状态跃迁、端点 ack、周期自愈三层触发；Panel 重启时 ResumeChains 全量
-  恢复，运行时 Agent 重连由 ResumeChainsByServer 即时恢复。详见链路设计文档。
+  恢复，运行时 Agent 重连由 ResumeChainsByServer 即时恢复。已发布链编辑/升级失败时自动回滚到
+  Last-Known-Good（LKG），发布副作用经持久化 outbox 保证最终执行；详见[链路设计文档](../chain-revisions-traffic-design.md)。
+
+**跳位自动编排图与共享模板**：
+
+- **图模型**：每个跳位可保存一张以「原服务器（根）」为起点的编排图（schema v34+）；节点为 server 或 trigger，
+  边只能 server→trigger 或 trigger→server，唯一允许的环是经触发器回到根（回切）。同一服务器在一个图中只出现一次，
+  普通触发器「所属服务器 + subject + action」唯一；非根服务器可被多个触发器指向。保存整图替换，校验 DAG/环/度数/
+  唯一性/优先级上限/当前运行服务器在图中/角色与地址端口合法，链路有在途修订时拒绝保存，并把当前运行节点的地址/端口
+  同步回链路工作拓扑；链路编辑按序列对齐保留根未变的图。空图表示删除该跳编排。
+- **触发器**（schema v42 替代旧的上一跳/下一跳超时触发器，迁移会清理存量图与模板中的旧触发器和孤儿节点）：
+
+  | 主体 / 动作 | 判定 | 配置 |
+  |---|---|---|
+  | 本机 `ban_suspected` | 当前服务器 Ban 观察状态为 `suspected` 或 `banned`（三网连续 5 轮全丢包起） | 无 |
+  | 本机 `ban_banned` | 当前服务器状态为 `banned`（连续 10 轮） | 无 |
+  | 本机 `agent_offline` | 当前托管服务器 Agent 离线持续时间 ≥ 阈值 | `timeout_value/unit`，默认 5 分钟，10 秒～24 小时；离线起点跨重启持久跟踪 |
+  | 本机 `traffic_load` | 当前服务器按流量计划口径的当期用量达到阈值 | `threshold_value/unit`，`percent` 默认 80%（(0,100]，需已设置 `quota_bytes`）或 `GB`/`TB` 正数；未配置流量计划的服务器不命中 |
+  | 全局 `recovered`（原节点恢复） | 当前运行 ≠ 根且根节点健康（在线、未封禁、配额未耗尽、与邻跳可达） | 每图最多一个，无来源服务器，只能连到根 |
+
+  Ban 触发器跳过非直连服务器与外部节点；`agent_offline`/`traffic_load`/Ban 触发器均只挂在托管服务器上。
+  优先级 `1..9999` 显式值小的优先（全部显式优先于自动）；`priority=0` 自动按类型序
+  `recovered > ban_suspected > ban_banned > agent_offline > traffic_load`，再按添加顺序（ordinal）。
+  「原节点恢复」在 UI 添加时默认显式 priority=1。
+- **执行与防抖**：仅为含编排图的链创建独立 worker（无图链不占 worker），状态 `idle/evaluating/deploying/failed/paused/stopped`，
+  同一链同一时刻最多一个在途切换；扫描按跳序 A→B→C，前跳修订发布完成后再评估后跳。切换复用差分 planner 的
+  Make-Before-Break 修订（审计事件、`chain_auto_failover` 告警），每跳 `cooldown_sec`（默认 300s）从 `last_switch_at` 起算。
+  目标须健康且可用（在线/未封禁/配额未耗尽/邻跳可达/角色地址端口合法/未被其他跳使用）；目标（含回切的根）自身若配有
+  `traffic_load` 触发器且已超阈值，视为不可用，避免切走→回切→再切走的乒乓。命中但无可用目标发
+  `chain_failover_exhausted` 告警。后跳在新拓扑下失配、跨跳复用或当前服务器不在图中时进入 `failed`：不回滚、不清图，
+  写 `orchestration_error` 并发出 `chain_orchestration_failed`；管理员保存该跳编排或编辑链路后恢复。删除链/删最后一跳
+  编排停止并回收 worker，替换图前取消已停止 worker。
+- **共享编排模板**（schema v36）：链路页下方维护命名模板（根 + 服务器/触发器画布），链路向导可将模板应用到跳位并
+  保留实例参数覆盖（`address` 显式空值、`listen_port=0` 都是有效覆盖，缺省表示继承）；共享模板更新按修订同步到已物化
+  运行图并复用修订部署流程，同步期间普通链路编辑返回可操作 `CONFLICT`。保存/删除已有模板须携带编辑基线 `revision`
+  与预览返回的 `preview_proof`（绑定身份、修订、完整图、操作与受影响跳位集合的确定性校验和），影响变化时返回 `CONFLICT`
+  要求重新预览并确认；删除模板只分离已物化图，不因链路部署中或源图无效而阻断。模板变更影响当前生效节点的地址/端口时
+  才触发重新部署，仅候选或触发动作变化不进行无关部署。API 见 `docs/openapi.yaml` 的 orchestration-template 四端点与
+  `chain/hop-orchestration/save`、`chain/switch-hop`。
 
 **agent 侧**：
 
@@ -174,7 +227,7 @@ CREATE TABLE chain_hops (id INTEGER PRIMARY KEY AUTOINCREMENT,
   portal_port INTEGER NOT NULL DEFAULT 0, portal_public_key TEXT NOT NULL DEFAULT '',
   portal_server_name TEXT NOT NULL DEFAULT '',  -- portal 回执的 Reality SNI（bridge spec 用）
   tunnel_uuid TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
--- 链状态：pending/applying/active/degraded/failed/waiting_for_agent/active_unconfirmed/active_failed/cleanup_pending/invalid/deleted
+-- 链状态：pending/applying/active/degraded/failed/waiting_for_agent/active_unconfirmed/active_failed/cleanup_pending/exchange_failed/invalid/deleted
 -- 跳状态：pending/applying/active/failed
 ```
 
@@ -216,7 +269,8 @@ hub 注销/注册连接时由 FSM Evaluate 重算——链任一跳 server 离�
   做 TCP 握手，并用同一地址 ICMP Ping，链路详情并列展示 Ping 与 TCP 两个延迟来源。
   服务器删除前须先处理引用链路（沿用既有级联失效）。
 - **限制**：SIP003 插件（ss plugin）、自签证书 TLS 外部节点、UDP 协议
-  （hysteria2/tuic/wireguard 等）暂不支持；编辑链路不支持在托管出口与外部出口之间切换。
+  （hysteria2/tuic/wireguard 等）暂不支持；编辑链路不支持在托管出口与外部出口之间切换
+  （服务器可经类型互转改为外部直链/托管，引用链路进入 `exchange_failed` 后由管理员编辑修复或删除）。
 
 **链路编辑器（多路径）**：画布允许分叉、汇合与多个入口节点；点击「下一步」时枚举所有
 「流量入口 → … → Internet」的简单路径，每条路径生成一条普通链路（数据模型不变，逐条

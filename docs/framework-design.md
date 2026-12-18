@@ -46,6 +46,10 @@
 - **重发与死信**：重连时将该服务器 `sent` 未终态的命令重置为 `queued` 重新补发（幂等性由 Agent 各处理器保证）；`attempts` 超过上限（10 次）标记 `failed` 死信，不再重发；`node.apply` 死信时对应节点同步置 `failed` 并记录原因（[控制通道](framework/control-channel.md)）。
 - **回执先于落库**：投递顺序为「先 send 再标记 `sent`」，Agent 回执可能先到而命令仍为 `queued`；存储层接受 `queued`/`sent` 回执落 `acked`/`failed`（终态到终态的迟到/重复回执仍被拒绝），否则命令会永久停留 `sent`、关联 revision 任务永久 `queued`，直到 Agent 重连才补发。
 - **版本门控**：Panel/Agent 版本不一致期间业务命令入队但不投递（见[链路 Revision 与流量统计](chain-revisions-traffic-design.md) §Panel / Agent 版本同步）；此时清理任务不阻塞链状态。`ReconcileAgentVersions` 每 60 秒检查在线且版本不一致的服务器，补投递排队的升级命令、重发超时命令，或按退避间隔补建升级命令。
+- **前端实时更新**：管理 API 走 HTTP RPC + session；登录后建立 `GET /api/events` SSE 长连接，只接收资源域（`servers`/`chains`/`users`/`groups`/`panel`/`stats`）版本快照与变更事件，不承载业务载荷。页面按 topic 接收版本事件后防抖刷新；SSE 断开自动回退原轮询间隔，事件流本身绕过 gzip 并带 25s 心跳。高频只读列表在服务端基于响应 `data` 生成弱 ETag 并支持 `If-None-Match` → 304，前端 Requester 维护有界 ETag 缓存复用 304 数据（[RPC API](rpc-api-design.md)、[前端开发](frontend.md)）。
+- **大帧分片**：Agent 与 Panel 在 WS 握手 HTTP 头 `X-Lattix-Capabilities` 协商 `frame_chunk_v1`。超过 512 KiB 的消息按 256 KiB 分片为 `frame.chunk` 传输帧并校验 SHA-256，单条硬上限 16 MiB（最多 128 片、8 条并发重组、32 MiB 缓冲、30s 组装超时）；未协商的旧对端保持 1 MiB 单帧语义（[控制通道](framework/control-channel.md)）。
+- **发布可靠性**：发布提交与后续副作用经持久化 `publish_outbox` 保证最终执行；已发布链编辑/升级在部分 piece 失败时自动回滚到 Last-Known-Good（LKG），并通过 `chain_rollback` 告警与操作日志留痕（[链路 Revision 与流量统计](chain-revisions-traffic-design.md)）。
+- **遥测与订阅规模**：遥测按字节预算分批发送，Panel 侧 `TelemetryAggregator` 以 200ms 周期或 64 台服务器高水位 group commit 批量落库；订阅发布批次共享只读目录快照，快照文件与规则制品使用内容寻址 blob、规则产物缓存与按需 `-pre` 渲染（[遥测](framework/telemetry.md)、[订阅](framework/subscription.md)）。
 
 ## 3. 仓库结构与技术栈
 
@@ -56,9 +60,12 @@ src/frontend/  # Vite + React + TypeScript + shadcn/ui，包管理器使用 bun
 src/backend/   # Go：面板 HTTP API + Agent WS 端点 + SQLite
                # internal/panel 下另拆五个子包：scheduler（公共周期任务调度）、
                # releases（agent/xray 版本目录）、exchange（汇率目录与成本换算）、
-               # cdn（CDN 节点目录接线）、selfupdate（面板自更新）
+               # cdn（CDN 节点目录接线）、selfupdate（面板自更新）；
+               # internal/dispatch：命令生命周期、链/端点状态机、LKG 回滚、发布 outbox
+               # 与遥测聚合；internal/sub：订阅编译、内容寻址发布与缓存
 src/agent/     # Go：独立二进制，systemd 托管（无 systemd 时用户态守护）；
-               # internal/fileutil 为各组件共用的原子落盘/复制原语
+               # internal/fileutil 为各组件共用的原子落盘/复制原语；
+               # internal/xray 含配置缓存、进程身份校验与崩溃守护
 src/shared/    # Go module：WS 消息结构体、虚拟配置类型，backend/agent 共用
 scripts/
   install-panel.sh   # 面板原生/Docker 安装实现
@@ -81,17 +88,30 @@ install.sh           # 唯一面向用户的统一安装入口
 
 ## 4. 面板页面
 
-页面入口（`src/frontend/src/App.tsx` 与 `components/nav-config.ts`）：登录 / 公开订阅页 /
-控制台（原仪表盘：服务器数、在线数、链路数、正常/降级数、用户数与流量图表）/ 服务器
-（列表 + 卡片视图，创建和编辑时填写别名、Country、Location、机器类型、公网地址、NAT 可用
-端口、Tag 与 xray 版本）/ 链路（概览/详情双 tab，见[代理链与 NAT](framework/chain-nat.md)）/
-链路分组 / 用户 / 可见性管理 / 订阅模板（分流模板管理与分配，见
-[订阅分流与模板](subscription-routing-design.md)）/ 外部订阅（第三方订阅导入、同步与节点
-查看）/ 运行监控（面板/Agent 运行读数 + 直连机周体检汇总）/ 成本统计（已生效成本 + 计算成本两个口径，见
-[后端调度与服务器计费设计](billing-scheduler-design.md)）/ 操作日志 / 请求日志（见
-[日志系统设计](logging-design.md)）/ 设置。
+页面入口（`src/frontend/src/App.tsx` 与 `components/nav-config.ts`）按五个一级域组织，
+旧路由（`/servers`、`/chains`、`/runtime` 等）全部替换重定向到新路径；另有登录页与
+公开订阅页（`/sub/:token`）：
+
+- **控制台** `/board`：原仪表盘，汇总服务器/在线数、链路正常与降级数、用户数、流量图表、
+  事件与近期操作。
+- **网络**：服务器（列表/卡片视图，支持拖拽排序并持久化；创建与编辑可设置别名、
+  Country、Location、机器类型、公网地址、NAT 可用端口、Tag、xray 版本，并支持独立 IP /
+  NAT / 外部直链互转）、链路（概览与详情合并为统一可展开列表：行内展示名称、状态、
+  主/备跳、段延迟、今日负载与常用操作，展开查看逐跳卡片、编排备份、容灾切换记录等；
+  支持搜索、状态筛选、批量展开/收起、深链定位与刷新后会话级恢复；见
+  [代理链与 NAT](framework/chain-nat.md)）、链路分组。`/network/nodes/:id` 深链由链路页
+  定位到所属链路，不再提供独立节点页面。
+- **访问**：用户、可见性管理（原用户分组入口）、订阅模板（分流模板管理与分配，见
+  [订阅分流与模板](subscription-routing-design.md)）、外部订阅（第三方订阅导入、同步与节点查看）。
+- **运行**：运行监控（三个 Tab：Panel 运行、被控统计、服务器体检；被控统计包含流量/配额卡、
+  集群连接负载指数与 Top 服务器图形化视图，见[前端开发](frontend.md)）、成本统计（已生效成本 +
+  计算成本两个口径，见[后端调度与服务器计费设计](billing-scheduler-design.md)）、操作日志、
+  请求日志（见[日志系统设计](logging-design.md)）。
+- **设置**：Agent（接入与版本策略）、运行设置（刷新/时区/订阅默认值）、安全通知（告警渠道）、
+  系统维护（备份、升级与面板维护）。
 
 管理 API 走 HTTP + session（账号密码登录）；Agent 通道走 token（[控制通道](framework/control-channel.md)）。
+前端登录后另经 SSE `GET /api/events` 订阅资源域版本变更，并在高频只读接口上使用 ETag/304；
 产品层合并不新增第三套统一 API：直连使用 `/api/node/*`，中转使用 `/api/chain/*`，前端聚合展示。
 
 **已知问题**：离线城市建议来自 `country-state-city` 本地数据，按需加载后数据块约 8 MB
@@ -101,8 +121,11 @@ Location 允许自由输入作为兜底。后续可按国家拆分数据文件�
 ## 5. 范围与决策记录
 
 MVP 期列出的后续迭代目标均已完成（订阅链接/二维码、TLS、漂移 reconcile、流量统计、
-主机遥测、逐节点分配、全协议向导、xray 升级管理、告警与备份、NAT/中继链路），各契约
-见 framework/ 专题文件。仍然有效的**决策不做**项：
+主机遥测、逐节点分配、全协议向导、xray 升级管理、告警与备份、NAT/中继链路）；
+0.2.0 里程碑进一步补齐未托管外部直链出口与流量归属、跳位自动编排图与共享编排模板、
+服务器类型互转与链路 TryExchange、SSE 实时资源推送与 ETag/304、遥测批量聚合与
+`frame_chunk_v1` 分片、订阅共享目录/内容寻址缓存、运行监控集群连接负载以及链路页
+概览与详情合并，各契约见 framework/ 专题文件。仍然有效的**决策不做**项：
 
 | 项 | 决策 |
 |---|---|
@@ -116,15 +139,15 @@ MVP 期列出的后续迭代目标均已完成（订阅链接/二维码、TLS、
 | 文档 | 内容（原章节） |
 | --- | --- |
 | [数据模型](framework/data-model.md) | SQLite 全库表清单与所属专题索引（§4） |
-| [控制通道](framework/control-channel.md) | WS 协议、节点生命周期与 apply 流水线、虚拟配置参数分工（§5–§7） |
-| [订阅](framework/subscription.md) | 订阅输出、用户生命周期（试用/生效/配额）、客户端下载、外部订阅导入与关联（§9、§9.1） |
+| [控制通道](framework/control-channel.md) | WS 协议、大帧分片、命令窗口/超时与 outbox/LKG 可靠性、节点生命周期与 apply 流水线、虚拟配置参数分工（§5–§7） |
+| [订阅](framework/subscription.md) | 订阅输出、共享目录/内容寻址缓存与按需 `-pre`、用户生命周期（试用/生效/配额）、客户端下载、外部订阅导入与关联（§9、§9.1） |
 | [用户与分组](framework/users-and-groups.md) | 用户链路凭据、订阅可见性、有效停权态与链路分组（§8、§16、§22） |
 | [引导与运维](framework/onboarding-and-ops.md) | 服务器引导流程、面板安装、latx / latx-ag 运维程序（§11、§20） |
 | [安全](framework/security.md) | TLS 四形态、会话与限流、SSRF 防护、完整性校验（§12） |
-| [遥测](framework/telemetry.md) | 遥测上报、主机指标、流量统计口径（§13） |
+| [遥测](framework/telemetry.md) | 遥测分批上报、group-commit 聚合、主机指标、在线连接与流量统计口径（§13） |
 | [全协议向导](framework/protocol-wizard.md) | 协议范围、Reality/VLESS Encryption 决策与已知问题（§15） |
 | [服务器维护](framework/server-maintenance.md) | 配置漂移 reconcile、xray 升级、事件告警三分类与 Ban 观察、备份（§17–§19） |
-| [代理链与 NAT](framework/chain-nat.md) | 链路统一模型、NAT 两档、piece/消息/编排实现契约、链路页语义（§10、§21、§21.1） |
+| [代理链与 NAT](framework/chain-nat.md) | 链路统一模型、NAT 两档、piece/消息/编排实现契约、跳位编排图/触发器/模板、服务器类型互转与链路页语义（§10、§21、§21.1） |
 | [操作进度观察](framework/observe.md) | observe 旁路进度、覆盖操作与限制（§23） |
 
 ### 专题设计文档（docs/）
@@ -134,9 +157,9 @@ MVP 期列出的后续迭代目标均已完成（订阅链接/二维码、TLS、
 | [RPC API、Requester 与 Agent 通道](rpc-api-design.md) | 面板 API 形态、requester 约定与 agent 动作协议 |
 | [OpenAPI](openapi.yaml) | 面板 HTTP API 契约（前端类型由此生成，路由权威） |
 | [WS 协议 Schema](ws-protocol.schema.json) | Panel ↔ Agent WebSocket 消息结构（部分参考，以 Go 序列化为准） |
-| [链路 Revision 与流量统计](chain-revisions-traffic-design.md) | 链路编辑、离线 revision 与流量口径 |
+| [链路 Revision 与流量统计](chain-revisions-traffic-design.md) | 链路编辑、离线 revision、LKG 回滚、发布 outbox 与流量口径 |
 | [链路统计](chain-link-stats-design.md) | 服务器对测速（latency.probe 轮次、有向延迟表）与链路一览统计 |
-| [订阅分流与模板](subscription-routing-design.md) | 订阅模板四级配置、规则缓存与原子发布 |
+| [订阅分流与模板](subscription-routing-design.md) | 订阅模板四级配置、内容寻址缓存与原子发布 |
 | [服务器测试](server-testing-design.md) | IP 质量/回程/测速/流媒体/连通性测试与三网目录测速的设计契约 |
 | [服务器探针监控](server-probe-monitoring-design.md) | CPU/内存/磁盘/延迟探针与 24 小时历史 |
 | [Panel 生命周期与 Agent 连接状态机](panel-lifecycle-state-machine-design.md) | 启动/更新/故障生命周期与 Agent 连接状态转换 |
