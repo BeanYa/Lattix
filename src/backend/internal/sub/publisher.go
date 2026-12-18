@@ -1047,7 +1047,11 @@ func renderLinksPre(items []proxyItem, uuid string) linksPre {
 		if credential == "" {
 			credential = uuid
 		}
-		if link, ok := buildShareLink(item.node, item.rc, credential); ok {
+		identity := item.credentialEmail
+		if identity == "" {
+			identity = credential
+		}
+		if link, ok := buildShareLinkWithIdentity(item.node, item.rc, credential, identity); ok {
 			pre.panelLinks = append(pre.panelLinks, link)
 		}
 	}

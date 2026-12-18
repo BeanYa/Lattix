@@ -153,7 +153,8 @@ type ApplyNodePayload struct {
 	NodeID         int64              `json:"node_id"`
 	Config         VirtualConfig      `json:"config"`
 	UserUUIDs      []string           `json:"user_uuids"`
-	Clients        []ClientCredential `json:"clients,omitempty"` // 设备专属凭据（ID 认证 + email 统计身份）；仅支持该能力的 Agent 接收
+	Clients        []ClientCredential `json:"clients,omitempty"`         // 设备专属凭据（ID 认证 + email 统计身份）；仅支持该能力的 Agent 接收
+	SyncGeneration int64              `json:"sync_generation,omitempty"` // 节点客户端权威代际（防旧同步覆盖新状态）
 	DestCandidates []string           `json:"dest_candidates,omitempty"`
 	PortCandidates []int              `json:"port_candidates,omitempty"`
 }
@@ -169,11 +170,12 @@ type RemoveNodePayload struct {
 // ss method+password / socks+http user+pass）；dokodemo 节点无用户概念，不在其中。
 // Nodes 必填：缺失/为空时 Agent 回执错误（不做全量作用）。
 type AddUserPayload struct {
-	UUID        string                        `json:"uuid"`
-	Nodes       map[string]UserNodeParams     `json:"nodes,omitempty"`
-	Clients     map[string][]ClientCredential `json:"clients,omitempty"`      // 按 node tag 的设备凭据列表（与 UUID 独立；UUID 可为空）
-	Users       map[string][]string           `json:"users,omitempty"`        // 按 node tag 的旧用户 UUID 期望集合（SyncClients 时使用）
-	SyncClients bool                          `json:"sync_clients,omitempty"` // true 时以 Users+Clients 为该节点全部业务客户端期望状态（保留 tunnel:* 技术身份），清掉未列出/已撤销/停用/删除/解除分配的旧用户与设备
+	UUID           string                        `json:"uuid"`
+	Nodes          map[string]UserNodeParams     `json:"nodes,omitempty"`
+	Clients        map[string][]ClientCredential `json:"clients,omitempty"`         // 按 node tag 的设备凭据列表（与 UUID 独立；UUID 可为空）
+	Users          map[string][]string           `json:"users,omitempty"`           // 按 node tag 的旧用户 UUID 期望集合（SyncClients 时使用）
+	SyncClients    bool                          `json:"sync_clients,omitempty"`    // true 时以 Users+Clients 为该节点全部业务客户端期望状态（保留 tunnel:* 技术身份），清掉未列出/已撤销/停用/删除/解除分配的旧用户与设备
+	SyncGeneration int64                         `json:"sync_generation,omitempty"` // 节点客户端权威单调代际（防旧同步覆盖新撤销）
 }
 
 // UserNodeParams 描述一个节点的用户条目构造参数。
@@ -273,6 +275,7 @@ type ApplySharedEndpointPayload struct {
 	Config         VirtualConfig         `json:"config"`
 	Clients        []ClientCredential    `json:"clients"`
 	Routes         []SharedEndpointRoute `json:"routes"`
+	SyncGeneration int64                 `json:"sync_generation,omitempty"` // 共享端点权威快照代际（防旧快照覆盖新撤销）
 	DestCandidates []string              `json:"dest_candidates,omitempty"`
 	PortCandidates []int                 `json:"port_candidates,omitempty"`
 }

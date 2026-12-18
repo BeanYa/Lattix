@@ -262,7 +262,7 @@ func (s *Store) applyTrafficSnapshotTx(ctx context.Context, tx telemetryPrepareT
 			needAccess = true
 		case strings.HasPrefix(counter.User, "group:"):
 			needGroup = true
-		case strings.HasPrefix(counter.User, shared.DeviceIdentityPrefix):
+		case shared.IsDeviceIdentity(counter.User):
 			if identity, ok := shared.ParseDeviceIdentity(counter.User); ok && !seenDeviceID[identity.PublicID] {
 				seenDeviceID[identity.PublicID] = true
 				devicePublicIDs = append(devicePublicIDs, identity.PublicID)
@@ -423,7 +423,7 @@ func (s *Store) applyTrafficSnapshotTx(ctx context.Context, tx telemetryPrepareT
 				revisionID = owner.revisionID
 				multiplier = owner.multiplier
 				access = true
-			case strings.HasPrefix(counter.User, shared.DeviceIdentityPrefix):
+			case shared.IsDeviceIdentity(counter.User):
 				identity, ok := shared.ParseDeviceIdentity(counter.User)
 				if !ok {
 					continue

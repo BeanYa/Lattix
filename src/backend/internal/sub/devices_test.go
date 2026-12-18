@@ -105,6 +105,13 @@ func TestDeviceSubscriptionUsesDeviceCredentialsAndIsIsolated(t *testing.T) {
 	if deviceETag == "" {
 		t.Fatal("device serve missing ETag")
 	}
+	preReq := httptest.NewRequest(http.MethodGet, "/d/"+phone.SubToken+"?format=clash-pre", nil)
+	preReq.SetPathValue("token", phone.SubToken)
+	preRec := httptest.NewRecorder()
+	server.ServeDeviceHTTP(preRec, preReq)
+	if preRec.Code != http.StatusBadRequest {
+		t.Fatalf("device -pre preview status=%d body=%s, want explicit 400", preRec.Code, preRec.Body.String())
+	}
 	notModified := fetch(phone.SubToken, deviceETag)
 	if notModified.Code != http.StatusNotModified || notModified.Body.Len() != 0 {
 		t.Fatalf("device 304 = %d bodyLen=%d", notModified.Code, notModified.Body.Len())

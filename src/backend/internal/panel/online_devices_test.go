@@ -863,3 +863,123 @@ func TestServerRelayFilterSlowRefreshDoesNotBlockConcurrentReads(t *testing.T) {
 		t.Fatalf("concurrent refresh should be singleflight, calls=%d", calls)
 	}
 }
+
+func TestPerUserRelevantServerFreshnessAndStaleRange(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ownSrv, err := st.CreateServer(ctx, store.ServerDraft{Alias: "用户节点服务器", Address: "203.0.113.10", BootstrapToken: "own-tok", MachineType: store.MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSrv, err := st.CreateServer(ctx, store.ServerDraft{Alias: "无关新鲜服务器", Address: "203.0.113.20", BootstrapToken: "other-tok", MachineType: store.MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vc, _ := json.Marshal(shared.VirtualConfig{Protocol: shared.ProtocolVLESS, Template: json.RawMessage(`{}`)})
+	ownNode, err := st.InsertNode(ctx, "own-node", ownSrv, shared.ProtocolVLESS, nil, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherNode, err := st.InsertNode(ctx, "other-node", otherSrv, shared.ProtocolVLESS, nil, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceID, err := st.InsertUser(ctx, "alice", "alice-relevant-uuid", "alice-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, err := st.InsertUser(ctx, "bob", "bob-relevant-uuid", "bob-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetUserNodes(ctx, aliceID, []int64{ownNode}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetUserNodes(ctx, bobID, []int64{otherNode}); err != nil {
+		t.Fatal(err)
+	}
+	tracker := &OnlineUsersTracker{}
+	now := time.Now().UTC()
+	// Bob 的无关服务器有新鲜样本；Alice 自己的服务器快照已过期。
+	tracker.ApplySnapshot(ownSrv, []shared.OnlineUserStat{{User: "alice-relevant-uuid", IPs: []string{"192.0.2.10"}}}, now.Add(-3*FreshnessWindow))
+	tracker.ApplySnapshot(otherSrv, []shared.OnlineUserStat{{User: "bob-relevant-uuid", IPs: []string{"198.51.100.20"}}}, now)
+	server := &Server{st: st, onlineUsers: tracker}
+	rec := httptest.NewRecorder()
+	server.handleListUsers(rec, httptest.NewRequest(http.MethodGet, "/api/user/list", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Data []struct {
+			ID                int64      `json:"id"`
+			OnlineIPCount     *int       `json:"online_ip_count"`
+			OnlineDeviceCount *int       `json:"online_device_count"`
+			OnlineHasSample   bool       `json:"online_has_sample"`
+			OnlineUpdatedAt   *time.Time `json:"online_updated_at"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]int{}
+	for i, row := range listResp.Data {
+		byID[row.ID] = i
+	}
+	aliceRow := listResp.Data[byID[aliceID]]
+	if aliceRow.OnlineHasSample || aliceRow.OnlineIPCount != nil || aliceRow.OnlineDeviceCount != nil || aliceRow.OnlineUpdatedAt != nil {
+		t.Fatalf("alice should have no fresh relevant sample: %+v", aliceRow)
+	}
+	bobRow := listResp.Data[byID[bobID]]
+	if !bobRow.OnlineHasSample || bobRow.OnlineIPCount == nil || *bobRow.OnlineIPCount != 1 || bobRow.OnlineUpdatedAt == nil {
+		t.Fatalf("bob fresh relevant sample missing: %+v", bobRow)
+	}
+	// 明细只返回相关服务器的过期范围，不列出无关新鲜/过期服务器。
+	detailRec := httptest.NewRecorder()
+	server.handleUserOnlineDetail(detailRec, httptest.NewRequest(http.MethodGet, "/api/user/online-detail?user_id="+itoa64(aliceID), nil))
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("detail status=%d body=%s", detailRec.Code, detailRec.Body.String())
+	}
+	var detailResp struct {
+		Data userOnlineDetailDTO `json:"data"`
+	}
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailResp); err != nil {
+		t.Fatal(err)
+	}
+	d := detailResp.Data
+	if d.OnlineHasSample || d.OnlineIPCount != nil || d.UpdatedAt != nil {
+		t.Fatalf("alice detail sample should be unavailable: %+v", d)
+	}
+	if len(d.Servers) != 1 || d.Servers[0].Alias != "用户节点服务器" || d.Servers[0].Fresh {
+		t.Fatalf("detail stale servers must be relevant only: %+v", d.Servers)
+	}
+	if len(d.Coverage.Notes) == 0 || !strings.Contains(strings.Join(d.Coverage.Notes, " "), "相关受管节点") {
+		t.Fatalf("detail coverage note missing relevant freshness explanation: %+v", d.Coverage.Notes)
+	}
+	// Alice 自己的服务器恢复新鲜样本后，真实 0/1 正常恢复且更新时间为相关服务器时间。
+	freshAt := now.Add(time.Second)
+	tracker.ApplySnapshot(ownSrv, []shared.OnlineUserStat{{User: "alice-relevant-uuid", IPs: []string{"192.0.2.10"}}}, freshAt)
+	rec2 := httptest.NewRecorder()
+	server.handleListUsers(rec2, httptest.NewRequest(http.MethodGet, "/api/user/list", nil))
+	var listResp2 struct {
+		Data []struct {
+			ID              int64      `json:"id"`
+			OnlineIPCount   *int       `json:"online_ip_count"`
+			OnlineHasSample bool       `json:"online_has_sample"`
+			OnlineUpdatedAt *time.Time `json:"online_updated_at"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &listResp2); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range listResp2.Data {
+		if row.ID == aliceID {
+			if !row.OnlineHasSample || row.OnlineIPCount == nil || *row.OnlineIPCount != 1 || row.OnlineUpdatedAt == nil || !row.OnlineUpdatedAt.Equal(freshAt) {
+				t.Fatalf("alice fresh sample after recovery = %+v", row)
+			}
+		}
+	}
+}

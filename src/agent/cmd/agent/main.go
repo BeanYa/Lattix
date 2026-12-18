@@ -265,6 +265,9 @@ type safeConn struct {
 	// peerCapabilities 是 Panel 在 WS 握手响应头声明的能力集合（构造后不可变）。
 	// 旧版 Panel 不返回该头时为空集，维持 1MiB 单帧语义，100% 向后兼容。
 	peerCapabilities shared.Capabilities
+	// capture 非空时仅捕获回执而不写网络（应用层分段同步重组载荷后以原命令
+	// request_id/type 执行，捕获回执后由分段处理器统一写回当前连接）。
+	capture func(shared.Envelope)
 }
 
 // supportsFrameChunk 报告 Panel 是否协商了 frame_chunk_v1。
@@ -327,6 +330,12 @@ var (
 )
 
 func (s *safeConn) writeJSON(v any) error {
+	if s.capture != nil {
+		if env, ok := v.(shared.Envelope); ok {
+			s.capture(env)
+			return nil
+		}
+	}
 	target := s.target()
 	if target == nil {
 		return errNoActiveSession
@@ -458,6 +467,18 @@ type agentContext struct {
 	observations       *panelObservationPersister
 	session            *activeSessionState
 	commandConn        *safeConn
+	sync               *syncCoordinator
+	// syncApply 仅测试注入：替换分段同步重组后对完整内层命令的执行器（生产为
+	// handle 递归执行并捕获回执；nil 即生产路径）。
+	syncApply func(inner shared.Envelope, ctx *agentContext, latency *latencyTracker) *shared.Envelope
+}
+
+// syncState 惰性创建本 Agent 进程的分段同步协调器（命令队列单线程执行，无需额外锁）。
+func (c *agentContext) syncState() *syncCoordinator {
+	if c.sync == nil {
+		c.sync = newSyncCoordinator(defaultSyncCoordinatorLimits())
+	}
+	return c.sync
 }
 
 func (c *agentContext) setActiveSession(conn *safeConn, latency *latencyTracker) {
@@ -507,7 +528,8 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	// 声明本 Agent 支持的大帧分片能力：旧版 Panel 会忽略未知 HTTP 头（能力集为空），
 	// 仅当新版 Panel 在握手响应头返回 frame_chunk_v1 时才启用分片发送/接收。
 	header.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(
-		shared.CapabilityFrameChunkV1, shared.CapabilityDeviceCredentialsV1))
+		shared.CapabilityFrameChunkV1, shared.CapabilityDeviceCredentialsV1,
+		shared.CapabilitySyncChunksV1))
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), wsDialTimeout)
 	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, panel, header)
 	cancelDial()
@@ -1125,6 +1147,9 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		log.Printf("server-test.run request_id=%s task=%s generation=%d categories=%d", env.RequestID, p.TaskID, p.Generation, len(p.Categories))
 		replyCode(sc, env, shared.CodeAccepted, "", struct{}{})
 
+	case shared.TypeSyncChunk:
+		handleSyncChunk(sc, env, latency, ctx)
+
 	case shared.TypeApplyNode:
 		var p shared.ApplyNodePayload
 		if !parseData(sc, env, &p) {
@@ -1160,6 +1185,11 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		}
 		log.Printf("shared-endpoint.apply request_id=%s endpoint=%d clients=%d routes=%d",
 			env.RequestID, p.EndpointID, len(p.Clients), len(p.Routes))
+		target := shared.ExtractSyncTarget(shared.TypeApplySharedEndpoint, env.Data)
+		digest := shared.DigestPayload(env.Data)
+		if !guardSyncTarget(sc, env, ctx, target, digest) {
+			return
+		}
 		realized, err := ctx.mgr.ApplySharedEndpoint(p)
 		if err != nil {
 			log.Printf("shared-endpoint.apply failed request_id=%s endpoint=%d clients=%d routes=%d: %v",
@@ -1167,6 +1197,9 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		}
 		if err == nil {
 			persistChainPieces(ctx.statePath, ctx.st, ctx.mgr)
+			ctx.syncState().RecordTargetSuccess(target, digest, syncCachedResponse{
+				Code: shared.CodeOK, Data: mustJSON(resultOfEndpoint(p.EndpointID, realized)),
+			})
 		}
 		replyResult(sc, env, resultOfEndpoint(p.EndpointID, realized), err)
 
@@ -1246,7 +1279,21 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return
 		}
+		target := shared.SyncTarget{}
+		digest := ""
+		if p.SyncClients {
+			target = shared.ExtractSyncTarget(shared.TypeAddUser, env.Data)
+			digest = shared.DigestPayload(env.Data)
+			if !guardSyncTarget(sc, env, ctx, target, digest) {
+				return
+			}
+		}
 		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Users: p.Users, SyncClients: p.SyncClients, Add: true, Params: p.Nodes}})[0]
+		if err == nil && p.SyncClients {
+			ctx.syncState().RecordTargetSuccess(target, digest, syncCachedResponse{
+				Code: shared.CodeOK, Data: mustJSON(resultOf(0, nil)),
+			})
+		}
 		replyResult(sc, env, resultOf(0, nil), err) // NodeID 0 = 非节点命令
 
 	case shared.TypeRemoveUser:

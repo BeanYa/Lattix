@@ -17,6 +17,22 @@ import (
 	"lattix/shared"
 )
 
+// nodeProtocolsByTag 返回节点 tag → 协议映射（用于按协议选择设备统计身份）。
+func nodeProtocolsByTag(nodes []store.Node) map[string]string {
+	out := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		var vc shared.VirtualConfig
+		if err := json.Unmarshal(n.ConfigTemplate, &vc); err == nil && vc.Protocol != "" {
+			out[shared.NodeTag(n.ID)] = vc.Protocol
+			continue
+		}
+		if n.Protocol != "" {
+			out[shared.NodeTag(n.ID)] = n.Protocol
+		}
+	}
+	return out
+}
+
 // fanoutDeviceDiff 在用户的节点授权差量上追加设备专属凭据下发/移除：
 //   - added 节点：为全部未撤销设备下发按 node:<id> 派生的凭据（仅支持设备凭据
 //     能力的服务器）；
@@ -99,7 +115,7 @@ func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []
 			for _, device := range active {
 				creds = append(creds, shared.ClientCredential{
 					ID:    store.NodeDeviceCredential(device, n.ID),
-					Email: store.NodeDeviceEmail(device),
+					Email: store.NodeDeviceStatIdentity(device, vc.Protocol),
 				})
 			}
 			entry.clients[tag] = creds
@@ -109,7 +125,7 @@ func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []
 			entry.params[tag] = param
 			creds := make([]shared.ClientCredential, 0, len(devices))
 			for _, device := range devices {
-				creds = append(creds, shared.ClientCredential{Email: store.NodeDeviceEmail(device)})
+				creds = append(creds, shared.ClientCredential{Email: store.NodeDeviceStatIdentity(device, vc.Protocol)})
 			}
 			entry.clients[tag] = creds
 		}
@@ -180,10 +196,10 @@ func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, devic
 		entry.params[tag] = shared.UserNodeParams{Protocol: vc.Protocol, Flow: vc.Flow, Method: vc.Method}
 		if add {
 			entry.clients[tag] = []shared.ClientCredential{{
-				ID: store.NodeDeviceCredential(device, n.ID), Email: store.NodeDeviceEmail(device),
+				ID: store.NodeDeviceCredential(device, n.ID), Email: store.NodeDeviceStatIdentity(device, vc.Protocol),
 			}}
 		} else {
-			entry.clients[tag] = []shared.ClientCredential{{Email: store.NodeDeviceEmail(device)}}
+			entry.clients[tag] = []shared.ClientCredential{{Email: store.NodeDeviceStatIdentity(device, vc.Protocol)}}
 		}
 	}
 	var problems []error
@@ -203,6 +219,11 @@ func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, devic
 		}
 	}
 	if err := s.reconcileAllSharedEndpoints(ctx); err != nil {
+		problems = append(problems, err)
+	}
+	// 为当前用户可访问节点下发更高 generation 的权威期望状态：设备增/撤销以全量
+	// 期望集合收敛（含旧用户与设备），Agent 以 generation 拒绝旧同步覆盖本次变更。
+	if err := s.disp.SyncNodeCredentials(ctx, assigned); err != nil {
 		problems = append(problems, err)
 	}
 	return errors.Join(problems...)
@@ -256,6 +277,7 @@ type deviceDTO struct {
 	SubLinksURL      string              `json:"sub_links_url"`
 	GenerationStatus string              `json:"generation_status"`
 	GenerationError  string              `json:"generation_error"`
+	SyncError        string              `json:"sync_error"`
 	Online           *bool               `json:"online"`
 	IPCount          int                 `json:"ip_count"`
 	LastActiveAt     *time.Time          `json:"last_active_at"`
@@ -278,7 +300,8 @@ func (s *Server) toDeviceDTO(r *http.Request, device store.UserDevice, base stri
 		SubURL:           base + "/d/" + device.SubToken,
 		SubLinksURL:      base + "/d/" + device.SubToken + "?format=links",
 		GenerationStatus: device.GenerationStatus, GenerationError: device.GenerationError,
-		IPs: []deviceOnlineIPDTO{}, CreatedAt: device.CreatedAt,
+		SyncError: device.SyncError,
+		IPs:       []deviceOnlineIPDTO{}, CreatedAt: device.CreatedAt,
 	}
 }
 
@@ -317,6 +340,7 @@ type deviceOnlineDetail struct {
 	SubLinksURL      string              `json:"sub_links_url"`
 	GenerationStatus string              `json:"generation_status"`
 	GenerationError  string              `json:"generation_error"`
+	SyncError        string              `json:"sync_error"`
 	Online           *bool               `json:"online"`
 	IPCount          int                 `json:"ip_count"`
 	AddressHidden    bool                `json:"address_hidden"` // 仅可信中继可见：在线但客户端地址不可见
@@ -397,12 +421,36 @@ func (s *Server) handleUserOnlineDetail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	observations := s.OnlineUsers().SnapshotForUser(user.UUID, now)
-	hasSample, snapshots := s.OnlineUsers().Freshness(now)
 	servers, err := s.st.ListServers(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	relevantByID, err := s.st.CatalogUsersRelevantServers(r.Context(), []int64{user.ID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	relevant := relevantByID[user.ID]
+	restrict := len(relevant) > 0
+	var allowed map[int64]bool
+	if restrict {
+		allowed = relevant
+	}
+	observations := s.OnlineUsers().SnapshotForUserForServers(user.UUID, allowed, now)
+	_, allSnapshots := s.OnlineUsers().Freshness(now)
+	snapshots := make([]ServerOnlineSnapshot, 0, len(allSnapshots))
+	for _, snap := range allSnapshots {
+		if !restrict || relevant[snap.ServerID] {
+			snapshots = append(snapshots, snap)
+		}
+	}
+	hasSample := false
+	for _, snap := range snapshots {
+		if snap.Fresh {
+			hasSample = true
+			break
+		}
 	}
 	serverAlias := make(map[int64]string, len(servers))
 	for _, srv := range servers {
@@ -457,7 +505,8 @@ func (s *Server) handleUserOnlineDetail(w http.ResponseWriter, r *http.Request) 
 			ID: device.ID, PublicID: device.PublicID, Name: device.Name,
 			SubURL: base + "/d/" + device.SubToken, SubLinksURL: base + "/d/" + device.SubToken + "?format=links",
 			GenerationStatus: device.GenerationStatus, GenerationError: device.GenerationError,
-			IPs: buildIPs(obs), Servers: []string{}, CreatedAt: device.CreatedAt,
+			SyncError: device.SyncError,
+			IPs:       buildIPs(obs), Servers: []string{}, CreatedAt: device.CreatedAt,
 		}
 		detail.IPCount = len(detail.IPs)
 		for _, id := range obs.Servers {
@@ -506,7 +555,7 @@ func (s *Server) handleUserOnlineDetail(w http.ResponseWriter, r *http.Request) 
 		entry.UpdatedAt = &t
 		serverFreshness = append(serverFreshness, entry)
 	}
-	coverage := s.onlineCoverage(r.Context(), user.ID, servers, hasSample)
+	coverage := s.onlineCoverage(r.Context(), user.ID, servers, hasSample, relevant)
 	resp := userOnlineDetailDTO{
 		UserID: user.ID, GeneratedAt: now, FreshnessSeconds: int(FreshnessWindow.Seconds()),
 		OnlineHasSample: hasSample, UpdatedAt: updatedAt,
@@ -518,46 +567,14 @@ func (s *Server) handleUserOnlineDetail(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) onlineCoverage(ctx context.Context, userID int64, servers []store.Server, hasSample bool) onlineCoverageDTO {
+func (s *Server) onlineCoverage(ctx context.Context, userID int64, servers []store.Server, hasSample bool, relevant map[int64]bool) onlineCoverageDTO {
 	coverage := onlineCoverageDTO{
 		UnsupportedServers: []onlineUnsupportedServerDTO{}, Notes: []string{},
 	}
-	relevant := map[int64]bool{}
-	if nodeIDs, err := s.st.CatalogUserNodeIDs(ctx, userID); err == nil {
-		if nodes, nodeErr := s.st.ListNodes(ctx); nodeErr == nil {
-			byID := make(map[int64]store.Node, len(nodes))
-			for i := range nodes {
-				byID[nodes[i].ID] = nodes[i]
-			}
-			for _, id := range nodeIDs {
-				if node, ok := byID[id]; ok {
-					relevant[node.ServerID] = true
-				}
-			}
-		}
-	}
-	if chains, err := s.st.ListChains(ctx); err == nil {
-		for _, chain := range chains {
-			if chain.EndpointID != 0 {
-				if ep, epErr := s.st.SharedEndpointByID(ctx, chain.EndpointID); epErr == nil {
-					relevant[ep.ServerID] = true
-				}
-			}
-			if chain.ServiceEndpointID != 0 {
-				if ep, epErr := s.st.SharedEndpointByID(ctx, chain.ServiceEndpointID); epErr == nil {
-					relevant[ep.ServerID] = true
-				}
-			}
-			if chain.PublishedRevisionID != 0 {
-				if revision, revErr := s.st.PublishedChainRevision(ctx, chain.ID); revErr == nil {
-					for _, hop := range revision.Snapshot.Hops {
-						relevant[hop.ServerID] = true
-					}
-					if revision.Snapshot.ServiceServerID != 0 {
-						relevant[revision.Snapshot.ServiceServerID] = true
-					}
-				}
-			}
+	if relevant == nil {
+		relevant = map[int64]bool{}
+		if relByID, err := s.st.CatalogUsersRelevantServers(ctx, []int64{userID}); err == nil {
+			relevant = relByID[userID]
 		}
 	}
 	for _, srv := range servers {
@@ -580,7 +597,11 @@ func (s *Server) onlineCoverage(ctx context.Context, userID int64, servers []sto
 		coverage.Notes = append(coverage.Notes, "部分受管节点仍运行旧版 Agent，不支持设备凭据；设备专属订阅会跳过这些节点，旧订阅连接将显示为未识别来源。")
 	}
 	if !hasSample {
-		coverage.Notes = append(coverage.Notes, "尚未收到受管节点的在线遥测样本，读数显示为 —。")
+		if len(relevant) > 0 {
+			coverage.Notes = append(coverage.Notes, "该用户相关受管节点的在线遥测尚未上报或已过期，读数显示为 —。")
+		} else {
+			coverage.Notes = append(coverage.Notes, "尚未收到受管节点的在线遥测样本，读数显示为 —。")
+		}
 	}
 	coverage.DeviceIdentifiable = coverage.SupportedServers > 0
 	return coverage
@@ -642,9 +663,12 @@ func (s *Server) handleCreateUserDevice(w http.ResponseWriter, r *http.Request) 
 	now := time.Now()
 	if userIsActive(user, now) {
 		if err := s.fanoutDeviceCredential(r.Context(), user.ID, *device, true); err != nil {
-			// 设备已落库；凭据下发失败由下次 Agent 重连的权威 SyncDevices 补偿，
-			// 失败只记日志不假报已完成全部下发。
+			// 设备已落库；凭据下发失败显式记录可重试状态（UI 展示 + 重试/重连补偿），
+			// 不假报全部下发完成。
 			log.Printf("panel: create device %d fanout: %v", device.ID, err)
+			_ = s.st.SetUserDeviceSyncError(r.Context(), device.ID, "设备凭据下发失败，请重试或等待节点重连同步")
+		} else {
+			_ = s.st.SetUserDeviceSyncError(r.Context(), device.ID, "")
 		}
 	}
 	base := s.panelBase(r)
@@ -652,10 +676,10 @@ func (s *Server) handleCreateUserDevice(w http.ResponseWriter, r *http.Request) 
 		if err := s.subscriptions.PublishDeviceNow(r.Context(), device.ID, base); err != nil {
 			log.Printf("panel: publish device %d on create: %v", device.ID, err)
 		}
-		if updated, err := s.st.UserDeviceByID(r.Context(), device.ID); err == nil {
-			device = updated
-		}
 		s.subscriptions.EnqueueUsers([]int64{user.ID}, base)
+	}
+	if updated, err := s.st.UserDeviceByID(r.Context(), device.ID); err == nil {
+		device = updated
 	}
 	s.audit(r, "user.device.create", nil, nil, map[string]any{
 		"user_id": user.ID, "device_id": device.ID, "name": device.Name,
@@ -785,6 +809,15 @@ func (s *Server) handleRegenerateUserDevice(w http.ResponseWriter, r *http.Reque
 	if s.subscriptions == nil {
 		writeError(w, http.StatusServiceUnavailable, "subscription service unavailable")
 		return
+	}
+	if user, userErr := s.st.UserByID(r.Context(), device.UserID); userErr == nil && userIsActive(user, time.Now()) {
+		if err := s.fanoutDeviceCredential(r.Context(), device.UserID, *device, true); err != nil {
+			log.Printf("panel: regenerate device %d credential retry: %v", device.ID, err)
+			_ = s.st.SetUserDeviceSyncError(r.Context(), device.ID, "设备凭据下发失败，请重试或等待节点重连同步")
+			writeError(w, http.StatusInternalServerError, "设备凭据下发失败，请重试或等待节点重连同步")
+			return
+		}
+		_ = s.st.SetUserDeviceSyncError(r.Context(), device.ID, "")
 	}
 	if err := s.subscriptions.PublishDeviceNow(r.Context(), device.ID, s.panelBase(r)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

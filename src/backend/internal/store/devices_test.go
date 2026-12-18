@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -420,5 +422,105 @@ func TestPublishedChainServerEdges(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("published chain edge missing: %+v", edges)
+	}
+}
+
+func TestNextSyncGenerationMonotonicAndScoped(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sync-gen.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverA, err := st.CreateServer(ctx, ServerDraft{Alias: "a", Address: "203.0.113.1", BootstrapToken: "ta", MachineType: MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverB, err := st.CreateServer(ctx, ServerDraft{Alias: "b", Address: "203.0.113.2", BootstrapToken: "tb", MachineType: MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for want := int64(1); want <= 3; want++ {
+		got, err := st.NextSyncGeneration(ctx, serverA, "node:10")
+		if err != nil || got != want {
+			t.Fatalf("generation step %d: got=%d err=%v", want, got, err)
+		}
+	}
+	if got, _ := st.NextSyncGeneration(ctx, serverA, "endpoint:1"); got != 1 {
+		t.Fatalf("independent scope generation = %d want 1", got)
+	}
+	if got, _ := st.NextSyncGeneration(ctx, serverB, "node:10"); got != 1 {
+		t.Fatalf("independent server generation = %d want 1", got)
+	}
+	if _, err := st.NextSyncGeneration(ctx, 0, "node:10"); err == nil {
+		t.Fatal("invalid server id should fail")
+	}
+	if _, err := st.NextSyncGeneration(ctx, serverA, ""); err == nil {
+		t.Fatal("empty scope should fail")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got, err := reopened.NextSyncGeneration(ctx, serverA, "node:10"); err != nil || got != 4 {
+		t.Fatalf("generation not persisted across reopen: got=%d err=%v", got, err)
+	}
+}
+
+func TestRotateUserDeviceTokensAtomicOnFailure(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	userID, err := st.InsertUser(ctx, "alice", "alice-token-rotate", "sub-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1, err := st.CreateUserDevice(ctx, userID, "手机")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := st.CreateUserDevice(ctx, userID, "笔记本")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.conn.ExecContext(ctx, fmt.Sprintf(`CREATE TRIGGER fail_second_rotate BEFORE UPDATE OF sub_token ON user_devices
+		WHEN NEW.id = %d BEGIN SELECT RAISE(ABORT, 'injected rotate failure'); END`, d2.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RotateUserDeviceTokens(ctx, userID); err == nil {
+		t.Fatal("rotate should fail when second device update aborts")
+	}
+	devices, err := st.ListUserDevices(ctx, userID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 2 {
+		t.Fatalf("devices=%d want 2", len(devices))
+	}
+	for _, device := range devices {
+		want := d1.SubToken
+		if device.ID == d2.ID {
+			want = d2.SubToken
+		}
+		if device.SubToken != want {
+			t.Fatalf("partial token rotation leaked for device %d: got=%q want=%q", device.ID, device.SubToken, want)
+		}
+	}
+	if _, err := st.conn.ExecContext(ctx, `DROP TRIGGER fail_second_rotate`); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := st.RotateUserDeviceTokens(ctx, userID)
+	if err != nil || len(rotated) != 2 {
+		t.Fatalf("rotate after fixing trigger: devices=%d err=%v", len(rotated), err)
+	}
+	if rotated[0].SubToken == d1.SubToken || rotated[1].SubToken == d2.SubToken {
+		t.Fatal("rotate did not change tokens")
 	}
 }

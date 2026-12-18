@@ -135,7 +135,7 @@ func (t *OnlineUsersTracker) buildSnapshotUsers(serverID int64, users []shared.O
 		switch {
 		case strings.HasPrefix(key, "tunnel:"):
 			continue // 链内部转发身份，不是业务用户
-		case strings.HasPrefix(key, shared.DeviceIdentityPrefix):
+		case shared.IsDeviceIdentity(key):
 			identity, ok := shared.ParseDeviceIdentity(key)
 			if !ok {
 				continue
@@ -623,15 +623,27 @@ func (t *OnlineUsersTracker) ConnectionsByUsers(userUUIDs []string, now time.Tim
 
 // OnlineUserStats 是用户列表用的双读数聚合结果。
 type OnlineUserStats struct {
-	IPs             int  // 跨节点去重后的在线 IP 数
-	Devices         int  // 跨节点去重后的在线设备数（仅已识别设备）
-	UnidentifiedIPs int  // 未识别来源（旧订阅/无独立凭据）的在线 IP 数
-	HasUnidentified bool // 是否混有未识别来源
-	HasSample       bool // 是否存在可信新鲜样本（否则前端显示 —）
+	IPs             int       // 跨节点去重后的在线 IP 数
+	Devices         int       // 跨节点去重后的在线设备数（仅已识别设备）
+	UnidentifiedIPs int       // 未识别来源（旧订阅/无独立凭据）的在线 IP 数
+	HasUnidentified bool      // 是否混有未识别来源
+	HasSample       bool      // 是否存在该用户相关服务器的可信新鲜样本（否则前端显示 —）
+	UpdatedAt       time.Time // 该用户相关服务器中最新新鲜快照时间（零值=无）
 }
 
-// StatsByUsers 一次加锁批量计算用户在线 IP/设备/未识别读数。
+// StatsByUsers 一次加锁批量计算用户在线 IP/设备/未识别读数（全局样本口径，
+// 兼容旧调用方/单测；面板列表/详情使用 StatsByUsersForServers 按用户相关服务器过滤）。
 func (t *OnlineUsersTracker) StatsByUsers(userUUIDs []string, now time.Time) map[string]OnlineUserStats {
+	return t.StatsByUsersForServers(userUUIDs, nil, now)
+}
+
+// StatsByUsersForServers 按每个用户实际相关的服务器集合计算在线读数：
+//   - relevant 为 nil 时退回全局样本口径；
+//   - relevant[userUUID] 存在时只统计该集合内的新鲜服务器（用户自己的节点
+//     全过期而无关服务器新鲜时 HasSample=false，显示 — 而不是伪造 0）；
+//   - 空集合（用户未分配节点/链路）无相关遥测样本，HasSample=false；
+//   - UpdatedAt 只取相关服务器的新鲜快照时间。
+func (t *OnlineUsersTracker) StatsByUsersForServers(userUUIDs []string, relevant map[string]map[int64]bool, now time.Time) map[string]OnlineUserStats {
 	result := make(map[string]OnlineUserStats, len(userUUIDs))
 	if t == nil || len(userUUIDs) == 0 {
 		return result
@@ -645,6 +657,11 @@ func (t *OnlineUsersTracker) StatsByUsers(userUUIDs []string, now time.Time) map
 	ipSets := make(map[string]map[string]struct{}, len(wanted))
 	deviceSets := make(map[string]map[string]struct{}, len(wanted))
 	unidentifiedSets := make(map[string]map[string]struct{}, len(wanted))
+	type sampleState struct {
+		seen bool
+		at   time.Time
+	}
+	samples := make(map[string]*sampleState, len(wanted))
 	t.mu.Lock()
 	for serverID, byUser := range t.servers {
 		updatedAt, ok := t.updatedAt[serverID]
@@ -653,6 +670,25 @@ func (t *OnlineUsersTracker) StatsByUsers(userUUIDs []string, now time.Time) map
 		}
 		hasFreshSample = true
 		for userUUID := range wanted {
+			restricted := false
+			if relevant != nil {
+				if allowed, hasRule := relevant[userUUID]; hasRule && len(allowed) > 0 {
+					restricted = true
+					if !allowed[serverID] {
+						continue
+					}
+				}
+			}
+			_ = restricted
+			state := samples[userUUID]
+			if state == nil {
+				state = &sampleState{}
+				samples[userUUID] = state
+			}
+			if !state.seen || updatedAt.After(state.at) {
+				state.seen = true
+				state.at = updatedAt
+			}
 			sources := byUser[userUUID]
 			if len(sources) == 0 {
 				continue
@@ -672,11 +708,11 @@ func (t *OnlineUsersTracker) StatsByUsers(userUUIDs []string, now time.Time) map
 				unidentified = map[string]struct{}{}
 				unidentifiedSets[userUUID] = unidentified
 			}
-			for source, state := range sources {
-				if state == nil || (len(state.IPs) == 0 && !state.RelayOnly) {
+			for source, sourceState := range sources {
+				if sourceState == nil || (len(sourceState.IPs) == 0 && !sourceState.RelayOnly) {
 					continue
 				}
-				for ip := range state.IPs {
+				for ip := range sourceState.IPs {
 					ips[ip] = struct{}{}
 					if source == "" {
 						unidentified[ip] = struct{}{}
@@ -694,7 +730,14 @@ func (t *OnlineUsersTracker) StatsByUsers(userUUIDs []string, now time.Time) map
 		stats.Devices = len(deviceSets[userUUID])
 		stats.UnidentifiedIPs = len(unidentifiedSets[userUUID])
 		stats.HasUnidentified = stats.UnidentifiedIPs > 0
-		stats.HasSample = hasFreshSample
+		if state := samples[userUUID]; state != nil && state.seen {
+			stats.HasSample = true
+			stats.UpdatedAt = state.at
+		} else if relevant == nil || len(relevant[userUUID]) == 0 {
+			// 用户未分配任何受管节点/链路时沿用全局样本口径（旧行为兼容）；
+			// 有实际相关服务器但全部过期/未上报时严格按相关服务器判断。
+			stats.HasSample = hasFreshSample
+		}
 		result[userUUID] = stats
 	}
 	return result
@@ -748,6 +791,12 @@ func (t *OnlineUsersTracker) DropDevice(userUUID, publicID string) bool {
 // SnapshotForUser 聚合某用户当前新鲜快照中的设备/未识别来源与 IP 对应关系。
 // 仅中继可见的设备来源仍保留在线证据、所见服务器与上报时间（IPs 为空、RelayOnly=true）。
 func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) UserOnlineObservations {
+	return t.SnapshotForUserForServers(userUUID, nil, now)
+}
+
+// SnapshotForUserForServers 同 SnapshotForUser，可按用户相关服务器集合过滤
+// （allowed 为 nil 时不限制；空集合返回空观测）。
+func (t *OnlineUsersTracker) SnapshotForUserForServers(userUUID string, allowed map[int64]bool, now time.Time) UserOnlineObservations {
 	out := UserOnlineObservations{Devices: map[string]OnlineSourceObservations{}}
 	if t == nil || userUUID == "" {
 		return out
@@ -769,6 +818,9 @@ func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) Use
 	for serverID, byUser := range t.servers {
 		updatedAt, ok := t.updatedAt[serverID]
 		if !ok || now.Sub(updatedAt) > FreshnessWindow {
+			continue
+		}
+		if allowed != nil && !allowed[serverID] {
 			continue
 		}
 		sources := byUser[userUUID]

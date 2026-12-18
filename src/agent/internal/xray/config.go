@@ -147,7 +147,8 @@ func mutateInboundUsers(raw json.RawMessage, uuid string, add bool, p shared.Use
 		}
 	}
 	list, changed := mutateUserList(list, p, settings, uuid, add)
-	if !changed {
+	list, denyChanged := ensureDenyAccounts(protocol, list)
+	if !changed && !denyChanged {
 		return raw, false
 	}
 	c, err := json.Marshal(list)
@@ -190,7 +191,20 @@ func mutateCredentialList(list []json.RawMessage, p shared.UserNodeParams, setti
 			Email string `json:"email"`
 			User  string `json:"user"`
 		}
-		if json.Unmarshal(c, &probe) == nil && (probe.Email == key || probe.User == key) {
+		if json.Unmarshal(c, &probe) != nil {
+			continue
+		}
+		if probe.Email == key || probe.User == key {
+			idx = i
+			break
+		}
+		// SOCKS/HTTP 安全身份与标准冒号身份指向同一设备/链路范围时视为同一
+		// 逻辑身份（允许移除旧配置中另一种形式的残留条目）。
+		identity := probe.Email
+		if identity == "" {
+			identity = probe.User
+		}
+		if shared.SameDeviceIdentity(identity, key) {
 			idx = i
 			break
 		}
@@ -292,7 +306,9 @@ func mutateInboundCredentialList(raw json.RawMessage, creds []shared.ClientCrede
 		list, changed = mutateCredentialList(list, p, settings, cred, add)
 		changedAny = changedAny || changed
 	}
-	if !changedAny {
+	var denyChanged bool
+	list, denyChanged = ensureDenyAccounts(protocol, list)
+	if !changedAny && !denyChanged {
 		return raw, false
 	}
 	c, err := json.Marshal(list)
@@ -421,7 +437,7 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 	desiredByIdentity := make(map[string]desiredEntry, len(userUUIDs)+len(clients))
 	order := make([]string, 0, len(userUUIDs)+len(clients))
 	for _, userUUID := range userUUIDs {
-		if userUUID == "" || strings.HasPrefix(userUUID, "tunnel:") || strings.HasPrefix(userUUID, shared.DeviceIdentityPrefix) {
+		if userUUID == "" || strings.HasPrefix(userUUID, "tunnel:") || shared.IsDeviceIdentity(userUUID) {
 			continue
 		}
 		if _, seen := desiredByIdentity[userUUID]; seen {
@@ -439,7 +455,7 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 		if identity == "" {
 			identity = cred.ID
 		}
-		if identity == "" || cred.ID == "" || !strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+		if identity == "" || cred.ID == "" || !shared.IsDeviceIdentity(identity) {
 			continue
 		}
 		entry, err := json.Marshal(clientCredentialEntry(p.Protocol, p.Flow, method, shared.ClientCredential{ID: cred.ID, Email: identity}))
@@ -463,13 +479,13 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 		if identity == "" {
 			identity = probe.User
 		}
-		if strings.HasPrefix(identity, "tunnel:") {
+		if strings.HasPrefix(identity, "tunnel:") || strings.HasPrefix(identity, denyAccountUserPrefix) {
 			kept = append(kept, current)
 			continue
 		}
 		want, ok := desiredByIdentity[identity]
 		if !ok {
-			if strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+			if shared.IsDeviceIdentity(identity) {
 				d.Removals = append(d.Removals, shared.ClientCredential{Email: identity})
 			} else {
 				d.RemoveUsers = append(d.RemoveUsers, identity)
@@ -480,7 +496,7 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 			kept = append(kept, current)
 			present[identity] = true
 		} else {
-			if strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+			if shared.IsDeviceIdentity(identity) {
 				d.Removals = append(d.Removals, shared.ClientCredential{Email: identity})
 			} else {
 				d.RemoveUsers = append(d.RemoveUsers, identity)
@@ -493,7 +509,7 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 		}
 		want := desiredByIdentity[identity]
 		kept = append(kept, want.entry)
-		if strings.HasPrefix(identity, shared.DeviceIdentityPrefix) {
+		if shared.IsDeviceIdentity(identity) {
 			// 从 clients 期望集合中取原始凭据 ID（由 entry 无法还原，按顺序映射）。
 			for _, cred := range clients {
 				credIdentity := cred.Email
@@ -509,7 +525,9 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 			d.AddUsers = append(d.AddUsers, identity)
 		}
 	}
-	if len(d.AddUsers) == 0 && len(d.RemoveUsers) == 0 && len(d.Removals) == 0 && len(d.Additions) == 0 {
+	var denyChanged bool
+	kept, denyChanged = ensureDenyAccounts(protocol, kept)
+	if len(d.AddUsers) == 0 && len(d.RemoveUsers) == 0 && len(d.Removals) == 0 && len(d.Additions) == 0 && !denyChanged {
 		return raw, d, false
 	}
 	c, err := json.Marshal(kept)

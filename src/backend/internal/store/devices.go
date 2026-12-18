@@ -30,6 +30,7 @@ type UserDevice struct {
 	SubToken         string
 	GenerationStatus string
 	GenerationError  string
+	SyncError        string
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	RevokedAt        *time.Time
@@ -68,12 +69,25 @@ func ChainDeviceCredential(device UserDevice, chainID int64) string {
 	return DeviceCredential(device.Secret, fmt.Sprintf("chain:%d", chainID))
 }
 
-// NodeDeviceEmail 返回设备在节点 inbound 上的 Xray 统计身份。
+// NodeDeviceEmail 返回设备在节点 inbound 上的标准 Xray 统计身份（可携带冒号的
+// 协议使用；SOCKS/HTTP 请使用 NodeDeviceStatIdentity/FormatDeviceIdentityForProtocol）。
 func NodeDeviceEmail(device UserDevice) string {
 	return shared.FormatDeviceIdentity(device.PublicID, 0)
 }
 
-// ChainDeviceEmail 返回设备在共享端点链路上的 Xray 统计身份。
+// NodeDeviceStatIdentity 返回设备在指定协议节点上的 Xray 统计身份：
+// SOCKS/HTTP accounts 使用无冒号安全形式 device_<public_id>，其他协议保持
+// device:<public_id>。
+func NodeDeviceStatIdentity(device UserDevice, protocol string) string {
+	return shared.FormatDeviceIdentityForProtocol(protocol, device.PublicID, 0)
+}
+
+// DeviceStatIdentity 返回设备在指定协议共享端点/链路上的 Xray 统计身份。
+func DeviceStatIdentity(publicID, protocol string, chainID int64) string {
+	return shared.FormatDeviceIdentityForProtocol(protocol, publicID, chainID)
+}
+
+// ChainDeviceEmail 返回设备在共享端点链路上的标准 Xray 统计身份。
 func ChainDeviceEmail(device UserDevice, chainID int64) string {
 	return shared.FormatDeviceIdentity(device.PublicID, chainID)
 }
@@ -87,13 +101,13 @@ func randomTokenHex(size int) (string, error) {
 }
 
 const deviceCols = `d.id, d.user_id, u.uuid, d.public_id, d.name, d.secret, d.sub_token,
-	d.generation_status, d.generation_error, d.created_at, d.updated_at, d.revoked_at`
+	d.generation_status, d.generation_error, d.sync_error, d.created_at, d.updated_at, d.revoked_at`
 
 func scanUserDevice(row interface{ Scan(...any) error }) (*UserDevice, error) {
 	var d UserDevice
 	var revoked sql.NullTime
 	if err := row.Scan(&d.ID, &d.UserID, &d.UserUUID, &d.PublicID, &d.Name, &d.Secret, &d.SubToken,
-		&d.GenerationStatus, &d.GenerationError, &d.CreatedAt, &d.UpdatedAt, &revoked); err != nil {
+		&d.GenerationStatus, &d.GenerationError, &d.SyncError, &d.CreatedAt, &d.UpdatedAt, &revoked); err != nil {
 		return nil, err
 	}
 	if revoked.Valid {
@@ -210,22 +224,52 @@ func (s *Store) RevokeUserDevice(ctx context.Context, deviceID int64) (*UserDevi
 // RotateUserDeviceTokens 为用户全部未撤销设备轮换专属订阅令牌（重置主订阅时调用），
 // 返回更新后的设备列表；旧设备链接立即失效。
 func (s *Store) RotateUserDeviceTokens(ctx context.Context, userID int64) ([]UserDevice, error) {
-	devices, err := s.ListUserDevices(ctx, userID, false)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT `+deviceCols+`
+		FROM user_devices d JOIN users u ON u.id = d.user_id
+		WHERE d.user_id = ? AND d.revoked_at IS NULL ORDER BY d.id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	devices := []UserDevice{}
+	for rows.Next() {
+		device, scanErr := scanUserDevice(rows)
+		if scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		devices = append(devices, *device)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
 	for i := range devices {
 		token, err := randomTokenHex(16)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := s.conn.ExecContext(ctx, `UPDATE user_devices SET sub_token = ?, updated_at = CURRENT_TIMESTAMP
+		if _, err := tx.ExecContext(ctx, `UPDATE user_devices SET sub_token = ?, updated_at = CURRENT_TIMESTAMP
 			WHERE id = ? AND revoked_at IS NULL`, token, devices[i].ID); err != nil {
 			return nil, err
 		}
 		devices[i].SubToken = token
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return devices, nil
+}
+
+// SetUserDeviceSyncError 记录/清除设备凭据下发失败状态（非敏感错误；供 UI 可见并重试）。
+func (s *Store) SetUserDeviceSyncError(ctx context.Context, deviceID int64, errMessage string) error {
+	_, err := s.conn.ExecContext(ctx, `UPDATE user_devices SET sync_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, errMessage, deviceID)
+	return err
 }
 
 // SetUserDeviceGeneration 更新设备订阅生成状态/错误（供面板 DTO 与重试入口展示）。
@@ -278,12 +322,12 @@ func (s *Store) DeviceIdentitiesByPublicIDs(ctx context.Context, publicIDs []str
 // 与该节点授权关系与 CatalogNodeUserUUIDs 一致，仅包含未撤销设备与有效用户。
 // 凭据按 node:<id> 派生，统计身份为 device:<public_id>。
 func (s *Store) CatalogNodeDeviceClients(ctx context.Context, nodeID int64, now time.Time) ([]shared.ClientCredential, error) {
-	rows, err := s.conn.QueryContext(ctx, `SELECT d.id, d.secret, d.public_id FROM user_devices d
-		JOIN users u ON u.id = d.user_id
-		WHERE d.revoked_at IS NULL AND `+activeCatalogUser+`
-		AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = ? AND (
-			EXISTS (SELECT 1 FROM user_nodes a WHERE a.node_id = n.id AND a.user_id = u.id)
-			OR EXISTS (SELECT 1 FROM chains c WHERE `+catalogNodePredicate+`)))
+	rows, err := s.conn.QueryContext(ctx, `SELECT n.protocol, d.id, d.secret, d.public_id FROM nodes n
+		JOIN users u ON `+activeCatalogUser+`
+		JOIN user_devices d ON d.user_id = u.id
+		WHERE n.id = ? AND d.revoked_at IS NULL
+		AND (EXISTS (SELECT 1 FROM user_nodes a WHERE a.node_id = n.id AND a.user_id = u.id)
+			OR EXISTS (SELECT 1 FROM chains c WHERE `+catalogNodePredicate+`))
 		ORDER BY d.id`, now.Unix(), now.Unix(), nodeID)
 	if err != nil {
 		return nil, fmt.Errorf("list node device clients: %w", err)
@@ -292,34 +336,14 @@ func (s *Store) CatalogNodeDeviceClients(ctx context.Context, nodeID int64, now 
 	out := []shared.ClientCredential{}
 	for rows.Next() {
 		var id int64
-		var secret, publicID string
-		if err := rows.Scan(&id, &secret, &publicID); err != nil {
+		var protocol, secret, publicID string
+		if err := rows.Scan(&protocol, &id, &secret, &publicID); err != nil {
 			return nil, err
 		}
 		out = append(out, shared.ClientCredential{
 			ID:    DeviceCredential(secret, fmt.Sprintf("node:%d", nodeID)),
-			Email: shared.FormatDeviceIdentity(publicID, 0),
+			Email: shared.FormatDeviceIdentityForProtocol(protocol, publicID, 0),
 		})
-	}
-	return out, rows.Err()
-}
-
-// CatalogRevokedDeviceEmails 返回全部已撤销设备的统计身份（用于节点重连自愈时
-// 兜底摘除可能残留的设备凭据；身份不含密钥，移除按 email/username 匹配）。
-func (s *Store) CatalogRevokedDeviceEmails(ctx context.Context) ([]shared.ClientCredential, error) {
-	rows, err := s.conn.QueryContext(ctx, `SELECT public_id FROM user_devices
-		WHERE revoked_at IS NOT NULL ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []shared.ClientCredential{}
-	for rows.Next() {
-		var publicID string
-		if err := rows.Scan(&publicID); err != nil {
-			return nil, err
-		}
-		out = append(out, shared.ClientCredential{Email: shared.FormatDeviceIdentity(publicID, 0)})
 	}
 	return out, rows.Err()
 }

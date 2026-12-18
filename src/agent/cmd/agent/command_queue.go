@@ -56,6 +56,9 @@ type queuedAgentCommand struct {
 	Priority  int             `json:"priority"`
 	State     commandState    `json:"state"` // queued|running
 	CreatedAt time.Time       `json:"created_at"`
+	// transient 命令（应用层分段 sync.chunk）只在内存队列保持顺序执行，不落盘：
+	// Agent 重启/断线后由 Panel 重发整条逻辑命令的分片，避免巨型分片写放大。
+	Transient bool `json:"-"`
 }
 
 type commandQueueJournal struct {
@@ -162,7 +165,8 @@ func (q *persistentCommandQueue) Submit(envelope shared.Envelope) error {
 		}
 	}
 	q.commands = append(q.commands, queuedAgentCommand{
-		Envelope: envelope, Priority: commandPriority(envelope.Type), State: commandStateQueued, CreatedAt: time.Now().UTC(),
+		Envelope: envelope, Priority: commandPriority(envelope.Type), State: commandStateQueued,
+		CreatedAt: time.Now().UTC(), Transient: envelope.Type == shared.TypeSyncChunk,
 	})
 	q.dirty = true
 	q.mu.Unlock()
@@ -260,8 +264,20 @@ func commandPriority(commandType string) int {
 	}
 }
 
-func isBatchableUserCommand(commandType string) bool {
-	return commandType == shared.TypeAddUser || commandType == shared.TypeRemoveUser
+func isBatchableUserCommand(envelope shared.Envelope) bool {
+	if envelope.Type == shared.TypeRemoveUser {
+		return true
+	}
+	if envelope.Type != shared.TypeAddUser {
+		return false
+	}
+	// 权威全量同步（SyncClients/SyncGeneration）必须走单命令执行路径，确保
+	// 代际保护/摘要幂等逻辑生效；普通增量 add_user 才参与批量合并。
+	var payload shared.AddUserPayload
+	if err := json.Unmarshal(envelope.Data, &payload); err != nil {
+		return true
+	}
+	return !payload.SyncClients && payload.SyncGeneration == 0
 }
 
 // isCriticalQueuedCommand identifies process-exit / long-running commands whose
@@ -311,10 +327,10 @@ func (q *persistentCommandQueue) runLoopCycle() {
 			q.mu.Unlock()
 			return
 		}
-		headType := q.commands[index].Envelope.Type
+		headEnvelope := q.commands[index].Envelope
 		q.mu.Unlock()
 
-		if batch != nil && isBatchableUserCommand(headType) {
+		if batch != nil && isBatchableUserCommand(headEnvelope) {
 			if q.batchDelay > 0 {
 				time.Sleep(q.batchDelay)
 			}
@@ -420,7 +436,7 @@ func (q *persistentCommandQueue) stepBatch() queueStepResult {
 		q.mu.Unlock()
 		return queueStepNone
 	}
-	if !isBatchableUserCommand(q.commands[index].Envelope.Type) {
+	if !isBatchableUserCommand(q.commands[index].Envelope) {
 		q.mu.Unlock()
 		return queueStepNone
 	}
@@ -432,7 +448,7 @@ func (q *persistentCommandQueue) stepBatch() queueStepResult {
 			selected = nil
 			break
 		}
-		if !isBatchableUserCommand(q.commands[idx].Envelope.Type) {
+		if !isBatchableUserCommand(q.commands[idx].Envelope) {
 			break
 		}
 		selected = append(selected, idx)
@@ -606,7 +622,19 @@ func (q *persistentCommandQueue) saveLocked() error {
 		q.dirty = false
 		return nil
 	}
-	commands := append([]queuedAgentCommand(nil), q.commands...)
+	commands := make([]queuedAgentCommand, 0, len(q.commands))
+	for _, command := range q.commands {
+		if !command.Transient {
+			commands = append(commands, command)
+		}
+	}
+	if len(commands) == 0 {
+		if err := os.Remove(q.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		q.dirty = false
+		return nil
+	}
 	sort.SliceStable(commands, func(i, j int) bool { return commands[i].CreatedAt.Before(commands[j].CreatedAt) })
 	raw, err := json.MarshalIndent(commandQueueJournal{Version: 1, Commands: commands}, "", "  ")
 	if err != nil {

@@ -652,11 +652,12 @@ func nodeName(n store.Node, rc shared.RealizedConfig) string {
 // external 非空时表示该条目来自外部订阅节点（凭据取自 config，不派生用户 UUID）。
 // group 为来源分组名：面板管理节点为空，外部订阅节点为其外部订阅名称。
 type proxyItem struct {
-	node       store.Node
-	rc         shared.RealizedConfig
-	credential string
-	external   *extsub.Node
-	group      string
+	node            store.Node
+	rc              shared.RealizedConfig
+	credential      string // 协议认证凭据（UUID/派生凭据）
+	credentialEmail string // SOCKS/HTTP 统计身份（无冒号安全形式；空则回退 credential）
+	external        *extsub.Node
+	group           string
 	// 设备专属订阅所需的资源元数据：
 	chainID         int64 // 链条目所属链路；单机节点为 0
 	hostServerID    int64 // 认证该条目凭据的服务器（节点/入口端点/出口共享监听）
@@ -877,6 +878,12 @@ func (s *Server) chainSubscriptionItemWithRevisionLookup(chain store.Chain, allo
 // buildProxy 按节点协议构造 mihomo 代理项；uuid 为该订阅用户自己的 UUID（§8/§9）。
 // 节点命名优先使用管理员设置名称；名称为空时回退到 {服务器别名}-{协议}-{端口}。
 func buildProxy(n store.Node, rc shared.RealizedConfig, uuid string) (clashProxy, error) {
+	return buildProxyWithIdentity(n, rc, uuid, uuid)
+}
+
+// buildProxyWithIdentity 与 buildProxy 相同，但允许为 SOCKS/HTTP 指定独立于
+// 凭据密码的协议安全统计身份（username），同时密码使用凭据 ID。
+func buildProxyWithIdentity(n store.Node, rc shared.RealizedConfig, credentialID, identity string) (clashProxy, error) {
 	if rc.Port == 0 {
 		return clashProxy{}, fmt.Errorf("节点 %d 缺少生效端口", n.ID)
 	}
@@ -897,7 +904,7 @@ func buildProxy(n store.Node, rc shared.RealizedConfig, uuid string) (clashProxy
 	}
 	switch n.Protocol {
 	case shared.ProtocolVLESS:
-		p.UUID = uuid
+		p.UUID = credentialID
 		p.Network = rc.Network
 		p.Flow = rc.Flow
 		p.Encryption = rc.Encryption
@@ -913,7 +920,7 @@ func buildProxy(n store.Node, rc shared.RealizedConfig, uuid string) (clashProxy
 		}
 	case shared.ProtocolVMess:
 		zero := 0
-		p.UUID = uuid
+		p.UUID = credentialID
 		p.AlterID = &zero
 		p.Cipher = vmessCipher(n.ConfigTemplate)
 		p.Network = rc.Network
@@ -928,7 +935,7 @@ func buildProxy(n store.Node, rc shared.RealizedConfig, uuid string) (clashProxy
 			applyPlainTransport(&p, rc)
 		}
 	case shared.ProtocolTrojan:
-		p.Password = uuid
+		p.Password = credentialID
 		p.Network = rc.Network
 		if rc.EffectiveSecurity() == shared.SecurityReality {
 			p.SNI = rc.ServerName
@@ -942,21 +949,21 @@ func buildProxy(n store.Node, rc shared.RealizedConfig, uuid string) (clashProxy
 		p.Cipher = rc.Method
 		if shared.Is2022Method(rc.Method) {
 			// 2022-blake3 多用户：客户端密码为 "节点PSK:用户密钥"。
-			p.Password = rc.PSK + ":" + shared.SSUserPassword(uuid, rc.Method)
+			p.Password = rc.PSK + ":" + shared.SSUserPassword(credentialID, rc.Method)
 		} else {
-			p.Password = shared.SSUserPassword(uuid, rc.Method)
+			p.Password = shared.SSUserPassword(credentialID, rc.Method)
 		}
 	case shared.ProtocolSocks:
 		p.Type = "socks5"
-		p.Username = uuid
-		p.Password = uuid
+		p.Username = identity
+		p.Password = credentialID
 	case shared.ProtocolHTTP:
-		p.Username = uuid
-		p.Password = uuid
+		p.Username = identity
+		p.Password = credentialID
 		p.UDP = false
 	case shared.ProtocolHysteria2:
 		p.Type = "hysteria2" // mihomo 类型名
-		p.Password = shared.Hy2UserPassword(uuid)
+		p.Password = shared.Hy2UserPassword(credentialID)
 		p.SNI = rc.SNI
 		if rc.CertSHA256 != "" {
 			p.Fingerprint = rc.CertSHA256 // 自签：证书 sha256 pin（mihomo fingerprint）

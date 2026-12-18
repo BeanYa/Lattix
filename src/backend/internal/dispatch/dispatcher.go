@@ -545,7 +545,10 @@ func (d *Dispatcher) send(ctx context.Context, serverID int64, env shared.Envelo
 			return fmt.Errorf("dispatch: encode outbound envelope type=%s: %w", env.Type, err)
 		}
 		if len(payload) > shared.MaxChunkedMessageBytes {
-			return ws.FrameTooLargeError(len(payload), shared.MaxChunkedMessageBytes)
+			if !d.serverSupportsSyncChunks(ctx, serverID) {
+				return ws.FrameTooLargeError(len(payload), shared.MaxChunkedMessageBytes)
+			}
+			return d.sendChunkedEnvelope(ctx, serverID, env)
 		}
 	}
 	return d.req.Send(ctx, serverID, env)
@@ -1327,11 +1330,14 @@ func (d *Dispatcher) OpenSession(ctx context.Context, auth ws.AuthResult, p shar
 	if err := d.st.TouchServer(ctx, srv.ID, p.XrayVersion, p.AgentVersion, remoteAddr, learnedAddr, nicAddrs); err != nil {
 		log.Printf("dispatch: touch server %d: %v", srv.ID, err)
 	}
-	capabilities := ""
+	var capabilities []string
 	if auth.Capabilities.SupportsDeviceCredentials() {
-		capabilities = shared.CapabilityDeviceCredentialsV1
+		capabilities = append(capabilities, shared.CapabilityDeviceCredentialsV1)
 	}
-	if err := d.st.SetServerCapabilities(ctx, srv.ID, capabilities); err != nil {
+	if auth.Capabilities.SupportsSyncChunks() {
+		capabilities = append(capabilities, shared.CapabilitySyncChunksV1)
+	}
+	if err := d.st.SetServerCapabilities(ctx, srv.ID, strings.Join(capabilities, ",")); err != nil {
 		log.Printf("dispatch: set server %d capabilities: %v", srv.ID, err)
 	}
 	// 地址列表双族采集（§9）：访问流学到的公网地址居首，NIC 公网地址全部并入去重，
@@ -1474,18 +1480,26 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 	if err := d.st.ResetSentCommands(ctx, serverID); err != nil {
 		log.Printf("dispatch: reset sent commands for server %d: %v", serverID, err)
 	}
-	d.Flush(ctx, serverID)
-	// 设备凭据同步（旧 Agent 跳过）：补齐节点设备凭据并兜底清理已撤销身份。
+	// 能力判定必须先于 Flush：降级到旧 Agent 时先剥离/取消旧排队命令里的设备与
+	// 权威同步字段，避免把当前 Agent 不认识的载荷发出去；升级/新版重连先作废旧
+	// 端点快照命令，再以新 generation 重算。
 	deviceCapable := d.serverSupportsDeviceCredentials(ctx, serverID)
 	prevCapability, seenCapability := d.deviceCapabilityActive.Load(serverID)
 	prevSupported, _ := prevCapability.(bool)
 	capabilityChanged := !seenCapability || prevSupported != deviceCapable
 	d.deviceCapabilityActive.Store(serverID, deviceCapable)
+	if !deviceCapable {
+		d.sanitizeQueuedCommandsForLegacyAgent(ctx, serverID)
+	}
+	if deviceCapable {
+		d.cancelQueuedEndpointApplies(ctx, serverID, "superseded by Agent reconnect authoritative sync")
+	}
 	if deviceCapable {
 		if syncErr := d.syncServerCredentials(ctx, serverID); syncErr != nil {
 			log.Printf("dispatch: sync device credentials server %d: %v", serverID, syncErr)
 		}
 	}
+	d.Flush(ctx, serverID)
 	if capabilityChanged && d.events.OnAgentCapabilitiesChanged != nil {
 		d.events.OnAgentCapabilitiesChanged(ctx, serverID)
 	}
@@ -1505,7 +1519,7 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 		endpoints, err = d.st.NonActiveEndpointsByServer(ctx, serverID)
 	default:
 		endpoints, err = d.st.SharedEndpointsByServer(ctx, serverID)
-		if !alreadySynced {
+		if !alreadySynced || capabilityChanged {
 			if nodeErr := d.provisionCatalogNodes(ctx, serverID); nodeErr != nil {
 				log.Printf("dispatch: provision catalog nodes on server %d: %v", serverID, nodeErr)
 				d.catalogAccessSynced.Delete(serverID)

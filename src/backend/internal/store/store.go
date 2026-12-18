@@ -438,6 +438,7 @@ CREATE TABLE IF NOT EXISTS user_devices (
     sub_token         TEXT    NOT NULL UNIQUE,
     generation_status TEXT    NOT NULL DEFAULT 'pending', -- pending|ready|error
     generation_error  TEXT    NOT NULL DEFAULT '',
+    sync_error        TEXT    NOT NULL DEFAULT '',        -- 设备凭据下发失败原因（非敏感，可重试/重连补偿）
     created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     revoked_at        DATETIME
@@ -482,6 +483,16 @@ CREATE TABLE IF NOT EXISTS published_device_subscription_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_device_subscription_snapshots_device
     ON device_subscription_snapshots(device_id, revision DESC);
+
+-- 权威同步代际（事项 26 复核）：节点/共享端点的全量期望状态带单调 generation，
+-- Agent 拒绝旧代际/同代不同摘要，防止旧排队同步覆盖新撤销。按 (server_id, scope)
+-- 原子自增；scope 形如 node:<id> / endpoint:<id>。
+CREATE TABLE IF NOT EXISTS sync_generations (
+    server_id  INTEGER NOT NULL,
+    scope      TEXT    NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (server_id, scope)
+);
 
 -- 主机遥测（§13）：每服务器一行，最新值。
 CREATE TABLE IF NOT EXISTS server_metrics (

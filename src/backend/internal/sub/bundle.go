@@ -230,12 +230,16 @@ func (s *Server) compileNodesWithCatalog(ctx context.Context, items []proxyItem,
 		if credential == "" {
 			credential = uuid
 		}
-		clash, err := buildProxy(item.node, item.rc, credential)
+		identity := item.credentialEmail
+		if identity == "" {
+			identity = credential
+		}
+		clash, err := buildProxyWithIdentity(item.node, item.rc, credential, identity)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("节点「%s」构造 clash 代理失败：%v", item.node.Name, err))
 			continue
 		}
-		singbox, err := buildSbOutbound(item.node, item.rc, credential)
+		singbox, err := buildSbOutboundWithIdentity(item.node, item.rc, credential, identity)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("节点「%s」构造 sing-box 出站失败：%v", item.node.Name, err))
 			continue

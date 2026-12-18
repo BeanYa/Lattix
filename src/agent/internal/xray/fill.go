@@ -96,7 +96,16 @@ func (m *Manager) fillTemplateWithClients(port int, tag string, vc shared.Virtua
 		for _, u := range userUUIDs {
 			clients = append(clients, clientEntry(vc.Protocol, vc.Flow, vc.Method, u))
 		}
-		clientsJSON, err := json.Marshal(clients)
+		rawClients := make([]json.RawMessage, 0, len(clients))
+		for _, entry := range clients {
+			raw, marshalErr := json.Marshal(entry)
+			if marshalErr != nil {
+				return nil, nil, marshalErr
+			}
+			rawClients = append(rawClients, raw)
+		}
+		rawClients, _ = ensureDenyAccounts(vc.Protocol, rawClients)
+		clientsJSON, err := json.Marshal(rawClients)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -237,7 +246,7 @@ func clientCredentialEntry(protocol, flow, method string, credential shared.Clie
 		if user == "" {
 			user = credential.ID
 		}
-		return map[string]any{"user": user, "pass": credential.ID}
+		return map[string]any{"user": user, "pass": credential.ID, "level": 0}
 	default: // vless
 		e := map[string]any{"id": credential.ID, "email": email, "level": 0}
 		if flow != "" {

@@ -799,17 +799,27 @@ func (s *Store) SetServerCapabilities(ctx context.Context, id int64, abilities s
 	return err
 }
 
-// SupportsDeviceCredentials 报告服务器最近一次握手的 Agent 是否声明设备凭据能力。
-func (srv Server) SupportsDeviceCredentials() bool {
+// HasCapability 报告服务器最近一次握手的 Agent 是否声明指定能力。
+func (srv Server) HasCapability(name string) bool {
 	if srv.IsExternal() {
 		return false
 	}
 	for _, item := range strings.Split(srv.AgentCapabilities, ",") {
-		if strings.TrimSpace(item) == shared.CapabilityDeviceCredentialsV1 {
+		if strings.TrimSpace(item) == name {
 			return true
 		}
 	}
 	return false
+}
+
+// SupportsDeviceCredentials 报告服务器最近一次握手的 Agent 是否声明设备凭据能力。
+func (srv Server) SupportsDeviceCredentials() bool {
+	return srv.HasCapability(shared.CapabilityDeviceCredentialsV1)
+}
+
+// SupportsSyncChunks 报告服务器最近一次握手的 Agent 是否支持应用层分段同步。
+func (srv Server) SupportsSyncChunks() bool {
+	return srv.HasCapability(shared.CapabilitySyncChunksV1)
 }
 
 // UpdateServerVersion 仅更新 xray 版本（telemetry 周期携带，升级后据此刷新展示，§13）。

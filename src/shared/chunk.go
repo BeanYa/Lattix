@@ -111,6 +111,11 @@ func (c Capabilities) SupportsDeviceCredentials() bool {
 	return c.Has(CapabilityDeviceCredentialsV1)
 }
 
+// SupportsSyncChunks 报告能力集合是否声明 sync_chunks_v1（应用层分段同步）。
+func (c Capabilities) SupportsSyncChunks() bool {
+	return c.Has(CapabilitySyncChunksV1)
+}
+
 // FormatCapabilities 将能力名序列化为握手头取值（去重、保序）。
 func FormatCapabilities(names ...string) string {
 	seen := make(map[string]bool, len(names))

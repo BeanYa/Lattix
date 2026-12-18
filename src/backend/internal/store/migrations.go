@@ -47,7 +47,9 @@ import (
 // 一次性清理上一跳/下一跳超时触发器及其孤儿备选节点，并同步清理编排模板。
 // v43: 在线 IP 与在线设备（事项 26）——users 设备表 user_devices 与设备专属订阅
 // 快照表（随 Schema 建表）；servers.agent_capabilities 记录握手能力（旧 Agent 明确降级）。
-const schemaVersion = 43
+// v44: 权威同步代际表 sync_generations（随 Schema 幂等建表），用于节点/共享端点全量
+// 期望状态的旧版本保护；旧库启动时由 Schema 的 IF NOT EXISTS 自动补齐。
+const schemaVersion = 44
 
 type columnMigration struct {
 	name       string
@@ -313,6 +315,11 @@ func migrateSchema(tx sqlTx) error {
 		return err
 	}
 	if err := migrateLegacyOrchestrationTriggers(tx); err != nil {
+		return err
+	}
+	if _, err := ensureColumns(tx, "user_devices", []columnMigration{
+		{"sync_error", "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
 		return err
 	}
 	return migratePerformanceIndexes(tx)

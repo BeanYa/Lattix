@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lattix/backend/internal/store"
+	"lattix/shared"
 )
 
 // buildDeviceBundle 为单台设备构建订阅渲染输入：沿用用户的可见性、模板、分流策略
@@ -55,8 +56,10 @@ func (s *Server) buildDeviceBundle(ctx context.Context, device *store.UserDevice
 			}
 		}
 		scope := fmt.Sprintf("node:%d", item.node.ID)
+		chainID := int64(0)
 		if item.chainID != 0 && (item.sharedEntry || item.serviceEndpoint) {
 			scope = fmt.Sprintf("chain:%d", item.chainID)
+			chainID = item.chainID
 		}
 		credential := store.DeviceCredential(device.Secret, scope)
 		if credential == "" {
@@ -64,6 +67,9 @@ func (s *Server) buildDeviceBundle(ctx context.Context, device *store.UserDevice
 			continue
 		}
 		item.credential = credential
+		// SOCKS/HTTP accounts 使用无冒号安全统计身份（HTTP Basic 用户名不可含冒号），
+		// 其余协议保持 device:<public_id>[:<chain_id>]；客户端与服务端同源。
+		item.credentialEmail = shared.FormatDeviceIdentityForProtocol(item.node.Protocol, device.PublicID, chainID)
 		deviceItems = append(deviceItems, item)
 	}
 	nodes, compileWarnings, err := s.compileNodesWithCatalog(ctx, deviceItems, "", catalog)
@@ -269,7 +275,11 @@ func (s *Server) ServeDeviceHTTP(w http.ResponseWriter, r *http.Request) {
 	if isSubscriptionFormat(format) {
 		lookupFormat = format
 	} else if base, pre := strings.CutSuffix(format, "-pre"); pre && isSubscriptionFormat(base) {
-		lookupFormat = base + "-pre"
+		// 设备专属快照只发布最终格式（不含 -pre 调试预览）；明确返回 400，避免客户端
+		// 误以为 503 是暂时性发布延迟而无限重试。
+		w.Header().Set("Retry-After", "")
+		http.Error(w, "device subscription does not support -pre preview format; use a final format\n", http.StatusBadRequest)
+		return
 	}
 	w.Header().Set("Content-Disposition", s.subContentDisposition(r, user))
 	s.rememberBaseURL(s.base(r))

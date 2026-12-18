@@ -553,6 +553,11 @@ func (d *Dispatcher) enqueueEndpointCleanupTask(ctx context.Context, failedRevis
 			_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
 			return nil
 		}
+		generation, genErr := d.st.NextSyncGeneration(ctx, server.ID, fmt.Sprintf("endpoint:%d", ep.ID))
+		if genErr != nil {
+			return genErr
+		}
+		payload.SyncGeneration = generation
 		if err := d.efsm.Transition(ctx, ep.ID, store.EndpointStatusApplying, "回滚清理失败 revision 端点路由", nil); err != nil {
 			return err
 		}
@@ -611,9 +616,13 @@ func (d *Dispatcher) buildPublishedPieceRestoreSpec(ctx context.Context, publish
 		if len(snapshot.Hops) > 0 {
 			exitServerID = snapshot.Hops[len(snapshot.Hops)-1].ServerID
 		}
+		clients, clientErr := d.nodeDeviceClients(ctx, exitServerID, ref.PieceID)
+		if clientErr != nil {
+			return restoreCommandSpec{}, clientErr
+		}
 		payload := shared.ApplyNodePayload{
 			RevisionID: published.ID, NodeID: ref.PieceID, Config: vc, UserUUIDs: uuids,
-			Clients:        d.nodeDeviceClients(ctx, exitServerID, ref.PieceID),
+			Clients:        clients,
 			DestCandidates: d.opts.DestCandidates,
 		}
 		if exitServerID != 0 {
