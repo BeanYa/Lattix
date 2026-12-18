@@ -749,8 +749,8 @@ func TestOpenMigratesV39PublishOutboxAndRollbackTable(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 42 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 43 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 43", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "publish_outbox",
 		"event_key", "kind", "target_id", "payload", "status", "attempts",
@@ -874,8 +874,8 @@ func TestOpenMigratesV40SubscriptionContentAddressedStorage(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 42 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 43 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 43", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "subscription_snapshots", "base_url")
 	assertColumns(t, st.db, "subscription_files", "content_sha256")
@@ -1102,8 +1102,8 @@ func TestOpenMigratesV41OrchestrationTriggerConfig(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 42 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 43 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 43", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "chain_hop_graph_nodes", "trigger_config")
 	upgradedSchema := captureOrchestrationGraphSchema(t, st.db)

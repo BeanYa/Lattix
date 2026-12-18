@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"lattix/shared"
 )
 
 const DefaultTrafficTimezone = "Asia/Shanghai"
@@ -61,6 +63,7 @@ type chainTrafficMeta struct {
 type publishedChainCatalog struct {
 	byServiceNode   map[[2]int64]chainTrafficMeta // {serverID, nodeID}
 	byHop           map[[2]int64]chainTrafficMeta // {serverID, hopID}
+	byChain         map[int64]chainTrafficMeta    // chainID（设备身份按链路后缀归属）
 	externalByChain map[int64]externalExitOwner
 }
 
@@ -90,6 +93,7 @@ func (s *Store) loadPublishedChainCatalog(ctx context.Context, tx sqlTx) (*publi
 	catalog := &publishedChainCatalog{
 		byServiceNode:   make(map[[2]int64]chainTrafficMeta),
 		byHop:           make(map[[2]int64]chainTrafficMeta),
+		byChain:         make(map[int64]chainTrafficMeta),
 		externalByChain: make(map[int64]externalExitOwner),
 	}
 	for rows.Next() {
@@ -108,6 +112,7 @@ func (s *Store) loadPublishedChainCatalog(ctx context.Context, tx sqlTx) (*publi
 			chainID: id, revisionID: publishedID, exitHopID: exit.HopID,
 			multiplier: milli, sharedEntry: snapshot.EndpointID != 0,
 		}
+		catalog.byChain[id] = meta
 		if serviceNodeID != 0 && snapshot.ServiceNodeID == serviceNodeID {
 			key := [2]int64{snapshot.ServiceServerID, serviceNodeID}
 			if _, exists := catalog.byServiceNode[key]; !exists {
@@ -129,29 +134,56 @@ func (s *Store) loadPublishedChainCatalog(ctx context.Context, tx sqlTx) (*publi
 
 // loadFrameAccessOwners 在同一写事务内批量加载本服务器共享端点上的用户分配与链访问
 // 元数据，使一帧内多用户 access/group 计数不必逐条 JOIN 查询且与游标写入同快照。
-func (s *Store) loadFrameAccessOwners(ctx context.Context, tx sqlTx, serverID int64, needAccess, needGroup bool) (map[int64]accessChainOwner, map[int64]chainAccessMeta, error) {
+func (s *Store) loadFrameAccessOwners(ctx context.Context, tx sqlTx, serverID int64, needAccess, needGroup bool, devicePublicIDs []string) (map[int64]accessChainOwner, map[int64]chainAccessMeta, map[string]string, error) {
 	owners := make(map[int64]accessChainOwner)
 	groupChains := make(map[int64]chainAccessMeta)
+	deviceUsers := make(map[string]string, len(devicePublicIDs))
+	if len(devicePublicIDs) > 0 {
+		rows, err := tx.QueryContext(ctx, `SELECT d.public_id, u.uuid FROM user_devices d
+			JOIN users u ON u.id = d.user_id`)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		wanted := make(map[string]struct{}, len(devicePublicIDs))
+		for _, id := range devicePublicIDs {
+			wanted[id] = struct{}{}
+		}
+		for rows.Next() {
+			var publicID, userUUID string
+			if err := rows.Scan(&publicID, &userUUID); err != nil {
+				rows.Close()
+				return nil, nil, nil, err
+			}
+			if _, ok := wanted[publicID]; ok {
+				deviceUsers[publicID] = userUUID
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		rows.Close()
+	}
 	if needAccess {
 		rows, err := tx.QueryContext(ctx, `SELECT a.id, u.uuid, c.id, c.published_revision_id, c.traffic_multiplier_milli
 			FROM user_chain_assignments a JOIN users u ON u.id=a.user_id
 			JOIN chains c ON c.id=a.chain_id JOIN shared_endpoints e ON e.id=c.endpoint_id
 			WHERE e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`, serverID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for rows.Next() {
 			var assignmentID int64
 			var owner accessChainOwner
 			if err := rows.Scan(&assignmentID, &owner.userUUID, &owner.chainID, &owner.revisionID, &owner.multiplier); err != nil {
 				rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			owners[assignmentID] = owner
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		rows.Close()
 	}
@@ -160,24 +192,24 @@ func (s *Store) loadFrameAccessOwners(ctx context.Context, tx sqlTx, serverID in
 			FROM chains c JOIN shared_endpoints e ON e.id=c.endpoint_id
 			WHERE e.server_id=? AND c.published_revision_id!=0 AND c.deleted_at IS NULL`, serverID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for rows.Next() {
 			var chainID int64
 			var meta chainAccessMeta
 			if err := rows.Scan(&chainID, &meta.revisionID, &meta.multiplier); err != nil {
 				rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			groupChains[chainID] = meta
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		rows.Close()
 	}
-	return owners, groupChains, nil
+	return owners, groupChains, deviceUsers, nil
 }
 
 func (s *Store) ApplyTrafficSnapshot(ctx context.Context, serverID int64, instanceID string, counters []TrafficCounterSnapshot, sampledAt time.Time) error {
@@ -219,6 +251,8 @@ func (s *Store) applyTrafficSnapshotTx(ctx context.Context, tx telemetryPrepareT
 	bucketTS := sampledAt.UTC().Truncate(time.Minute).Unix()
 
 	needAccess, needGroup := false, false
+	var devicePublicIDs []string
+	seenDeviceID := map[string]bool{}
 	for _, counter := range counters {
 		if counter.User == "" {
 			continue
@@ -228,9 +262,14 @@ func (s *Store) applyTrafficSnapshotTx(ctx context.Context, tx telemetryPrepareT
 			needAccess = true
 		case strings.HasPrefix(counter.User, "group:"):
 			needGroup = true
+		case strings.HasPrefix(counter.User, shared.DeviceIdentityPrefix):
+			if identity, ok := shared.ParseDeviceIdentity(counter.User); ok && !seenDeviceID[identity.PublicID] {
+				seenDeviceID[identity.PublicID] = true
+				devicePublicIDs = append(devicePublicIDs, identity.PublicID)
+			}
 		}
 	}
-	accessOwners, groupChains, err := s.loadFrameAccessOwners(ctx, tx, serverID, needAccess, needGroup)
+	accessOwners, groupChains, deviceUsers, err := s.loadFrameAccessOwners(ctx, tx, serverID, needAccess, needGroup, devicePublicIDs)
 	if err != nil {
 		return err
 	}
@@ -384,6 +423,24 @@ func (s *Store) applyTrafficSnapshotTx(ctx context.Context, tx telemetryPrepareT
 				revisionID = owner.revisionID
 				multiplier = owner.multiplier
 				access = true
+			case strings.HasPrefix(counter.User, shared.DeviceIdentityPrefix):
+				identity, ok := shared.ParseDeviceIdentity(counter.User)
+				if !ok {
+					continue
+				}
+				deviceUserUUID, known := deviceUsers[identity.PublicID]
+				if !known {
+					continue
+				}
+				userUUID = deviceUserUUID
+				if identity.ChainID > 0 {
+					if meta, ok := catalog.byChain[identity.ChainID]; ok {
+						chainID = identity.ChainID
+						revisionID = meta.revisionID
+						multiplier = meta.multiplier
+						access = true
+					}
+				}
 			}
 			addTraffic(0, userUUID, up, down)
 			addStat(serverID, "user", userUUID, up, down)

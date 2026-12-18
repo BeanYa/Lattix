@@ -49,6 +49,7 @@ type Server struct {
 	LastSeenAt               *time.Time
 	XrayVersion              string
 	AgentVersion             string     // session.open 上报的 agent 版本（§18 升级管理）
+	AgentCapabilities        string     // 最近一次握手声明的能力（逗号分隔；旧 Agent 为空）
 	Address                  string     // 默认公网地址（session.open 时按 WS RemoteAddr 记录，订阅用，§9）
 	Addresses                string     // 公网地址列表 JSON 字符串数组（§9；含默认地址，访问流学习 + NIC 上报合并）
 	AddressMode              string     // auto|manual；manual 地址不被后续 session.open 覆盖
@@ -87,14 +88,14 @@ type Server struct {
 }
 
 // serverCols 是 Server 各字段对应的列清单。
-const serverCols = `id, alias, token, last_seen_at, xray_version, agent_version, address, addresses, address_mode, learned_addr, nic_addresses, config_drift, machine_type, allowed_ports, tags, country_code, location, non_direct, kind, external_link, external_config, panel_latency_ms, panel_probed_at, credential_epoch, credential_committed, credential_pending_token, credential_exchange_id, last_connected_at, last_disconnected_at, last_reconnected_at, reconnect_count, last_disconnect_reason, agent_settings_revision, agent_settings_error, agent_settings_reported_at, custom_settings, server_settings_revision, server_settings_error, server_settings_reported_at, sort_order, created_at`
+const serverCols = `id, alias, token, last_seen_at, xray_version, agent_version, agent_capabilities, address, addresses, address_mode, learned_addr, nic_addresses, config_drift, machine_type, allowed_ports, tags, country_code, location, non_direct, kind, external_link, external_config, panel_latency_ms, panel_probed_at, credential_epoch, credential_committed, credential_pending_token, credential_exchange_id, last_connected_at, last_disconnected_at, last_reconnected_at, reconnect_count, last_disconnect_reason, agent_settings_revision, agent_settings_error, agent_settings_reported_at, custom_settings, server_settings_revision, server_settings_error, server_settings_reported_at, sort_order, created_at`
 
 func scanServer(row interface{ Scan(...any) error }) (*Server, error) {
 	var srv Server
 	var lastSeen, lastConnected, lastDisconnected, lastReconnected, settingsReported, serverSettingsReported, panelProbed sql.NullTime
 	var panelLatency sql.NullInt64
 	var xrayVer, agentVer sql.NullString
-	err := row.Scan(&srv.ID, &srv.Alias, &srv.Token, &lastSeen, &xrayVer, &agentVer, &srv.Address, &srv.Addresses, &srv.AddressMode, &srv.LearnedAddr, &srv.NICAddresses, &srv.ConfigDrift, &srv.MachineType, &srv.AllowedPorts, &srv.Tags, &srv.CountryCode, &srv.Location, &srv.NonDirect, &srv.Kind, &srv.ExternalLink, &srv.ExternalConfig, &panelLatency, &panelProbed, &srv.CredentialEpoch, &srv.CredentialCommitted, &srv.CredentialPendingToken, &srv.CredentialExchangeID, &lastConnected, &lastDisconnected, &lastReconnected, &srv.ReconnectCount, &srv.LastDisconnectReason, &srv.AgentSettingsRevision, &srv.AgentSettingsError, &settingsReported, &srv.CustomSettings, &srv.ServerSettingsRevision, &srv.ServerSettingsError, &serverSettingsReported, &srv.SortOrder, &srv.CreatedAt)
+	err := row.Scan(&srv.ID, &srv.Alias, &srv.Token, &lastSeen, &xrayVer, &agentVer, &srv.AgentCapabilities, &srv.Address, &srv.Addresses, &srv.AddressMode, &srv.LearnedAddr, &srv.NICAddresses, &srv.ConfigDrift, &srv.MachineType, &srv.AllowedPorts, &srv.Tags, &srv.CountryCode, &srv.Location, &srv.NonDirect, &srv.Kind, &srv.ExternalLink, &srv.ExternalConfig, &panelLatency, &panelProbed, &srv.CredentialEpoch, &srv.CredentialCommitted, &srv.CredentialPendingToken, &srv.CredentialExchangeID, &lastConnected, &lastDisconnected, &lastReconnected, &srv.ReconnectCount, &srv.LastDisconnectReason, &srv.AgentSettingsRevision, &srv.AgentSettingsError, &settingsReported, &srv.CustomSettings, &srv.ServerSettingsRevision, &srv.ServerSettingsError, &serverSettingsReported, &srv.SortOrder, &srv.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -789,6 +790,26 @@ func (s *Store) TouchServer(ctx context.Context, id int64, xrayVersion, agentVer
 		`UPDATE servers SET last_seen_at = CURRENT_TIMESTAMP, xray_version = ?, agent_version = ?, address = ?, learned_addr = ?, nic_addresses = ? WHERE id = ?`,
 		xrayVersion, agentVersion, address, learnedAddr, nicAddrs, id)
 	return err
+}
+
+// SetServerCapabilities 记录 Agent 握手声明的能力集合（逗号分隔），
+// 旧 Agent 未声明时写入空串；用于设备凭据能力门控（旧 Agent 明确降级）。
+func (s *Store) SetServerCapabilities(ctx context.Context, id int64, abilities string) error {
+	_, err := s.conn.ExecContext(ctx, `UPDATE servers SET agent_capabilities = ? WHERE id = ?`, abilities, id)
+	return err
+}
+
+// SupportsDeviceCredentials 报告服务器最近一次握手的 Agent 是否声明设备凭据能力。
+func (srv Server) SupportsDeviceCredentials() bool {
+	if srv.IsExternal() {
+		return false
+	}
+	for _, item := range strings.Split(srv.AgentCapabilities, ",") {
+		if strings.TrimSpace(item) == shared.CapabilityDeviceCredentialsV1 {
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateServerVersion 仅更新 xray 版本（telemetry 周期携带，升级后据此刷新展示，§13）。

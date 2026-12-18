@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -208,7 +209,16 @@ func (c *HotClient) QueryOnlineUsers() ([]shared.OnlineUserStat, error) {
 					continue
 				}
 				stat.IPs = append(stat.IPs, ip.Ip)
+				if ip.LastSeen > 0 {
+					if stat.LastSeen == nil {
+						stat.LastSeen = map[string]int64{}
+					}
+					if ip.LastSeen > stat.LastSeen[ip.Ip] {
+						stat.LastSeen[ip.Ip] = ip.LastSeen
+					}
+				}
 			}
+			sort.Strings(stat.IPs)
 			out = append(out, stat)
 		}
 		return nil
@@ -240,9 +250,18 @@ func queryOnlineUsersLegacy(ctx context.Context, client statscommand.StatsServic
 			continue
 		}
 		stat := shared.OnlineUserStat{User: email}
-		for ip := range ipsResp.GetIps() {
+		for ip, lastSeen := range ipsResp.GetIps() {
 			stat.IPs = append(stat.IPs, ip)
+			if lastSeen > 0 {
+				if stat.LastSeen == nil {
+					stat.LastSeen = map[string]int64{}
+				}
+				if lastSeen > stat.LastSeen[ip] {
+					stat.LastSeen[ip] = lastSeen
+				}
+			}
 		}
+		sort.Strings(stat.IPs)
 		out = append(out, stat)
 	}
 	return out, nil
@@ -281,30 +300,47 @@ func (c *HotClient) RemoveInbound(tag string) error {
 // AddUser 向指定 inbound 热加入一个用户（AlterInbound AddUserOperation，零重启，§6）。
 // 仅 vless/vmess/trojan 支持热操作；其余协议返回错误，由 Manager 回退重启兜底。
 func (c *HotClient) AddUser(tag string, p shared.UserNodeParams, uuid string) error {
-	return c.alterUser(tag, p, uuid, true)
+	return c.AddUserCredential(tag, p, shared.ClientCredential{ID: uuid, Email: uuid})
 }
 
 // RemoveUser 从指定 inbound 热移除一个用户（RemoveUserOperation 按 email 匹配）。
 func (c *HotClient) RemoveUser(tag string, p shared.UserNodeParams, uuid string) error {
-	return c.alterUser(tag, p, uuid, false)
+	return c.RemoveUserCredential(tag, p, shared.ClientCredential{ID: uuid, Email: uuid})
 }
 
-func (c *HotClient) alterUser(tag string, p shared.UserNodeParams, uuid string, add bool) error {
+// AddUserCredential 热加入带独立凭据/统计身份的用户（设备专属凭据）。
+func (c *HotClient) AddUserCredential(tag string, p shared.UserNodeParams, credential shared.ClientCredential) error {
+	return c.alterCredential(tag, p, credential, true)
+}
+
+// RemoveUserCredential 按统计身份（email）热移除用户；设备身份只需 Email。
+func (c *HotClient) RemoveUserCredential(tag string, p shared.UserNodeParams, credential shared.ClientCredential) error {
+	return c.alterCredential(tag, p, credential, false)
+}
+
+func (c *HotClient) alterCredential(tag string, p shared.UserNodeParams, credential shared.ClientCredential, add bool) error {
 	if p.Protocol != shared.ProtocolVLESS &&
 		p.Protocol != shared.ProtocolVMess && p.Protocol != shared.ProtocolTrojan {
 		return fmt.Errorf("协议 %s 不支持热操作用户", p.Protocol)
+	}
+	identity := credential.Email
+	if identity == "" {
+		identity = credential.ID
+	}
+	if add && credential.ID == "" {
+		return fmt.Errorf("热加用户缺少凭据 ID")
 	}
 	return c.call(func(ctx context.Context, h command.HandlerServiceClient) error {
 		var op *serial.TypedMessage
 		if add {
 			op = serial.ToTypedMessage(&command.AddUserOperation{
 				User: &protocol.User{
-					Email:   uuid,
-					Account: userAccount(p, uuid),
+					Email:   identity,
+					Account: userAccount(p, credential.ID),
 				},
 			})
 		} else {
-			op = serial.ToTypedMessage(&command.RemoveUserOperation{Email: uuid})
+			op = serial.ToTypedMessage(&command.RemoveUserOperation{Email: identity})
 		}
 		if _, err := h.AlterInbound(ctx, &command.AlterInboundRequest{Tag: tag, Operation: op}); err != nil {
 			return fmt.Errorf("AlterInbound(%s): %w", tag, err)
@@ -314,13 +350,13 @@ func (c *HotClient) alterUser(tag string, p shared.UserNodeParams, uuid string, 
 }
 
 // userAccount 按协议构造热加用户的 account（与 config 文件中的用户条目一致）。
-func userAccount(p shared.UserNodeParams, uuid string) *serial.TypedMessage {
+func userAccount(p shared.UserNodeParams, credentialID string) *serial.TypedMessage {
 	switch p.Protocol {
 	case shared.ProtocolVMess:
-		return serial.ToTypedMessage(&vmess.Account{Id: uuid})
+		return serial.ToTypedMessage(&vmess.Account{Id: credentialID})
 	case shared.ProtocolTrojan:
-		return serial.ToTypedMessage(&trojan.Account{Password: uuid})
+		return serial.ToTypedMessage(&trojan.Account{Password: credentialID})
 	default: // vless
-		return serial.ToTypedMessage(&vless.Account{Id: uuid, Flow: p.Flow})
+		return serial.ToTypedMessage(&vless.Account{Id: credentialID, Flow: p.Flow})
 	}
 }

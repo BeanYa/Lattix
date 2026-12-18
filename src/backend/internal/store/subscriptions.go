@@ -922,6 +922,8 @@ func pruneCandidateSubscriptionBlobsTx(ctx context.Context, tx sqlTx, candidates
 			WHERE sha256 IN (` + strings.Join(placeholders, ",") + `)
 			AND NOT EXISTS (SELECT 1 FROM subscription_files f WHERE f.content_sha256 = subscription_content_blobs.sha256)
 			AND NOT EXISTS (SELECT 1 FROM subscription_rule_files r WHERE r.content_sha256 = subscription_content_blobs.sha256)
+			AND NOT EXISTS (SELECT 1 FROM device_subscription_files df WHERE df.content_sha256 = subscription_content_blobs.sha256)
+			AND NOT EXISTS (SELECT 1 FROM device_subscription_rule_files dr WHERE dr.content_sha256 = subscription_content_blobs.sha256)
 			AND NOT EXISTS (SELECT 1 FROM subscription_rule_artifact_cache c WHERE c.content_sha256 = subscription_content_blobs.sha256)`
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return fmt.Errorf("prune subscription content blobs: %w", err)
@@ -950,6 +952,8 @@ func (s *Store) PruneOrphanSubscriptionBlobs(ctx context.Context, minAge time.Du
 	if _, err := tx.ExecContext(ctx, `DELETE FROM subscription_rule_artifact_cache
 		WHERE NOT EXISTS (SELECT 1 FROM subscription_rule_files rf
 			WHERE rf.source_sha256 = subscription_rule_artifact_cache.source_sha256)
+		AND NOT EXISTS (SELECT 1 FROM device_subscription_rule_files drf
+			WHERE drf.source_sha256 = subscription_rule_artifact_cache.source_sha256)
 		AND NOT EXISTS (SELECT 1 FROM subscription_template_rules tr
 			WHERE tr.content_sha256 = subscription_rule_artifact_cache.source_sha256)`); err != nil {
 		return 0, fmt.Errorf("prune subscription rule artifact cache: %w", err)
@@ -957,6 +961,8 @@ func (s *Store) PruneOrphanSubscriptionBlobs(ctx context.Context, minAge time.Du
 	query := `DELETE FROM subscription_content_blobs
 		WHERE NOT EXISTS (SELECT 1 FROM subscription_files f WHERE f.content_sha256 = subscription_content_blobs.sha256)
 		AND NOT EXISTS (SELECT 1 FROM subscription_rule_files r WHERE r.content_sha256 = subscription_content_blobs.sha256)
+		AND NOT EXISTS (SELECT 1 FROM device_subscription_files df WHERE df.content_sha256 = subscription_content_blobs.sha256)
+		AND NOT EXISTS (SELECT 1 FROM device_subscription_rule_files dr WHERE dr.content_sha256 = subscription_content_blobs.sha256)
 		AND NOT EXISTS (SELECT 1 FROM subscription_rule_artifact_cache c WHERE c.content_sha256 = subscription_content_blobs.sha256)`
 	args := []any{}
 	if minAge > 0 {

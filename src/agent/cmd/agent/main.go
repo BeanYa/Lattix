@@ -506,7 +506,8 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	header.Set("Authorization", "Bearer "+token)
 	// 声明本 Agent 支持的大帧分片能力：旧版 Panel 会忽略未知 HTTP 头（能力集为空），
 	// 仅当新版 Panel 在握手响应头返回 frame_chunk_v1 时才启用分片发送/接收。
-	header.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(shared.CapabilityFrameChunkV1))
+	header.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(
+		shared.CapabilityFrameChunkV1, shared.CapabilityDeviceCredentialsV1))
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), wsDialTimeout)
 	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, panel, header)
 	cancelDial()
@@ -1129,8 +1130,8 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("node.apply request_id=%s node=%d users=%d", env.RequestID, p.NodeID, len(p.UserUUIDs))
-		realized, err := ctx.mgr.ApplyNode(p.NodeID, p.Config, p.UserUUIDs, p.DestCandidates, p.PortCandidates)
+		log.Printf("node.apply request_id=%s node=%d users=%d clients=%d", env.RequestID, p.NodeID, len(p.UserUUIDs), len(p.Clients))
+		realized, err := ctx.mgr.ApplyNodeWithClients(p.NodeID, p.Config, p.UserUUIDs, p.Clients, p.DestCandidates, p.PortCandidates)
 		if err != nil {
 			log.Printf("node.apply failed request_id=%s node=%d: %v", env.RequestID, p.NodeID, err)
 		}
@@ -1240,12 +1241,12 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("user.add request_id=%s uuid=%s", env.RequestID, p.UUID)
-		if len(p.Nodes) == 0 {
+		log.Printf("user.add request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return
 		}
-		err := ctx.mgr.AddUser(p.UUID, p.Nodes)
+		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Add: true, Params: p.Nodes}})[0]
 		replyResult(sc, env, resultOf(0, nil), err) // NodeID 0 = 非节点命令
 
 	case shared.TypeRemoveUser:
@@ -1253,12 +1254,12 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("user.remove request_id=%s uuid=%s", env.RequestID, p.UUID)
-		if len(p.Nodes) == 0 {
+		log.Printf("user.remove request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return
 		}
-		err := ctx.mgr.RemoveUser(p.UUID, p.Nodes)
+		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Add: false, Params: p.Nodes}})[0]
 		replyResult(sc, env, resultOf(0, nil), err)
 
 	case shared.TypeUpgradeXray:

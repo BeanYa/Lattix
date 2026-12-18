@@ -61,6 +61,9 @@ func TestQueryOnlineUsersLegacyHappyPath(t *testing.T) {
 	if len(first.IPs) != 2 {
 		t.Fatalf("first user ips = %v", first.IPs)
 	}
+	if first.LastSeen["1.2.3.4"] != 1 || first.LastSeen["5.6.7.8"] != 2 {
+		t.Fatalf("legacy last_seen map = %+v", first.LastSeen)
+	}
 	second := byUser["66666666-7777-8888-9999-000000000000"]
 	if len(second.IPs) != 1 || second.IPs[0] != "9.9.9.9" {
 		t.Fatalf("second user ips = %v", second.IPs)

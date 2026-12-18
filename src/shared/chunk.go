@@ -22,6 +22,10 @@ import (
 const (
 	// CapabilityFrameChunkV1 是分片重组协议能力标记。
 	CapabilityFrameChunkV1 = "frame_chunk_v1"
+	// CapabilityDeviceCredentialsV1 表示 Agent 支持带独立凭据/身份的客户端条目
+	// （设备专属订阅凭据：ID 认证、email 统计身份分离）。旧 Agent 未声明时面板
+	// 不下发设备凭据字段，旧订阅与旧 Agent 继续工作。
+	CapabilityDeviceCredentialsV1 = "device_credentials_v1"
 	// CapabilitiesHeader 是 WS 握手请求/响应中声明能力的 HTTP 头（逗号分隔）。
 	CapabilitiesHeader = "X-Lattix-Capabilities"
 	// TypeFrameChunk 是分片帧信封类型（传输层帧，不是业务 Envelope）。
@@ -100,6 +104,11 @@ func (c Capabilities) Has(name string) bool {
 // SupportsFrameChunk 报告能力集合是否声明 frame_chunk_v1。
 func (c Capabilities) SupportsFrameChunk() bool {
 	return c.Has(CapabilityFrameChunkV1)
+}
+
+// SupportsDeviceCredentials 报告能力集合是否声明 device_credentials_v1。
+func (c Capabilities) SupportsDeviceCredentials() bool {
+	return c.Has(CapabilityDeviceCredentialsV1)
 }
 
 // FormatCapabilities 将能力名序列化为握手头取值（去重、保序）。

@@ -24,6 +24,12 @@ const destCheckTimeout = 4 * time.Second
 // 链 piece/共享端点走 pickChainPort 幂等复用，§21.1）。
 // 返回填充后的 inbound JSON 与提取出的实际生效值（apply_result 上报用）。
 func (m *Manager) fillTemplate(port int, tag string, vc shared.VirtualConfig, userUUIDs []string, destCandidates []string, portCandidates []int) (json.RawMessage, *shared.RealizedConfig, error) {
+	return m.fillTemplateWithClients(port, tag, vc, userUUIDs, nil, destCandidates, portCandidates)
+}
+
+// fillTemplateWithClients 同 fillTemplate，并追加设备专属凭据条目（ID 认证与
+// email 统计身份分离）。旧入口保持 nil 兼容旧调用方。
+func (m *Manager) fillTemplateWithClients(port int, tag string, vc shared.VirtualConfig, userUUIDs []string, deviceClients []shared.ClientCredential, destCandidates []string, portCandidates []int) (json.RawMessage, *shared.RealizedConfig, error) {
 	t := string(vc.Template)
 	// 仅 reality 协议模板含私钥占位符（ss/socks/http/dokodemo 无 Reality 密钥对）。
 	pub := ""
@@ -74,9 +80,15 @@ func (m *Manager) fillTemplate(port int, tag string, vc shared.VirtualConfig, us
 	t = strings.ReplaceAll(t, shared.PlaceholderPort, strconv.Itoa(port))
 	t = strings.ReplaceAll(t, shared.PlaceholderTag, tag)
 	if strings.Contains(t, shared.PlaceholderClients) {
-		clients := make([]map[string]any, 0, len(userUUIDs)+len(vc.StaticClients))
+		clients := make([]map[string]any, 0, len(userUUIDs)+len(deviceClients)+len(vc.StaticClients))
 		for _, credential := range vc.StaticClients {
 			if credential.ID == "" {
+				continue
+			}
+			clients = append(clients, clientCredentialEntry(vc.Protocol, vc.Flow, vc.Method, credential))
+		}
+		for _, credential := range deviceClients {
+			if credential.ID == "" || credential.Email == "" {
 				continue
 			}
 			clients = append(clients, clientCredentialEntry(vc.Protocol, vc.Flow, vc.Method, credential))
@@ -219,7 +231,13 @@ func clientCredentialEntry(protocol, flow, method string, credential shared.Clie
 		}
 		return map[string]any{"method": method, "password": credential.ID, "email": email, "level": 0}
 	case shared.ProtocolSocks, shared.ProtocolHTTP:
-		return map[string]any{"user": credential.ID, "pass": credential.ID}
+		// Xray 的 socks/http accounts 只支持 user/pass：user 即统计身份（Email），
+		// pass 为协议凭据（ID）。旧用户 UUID 条目两者相同，保持原行为。
+		user := credential.Email
+		if user == "" {
+			user = credential.ID
+		}
+		return map[string]any{"user": user, "pass": credential.ID}
 	default: // vless
 		e := map[string]any{"id": credential.ID, "email": email, "level": 0}
 		if flow != "" {

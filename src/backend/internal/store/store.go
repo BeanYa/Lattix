@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS servers (
     xray_version TEXT,
     config_drift INTEGER NOT NULL DEFAULT 0,
     agent_version TEXT,
+    agent_capabilities TEXT NOT NULL DEFAULT '', -- 最近一次握手声明的能力（逗号分隔，如 device_credentials_v1）
     address      TEXT    NOT NULL DEFAULT '', -- 默认公网地址：管理员填写，留空按 agent 拨入 RemoteAddr 学习（§4/§9）
     addresses    TEXT    NOT NULL DEFAULT '', -- 公网地址列表 JSON 字符串数组（含默认地址；访问流学习 + NIC 上报合并，§9）
     address_mode TEXT    NOT NULL DEFAULT 'auto', -- auto|manual；自动地址可在每次 session.open 时重新学习
@@ -424,6 +425,63 @@ CREATE TABLE IF NOT EXISTS published_subscription_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_subscription_snapshots_user
     ON subscription_snapshots(user_id, revision DESC);
+
+-- 设备专属订阅（事项 26）：每台设备有稳定公开 ID、独立密钥与独立订阅令牌。
+-- 设备凭据按 (设备密钥, 资源范围) 确定性派生，节点/共享端点仅下发派生凭据；
+-- 撤销采用软删除（revoked_at），保留归属以准确记账并防止撤销身份被恢复。
+CREATE TABLE IF NOT EXISTS user_devices (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           INTEGER NOT NULL REFERENCES users(id),
+    public_id         TEXT    NOT NULL UNIQUE,
+    name              TEXT    NOT NULL,
+    secret            TEXT    NOT NULL,
+    sub_token         TEXT    NOT NULL UNIQUE,
+    generation_status TEXT    NOT NULL DEFAULT 'pending', -- pending|ready|error
+    generation_error  TEXT    NOT NULL DEFAULT '',
+    created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    revoked_at        DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id, id);
+
+-- 设备专属订阅快照：与用户订阅完全隔离（独立发布指针、文件与规则表），
+-- 复用内容寻址 blob 存储以去重，但仍按设备独立缓存/ETag 与清理。
+CREATE TABLE IF NOT EXISTS device_subscription_snapshots (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id     INTEGER NOT NULL REFERENCES user_devices(id),
+    revision      INTEGER NOT NULL,
+    source_label  TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    warnings      TEXT NOT NULL DEFAULT '',
+    generated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    base_url      TEXT NOT NULL DEFAULT '',
+    UNIQUE (device_id, revision)
+);
+CREATE TABLE IF NOT EXISTS device_subscription_files (
+    snapshot_id  INTEGER NOT NULL REFERENCES device_subscription_snapshots(id),
+    format       TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    content      BLOB NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (snapshot_id, format)
+);
+CREATE TABLE IF NOT EXISTS device_subscription_rule_files (
+    snapshot_id  INTEGER NOT NULL REFERENCES device_subscription_snapshots(id),
+    name         TEXT NOT NULL,
+    format       TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    content      BLOB NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (snapshot_id, name, format)
+);
+CREATE TABLE IF NOT EXISTS published_device_subscription_snapshots (
+    device_id   INTEGER PRIMARY KEY REFERENCES user_devices(id),
+    snapshot_id INTEGER NOT NULL REFERENCES device_subscription_snapshots(id),
+    published_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_device_subscription_snapshots_device
+    ON device_subscription_snapshots(device_id, revision DESC);
 
 -- 主机遥测（§13）：每服务器一行，最新值。
 CREATE TABLE IF NOT EXISTS server_metrics (

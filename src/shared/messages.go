@@ -149,12 +149,13 @@ func (e Envelope) Validate() error {
 // DestCandidates 是面板内置的 dest 白名单（§6 预检 fallback，随版本更新，尽量丰富）。
 // PortCandidates 是受限直连 NAT 机上节点端口的段内候选（§21，Port 为 0 时由 Agent 依次挑选）。
 type ApplyNodePayload struct {
-	RevisionID     int64         `json:"revision_id,omitempty"`
-	NodeID         int64         `json:"node_id"`
-	Config         VirtualConfig `json:"config"`
-	UserUUIDs      []string      `json:"user_uuids"`
-	DestCandidates []string      `json:"dest_candidates,omitempty"`
-	PortCandidates []int         `json:"port_candidates,omitempty"`
+	RevisionID     int64              `json:"revision_id,omitempty"`
+	NodeID         int64              `json:"node_id"`
+	Config         VirtualConfig      `json:"config"`
+	UserUUIDs      []string           `json:"user_uuids"`
+	Clients        []ClientCredential `json:"clients,omitempty"` // 设备专属凭据（ID 认证 + email 统计身份）；仅支持该能力的 Agent 接收
+	DestCandidates []string           `json:"dest_candidates,omitempty"`
+	PortCandidates []int              `json:"port_candidates,omitempty"`
 }
 
 // RemoveNodePayload 是 remove_node 的载荷。
@@ -168,8 +169,9 @@ type RemoveNodePayload struct {
 // ss method+password / socks+http user+pass）；dokodemo 节点无用户概念，不在其中。
 // Nodes 必填：缺失/为空时 Agent 回执错误（不做全量作用）。
 type AddUserPayload struct {
-	UUID  string                    `json:"uuid"`
-	Nodes map[string]UserNodeParams `json:"nodes,omitempty"`
+	UUID    string                        `json:"uuid"`
+	Nodes   map[string]UserNodeParams     `json:"nodes,omitempty"`
+	Clients map[string][]ClientCredential `json:"clients,omitempty"` // 按 node tag 的设备凭据列表（与 UUID 独立；UUID 可为空）
 }
 
 // UserNodeParams 描述一个节点的用户条目构造参数。
@@ -182,8 +184,9 @@ type UserNodeParams struct {
 // RemoveUserPayload 是 remove_user 的载荷：从 Nodes 列出的节点 inbound 热移除一个用户。
 // Nodes 同 AddUserPayload（必填，缺失/为空回执错误）：Agent 据此判断各 inbound 协议能否热删，不能则走重启兜底。
 type RemoveUserPayload struct {
-	UUID  string                    `json:"uuid"`
-	Nodes map[string]UserNodeParams `json:"nodes,omitempty"`
+	UUID    string                        `json:"uuid"`
+	Nodes   map[string]UserNodeParams     `json:"nodes,omitempty"`
+	Clients map[string][]ClientCredential `json:"clients,omitempty"` // 按 node tag 移除的设备身份（匹配 email/username）
 }
 
 // UninstallPayload 是 uninstall 的载荷（§5）。
@@ -293,8 +296,11 @@ type RemoveSharedEndpointPayload struct {
 
 // OnlineUserStat 是某服务器当前在线的一个用户（有活跃连接）及其源 IP 列表（去重）。
 type OnlineUserStat struct {
-	User string   `json:"user"` // 用户 UUID（xray email）
+	User string   `json:"user"` // xray email 身份（用户 UUID / access:* / group:* / device:*）
 	IPs  []string `json:"ips"`
+	// LastSeen 为各在线源 IP 的最后活跃时间（Unix 秒，来自 xray OnlineMap）；
+	// 旧 Agent 不上报该字段，面板回退为快照上报时间并明确标注「最近上报」。
+	LastSeen map[string]int64 `json:"last_seen,omitempty"`
 }
 
 // TelemetryPayload 是 telemetry 的载荷（§13 遥测，周期上报，无需回执）：

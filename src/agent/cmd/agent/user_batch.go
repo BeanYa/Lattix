@@ -55,28 +55,28 @@ func (c *agentContext) prepareQueuedUserEnvelope(
 		if !parseData(writer, env, &p) {
 			return queuedUserBatchItem{}, false
 		}
-		log.Printf("user.add request_id=%s uuid=%s", env.RequestID, p.UUID)
-		if len(p.Nodes) == 0 {
+		log.Printf("user.add request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(writer, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return queuedUserBatchItem{}, false
 		}
 		return queuedUserBatchItem{
 			env:      env,
-			mutation: xray.UserMutation{UUID: p.UUID, Add: true, Params: p.Nodes},
+			mutation: xray.UserMutation{UUID: p.UUID, Clients: p.Clients, Add: true, Params: p.Nodes},
 		}, true
 	case shared.TypeRemoveUser:
 		var p shared.RemoveUserPayload
 		if !parseData(writer, env, &p) {
 			return queuedUserBatchItem{}, false
 		}
-		log.Printf("user.remove request_id=%s uuid=%s", env.RequestID, p.UUID)
-		if len(p.Nodes) == 0 {
+		log.Printf("user.remove request_id=%s uuid=%s clients=%d", env.RequestID, p.UUID, credentialCount(p.Clients))
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(writer, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return queuedUserBatchItem{}, false
 		}
 		return queuedUserBatchItem{
 			env:      env,
-			mutation: xray.UserMutation{UUID: p.UUID, Add: false, Params: p.Nodes},
+			mutation: xray.UserMutation{UUID: p.UUID, Clients: p.Clients, Add: false, Params: p.Nodes},
 		}, true
 	default:
 		// Unexpected command type: process via the full single-command path.
@@ -159,4 +159,13 @@ func (c *agentContext) executeQueuedCommandBatch(envelopes []shared.Envelope, fa
 		})
 	}
 	return true
+}
+
+// credentialCount 仅统计设备凭据条数用于日志，绝不输出凭据/身份明文。
+func credentialCount(clients map[string][]shared.ClientCredential) int {
+	total := 0
+	for _, list := range clients {
+		total += len(list)
+	}
+	return total
 }

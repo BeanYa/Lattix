@@ -310,6 +310,12 @@ func (m *Manager) StatsInstanceID() string {
 // ApplyNode 落地一个节点（§6 流水线），成功返回实际生效值（§7）。
 // portCandidates 为受限直连 NAT 机的段内候选（§21，模板端口为 0 时按序挑选）。
 func (m *Manager) ApplyNode(nodeID int64, vc shared.VirtualConfig, userUUIDs, destCandidates []string, portCandidates []int) (*shared.RealizedConfig, error) {
+	return m.ApplyNodeWithClients(nodeID, vc, userUUIDs, nil, destCandidates, portCandidates)
+}
+
+// ApplyNodeWithClients 同 ApplyNode，并安装设备专属凭据（ID 认证与 email 统计
+// 身份分离；需 Agent 已声明 device_credentials_v1 能力，旧面板不传该字段）。
+func (m *Manager) ApplyNodeWithClients(nodeID int64, vc shared.VirtualConfig, userUUIDs []string, clients []shared.ClientCredential, destCandidates []string, portCandidates []int) (*shared.RealizedConfig, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -328,7 +334,7 @@ func (m *Manager) ApplyNode(nodeID int64, vc shared.VirtualConfig, userUUIDs, de
 	if err != nil {
 		return nil, err
 	}
-	inbound, realized, err := m.fillTemplate(port, tag, vc, userUUIDs, destCandidates, portCandidates)
+	inbound, realized, err := m.fillTemplateWithClients(port, tag, vc, userUUIDs, clients, destCandidates, portCandidates)
 	if err != nil {
 		return nil, err
 	}
@@ -398,10 +404,13 @@ func (m *Manager) RemoveUser(uuid string, params map[string]shared.UserNodeParam
 }
 
 // UserMutation describes one pure user add/remove change inside a coalesced batch.
+// UUID 是旧版共用用户身份（ID=email）；Clients 是按 node tag 分组的设备专属凭据
+// （ID 认证 + email 统计身份，两者可同时出现于同一载荷）。
 type UserMutation struct {
-	UUID   string
-	Add    bool
-	Params map[string]shared.UserNodeParams
+	UUID    string
+	Clients map[string][]shared.ClientCredential
+	Add     bool
+	Params  map[string]shared.UserNodeParams
 }
 
 // ApplyUserMutations merges a batch of pure user add/remove changes into one
@@ -424,22 +433,33 @@ func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
 		return errs
 	}
 	type pendingUserOp struct {
-		index  int
-		uuid   string
-		add    bool
-		params map[string]shared.UserNodeParams
-		tags   []string
+		index   int
+		uuid    string
+		add     bool
+		params  map[string]shared.UserNodeParams
+		tags    []string
+		clients map[string][]shared.ClientCredential
 	}
 	var pending []pendingUserOp
 	for i, op := range mutations {
-		cand, tags := cur.mutateClients(op.UUID, op.Add, op.Params)
-		if len(tags) == 0 {
-			continue // 无节点或用户已处于目标状态
+		if op.UUID != "" {
+			cand, tags := cur.mutateClients(op.UUID, op.Add, op.Params)
+			if len(tags) > 0 {
+				cur = cand
+				pending = append(pending, pendingUserOp{
+					index: i, uuid: op.UUID, add: op.Add, params: op.Params, tags: tags,
+				})
+			}
 		}
-		cur = cand
-		pending = append(pending, pendingUserOp{
-			index: i, uuid: op.UUID, add: op.Add, params: op.Params, tags: tags,
-		})
+		if len(op.Clients) > 0 {
+			cand, tags := cur.mutateCredentialClients(op.Add, op.Params, op.Clients)
+			if len(tags) > 0 {
+				cur = cand
+				pending = append(pending, pendingUserOp{
+					index: i, add: op.Add, params: op.Params, tags: tags, clients: op.Clients,
+				})
+			}
+		}
 	}
 	if len(pending) == 0 {
 		return errs
@@ -462,10 +482,22 @@ func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
 		for _, tag := range op.tags {
 			opCopy, tagCopy := op, tag
 			hotOK, err := m.withRestartFallback(func() error {
-				if opCopy.add {
-					return m.hot.AddUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
+				if opCopy.uuid != "" {
+					if opCopy.add {
+						return m.hot.AddUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
+					}
+					return m.hot.RemoveUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
 				}
-				return m.hot.RemoveUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
+				for _, cred := range opCopy.clients[tagCopy] {
+					if opCopy.add {
+						if err := m.hot.AddUserCredential(tagCopy, opCopy.params[tagCopy], cred); err != nil {
+							return err
+						}
+					} else if err := m.hot.RemoveUserCredential(tagCopy, opCopy.params[tagCopy], cred); err != nil {
+						return err
+					}
+				}
+				return nil
 			}, "%s user on %s", "热"+verb+"用户", verb, tagCopy)
 			if err != nil {
 				// Restart fallback failed and rolled the config back to the

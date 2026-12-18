@@ -169,13 +169,27 @@ func mutateInboundUsers(raw json.RawMessage, uuid string, add bool, p shared.Use
 // mutateUserList 增删用户列表中该 uuid 的条目（幂等）。
 // 匹配键：clients 条目按 email（与 RemoveUserOperation 一致），accounts 条目按 user。
 func mutateUserList(list []json.RawMessage, p shared.UserNodeParams, settings map[string]json.RawMessage, uuid string, add bool) ([]json.RawMessage, bool) {
+	return mutateCredentialList(list, p, settings, shared.ClientCredential{ID: uuid, Email: uuid}, add)
+}
+
+// mutateCredentialList 增删一条带独立凭据/统计身份的条目（幂等）。匹配按统计身份
+// （Email；socks/http accounts 以 user 字段承载身份）；add 使用 clientCredentialEntry
+// 使 ID 与 email 分离，remove 只需要 Email 匹配。
+func mutateCredentialList(list []json.RawMessage, p shared.UserNodeParams, settings map[string]json.RawMessage, credential shared.ClientCredential, add bool) ([]json.RawMessage, bool) {
+	key := credential.Email
+	if key == "" {
+		key = credential.ID
+	}
+	if key == "" {
+		return list, false
+	}
 	idx := -1
 	for i, c := range list {
 		var probe struct {
 			Email string `json:"email"`
 			User  string `json:"user"`
 		}
-		if json.Unmarshal(c, &probe) == nil && (probe.Email == uuid || probe.User == uuid) {
+		if json.Unmarshal(c, &probe) == nil && (probe.Email == key || probe.User == key) {
 			idx = i
 			break
 		}
@@ -188,7 +202,7 @@ func mutateUserList(list []json.RawMessage, p shared.UserNodeParams, settings ma
 		if method == "" && p.Protocol == shared.ProtocolShadowsocks {
 			_ = json.Unmarshal(settings["method"], &method) // 兜底取 inbound 顶层 method
 		}
-		entry, err := json.Marshal(clientEntry(p.Protocol, p.Flow, method, uuid))
+		entry, err := json.Marshal(clientCredentialEntry(p.Protocol, p.Flow, method, credential))
 		if err != nil {
 			return list, false
 		}
@@ -198,4 +212,101 @@ func mutateUserList(list []json.RawMessage, p shared.UserNodeParams, settings ma
 		return list, false
 	}
 	return append(list[:idx], list[idx+1:]...), true
+}
+
+// mutateCredentialClients 为 params 各节点批量增删设备凭据（按 node tag 提供凭据
+// 列表）。返回实际变更的 tag 列表。
+func (fc fullConfig) mutateCredentialClients(add bool, params map[string]shared.UserNodeParams, clients map[string][]shared.ClientCredential) (fullConfig, []string) {
+	if len(params) == 0 || len(clients) == 0 {
+		return fc, nil
+	}
+	var changed []string
+	out := make([]json.RawMessage, 0, len(fc.inbounds()))
+	for _, raw := range fc.inbounds() {
+		tag := inboundTag(raw)
+		if !strings.HasPrefix(tag, "node_") {
+			out = append(out, raw)
+			continue
+		}
+		p, ok := params[tag]
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		creds := clients[tag]
+		if len(creds) == 0 {
+			out = append(out, raw)
+			continue
+		}
+		newRaw, changedOne := mutateInboundCredentialList(raw, creds, add, p)
+		if changedOne {
+			changed = append(changed, tag)
+			raw = newRaw
+		}
+		out = append(out, raw)
+	}
+	if len(changed) == 0 {
+		return fc, nil
+	}
+	nc := fc.clone()
+	nc.setInbounds(out)
+	return nc, changed
+}
+
+// mutateInboundCredentialList 修改单个 inbound 的用户列表（逐条凭据）。
+func mutateInboundCredentialList(raw json.RawMessage, creds []shared.ClientCredential, add bool, p shared.UserNodeParams) (json.RawMessage, bool) {
+	var ib map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &ib); err != nil {
+		return raw, false
+	}
+	var protocol string
+	_ = json.Unmarshal(ib["protocol"], &protocol)
+	if protocol == "" || protocol == shared.ProtocolDokodemo {
+		return raw, false
+	}
+	if p.Protocol == "" {
+		p.Protocol = protocol
+	}
+	key := "clients"
+	if protocol == shared.ProtocolSocks || protocol == shared.ProtocolHTTP {
+		key = "accounts"
+	}
+	settingsRaw, ok := ib["settings"]
+	if !ok {
+		return raw, false
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return raw, false
+	}
+	var list []json.RawMessage
+	if c, ok := settings[key]; ok {
+		if err := json.Unmarshal(c, &list); err != nil {
+			return raw, false
+		}
+	}
+	changedAny := false
+	for _, cred := range creds {
+		var changed bool
+		list, changed = mutateCredentialList(list, p, settings, cred, add)
+		changedAny = changedAny || changed
+	}
+	if !changedAny {
+		return raw, false
+	}
+	c, err := json.Marshal(list)
+	if err != nil {
+		return raw, false
+	}
+	settings[key] = c
+	s, err := json.Marshal(settings)
+	if err != nil {
+		return raw, false
+	}
+	ib["settings"] = s
+	out, err := json.Marshal(ib)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
 }
