@@ -45,7 +45,7 @@ Panel 生命周期为 `startup|active|updating|faulted`；每个 Agent 的连接
 
 ### 能力协商（frame_chunk_v1 / device_credentials_v1）
 
-除分片外，握手能力头还声明 `device_credentials_v1`：表示 Agent 支持按 node tag 分组的设备专属凭据字段（`node.apply.clients` / `user.add.clients` / `user.remove.clients`，协议凭据 ID 与 Xray 统计 email 分离）并上报在线源 `last_seen`。Panel 记录各服务器最近一次握手能力（`servers.agent_capabilities`），仅向声明该能力的 Agent 下发设备凭据；旧 Agent 明确降级：设备专属订阅跳过其节点并在快照 warnings/明细覆盖范围说明，旧用户凭据与旧订阅继续工作。能力变化（升级/降级）时 Panel 重算相关共享端点并重发布订阅快照。
+除分片外，握手能力头还声明 `device_credentials_v1`：表示 Agent 支持按 node tag 分组的设备专属凭据字段（`node.apply.clients` / `user.add.clients` / `user.remove.clients`，协议凭据 ID 与 Xray 统计 email 分离）、`user.add.sync_clients=true` 的节点业务客户端权威同步（`users` 旧用户 UUID + `clients` 设备凭据，保留 `tunnel:*` 技术身份并清除未列出/已停用/已删除/已解除分配/已撤销的条目）并上报在线源 `last_seen`。Panel 记录各服务器最近一次握手能力（`servers.agent_capabilities`），仅向声明该能力的 Agent 下发设备凭据；旧 Agent 明确降级：设备专属订阅跳过其节点并在快照 warnings/明细覆盖范围说明，旧用户凭据与旧订阅继续工作。能力变化（升级/降级）时 Panel 重算相关共享端点并重发布订阅快照；新 Agent 每次重连都会下发节点 `sync_clients` 权威期望状态并重算全部已引用共享端点（配置未变时 Agent 幂等复用进程），覆盖离线/派发失败/命令丢失后的设备与旧用户凭据漏删。设备撤销接口在凭据移除与共享端点 reconcile 全部成功后才返回完成，失败返回错误并保留可重试状态（重复撤销会继续扇出/重算，绝不假报成功）。
 
 ### 大帧分片（frame_chunk_v1）
 

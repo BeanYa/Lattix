@@ -75,7 +75,8 @@ XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/event-log.sh      # 操作日志 /
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/panel-update.sh   # 面板更新状态机与原子替换
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/panel.sh          # 当前 Panel × Agent RPC 协议回归
 bash scripts/e2e/control-channel.sh                             # Agent 控制通道：凭证换发、离线命令滞留补发、apply_result 回写
-XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/devices.sh        # 在线 IP/设备与设备专属订阅：真实连接 → 面板双读数/脱敏明细/流量归账/撤销清理
+XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/devices.sh        # 在线 IP/设备与设备专属订阅：真实节点/共享端点连接、同 NAT 1 IP/2 设备、纯设备流量增量、撤销重连拒绝、离线/派发丢失收敛、订阅/响应/日志脱敏
+LATX_DEVICES_E2E_FORCE_FAILURE=1 bash scripts/e2e/devices.sh    # trap 退出码回归：应输出诱导失败并返回非零
 XRAY_BIN=/usr/local/bin/xray bash scripts/dev/poc-reverse.sh    # xray reverse bridge/portal 可行性 PoC（§21）
 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/chains.sh         # 代理链 + NAT：建链/真实流量/降级自愈/重试/拆链
 EXTERNAL_EXIT_SKIP_EXTERNAL=1 XRAY_BIN=/usr/local/bin/xray bash scripts/e2e/external-exit.sh  # 外部直链出口：建档/建链/socks 出站/流量/拒绝 Agent 动作（离线路由可跳过外网断言）
