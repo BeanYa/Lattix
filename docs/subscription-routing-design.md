@@ -37,7 +37,7 @@
 
 ## 2. 公开订阅协议
 
-统一地址是 `GET /sub/{token}`：
+统一地址是 `GET /sub/{token}`；每台设备的专属订阅使用 `GET /d/{device_token}`（令牌按设备独立、内容按设备凭据渲染且与用户订阅缓存/ETag 隔离，仅支持订阅读取与 `/d/{device_token}/rules/...` 规则制品，详见[订阅](framework/subscription.md#设备专属订阅事项-26)）：
 
 | `format` | 内容 |
 | --- | --- |

@@ -253,6 +253,11 @@ POST /api/user/regenerate-all-subscriptions
 POST /api/user/reset-subscription-token
 POST /api/user/reset-traffic
 GET  /api/user/subscription-preview?user_id={id}&format={format}
+GET  /api/user/online-detail?user_id={id}
+POST /api/user/device/create
+POST /api/user/device/rename
+POST /api/user/device/revoke
+POST /api/user/device/regenerate
 
 GET  /api/subscription/categories
 GET  /api/subscription/templates
@@ -320,8 +325,9 @@ GET  /api/stats/errors/summary
 `subscription/template/unforce` 取消订阅模板的强制指派；`subscription/template/default`
 读写默认订阅模板；`stats/traffic` 四端点分别返回被控流量的总量概览、时间序列、维度拆分与
 单服务器历史；`stats/errors/summary` 汇总请求侧错误。`stats/traffic/overview` 额外提供
-被控服务器流量额度汇总 `traffic_quota` 与在线连接只读字段 `online_connections` /
-`online_connections_by_server`（供运行监控集群连接负载使用）。
+被控服务器流量额度汇总 `traffic_quota` 与在线只读字段 `online_connections` /
+`online_connections_by_server`（用户+IP 去重总数/节点内计数）及 `online_devices` /
+`online_devices_by_server`（用户+设备去重总数/节点内计数）、`online_has_sample`（供运行监控集群连接负载与 Top 服务器使用，节点数不可相加作为全局数）。用户列表返回 `online_ip_count`/`online_device_count`（无可信样本为 null）、`online_unidentified`/`online_unidentified_ip_count`/`online_has_sample` 与兼容字段 `online_connections`；**列表不返回来源 IP/设备明细**。管理员 `GET /api/user/online-detail` 返回按权限后端脱敏的设备/IP 序号/节点/最后活跃（`active` 来自 xray last_seen，`reported` 为快照上报时间）、未识别来源、数据新鲜度与覆盖范围（旧 Agent/外部订阅说明）；`POST /api/user/device/*` 管理命名设备、专属订阅地址、重命名、撤销与生成重试。
 
 端点以 `docs/openapi.yaml` 为权威（`panel/contract_test.go` 强制两者一致），本节仅作速览；query 参数为路由白名单，非全部可选组合。
 
@@ -332,6 +338,8 @@ GET /api/agent/ws
 GET /api/events
 GET /sub/{token}
 GET /sub/{token}/rules/{version}/{format}/{name}
+GET /d/{token}
+GET /d/{token}/rules/{version}/{format}/{name}
 GET /api/sub/{token}/info
 GET /api/sub/{token}/clients
 GET /api/sub/{token}/status

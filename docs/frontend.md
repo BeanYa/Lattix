@@ -63,12 +63,22 @@ bun run preview       # 本地预览生产构建
 - 运行监控 `/run/console` 三个 Tab：Panel 运行、被控统计、服务器体检。被控统计在既有流量概览/趋势/
   配额卡之上新增：
   - **集群连接负载**（`runtime/cluster-load.ts` + `ClusterLoadPanel.tsx`）：数据全部来自现有接口
-    （`/api/stats/traffic/overview` 新增只读 `online_connections` / `online_connections_by_server`、
-    `/api/stats/traffic/series`、`/api/server/list`），不新增轮询。综合负载指数取可用维度中的最高压力
-    （配额使用率、流量倾斜度、连接倾斜度），阈值 `<25` 空闲、`25–54` 正常、`55–79` 偏高、`≥80` 过载；
-    单节点流量或连接占比超过 60% 识别为热点，状态至少「偏高」；缺失维度不参与，输入做非负/有限值清洗。
+    （`/api/stats/traffic/overview` 新增只读 `online_connections` / `online_connections_by_server` 与
+    `online_devices` / `online_devices_by_server`、`/api/stats/traffic/series`、`/api/server/list`），
+    不新增轮询。KPI 明确标注「在线 IP」「在线设备」「单节点 IP」，集群分别按用户+IP、用户+设备去重
+    （节点内计数单列，不相加当全局数）；综合负载指数取可用维度中的最高压力（配额使用率、流量倾斜度、
+    在线 IP 倾斜度），阈值 `<25` 空闲、`25–54` 正常、`55–79` 偏高、`≥80` 过载；单节点流量或在线 IP
+    占比超过 60% 识别为热点；缺失维度不参与，输入做非负/有限值清洗。
   - **Top 服务器图形化**（`runtime/top-servers.ts` + `TopServersPanel.tsx`）：纯 SVG/CSS 堆叠条形图与
-    占比环图，展示流量/连接头部节点；无新增依赖或数据库迁移。
+    占比环图，展示流量/连接头部节点；tooltip/aria 同时标注单节点「在线 IP」「在线设备」及节点内去重
+    口径（不可相加当全局数）；无新增依赖或数据库迁移。
+- 用户页（`pages/Users.tsx`、`pages/users/UserCard.tsx`、`pages/users/OnlineDetailDialog.tsx`）：
+  卡片并排展示「在线 IP」「在线设备」双读数（真实 0 显示 0；无样本/旧后端显示 —；仅未识别显示
+  「— 未识别」，混合显示已识别数量并直标「另有未识别」）并提供在线明细入口；页头仍按账号统计在线用户。
+  在线明细仅在管理员打开时请求并按用户/开关清空旧响应（轮询静默、不抢焦点、不反复播报），复用
+  对话框：设备按专属订阅识别（复制专属订阅/二维码/改名/撤销默认聚焦取消/生成失败重试）、IP 脱敏
+  展示与序号对应、未识别来源、最后活跃/最近上报、新鲜度与覆盖范围说明、空状态引导添加设备；窄屏
+  上下布局但双读数仍并排，触控目标 ≥44px、键盘可达、Esc 关闭并回焦；命令面板/看板同步标注 IP 与设备。
 
 ## 设计系统与外观
 

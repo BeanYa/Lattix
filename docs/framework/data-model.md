@@ -1,11 +1,12 @@
 # 数据模型（SQLite）
 
-> 拆自[框架设计索引](../framework-design.md)，对应原 §4。各表完整契约以所属专题设计文档为准，本表是全库清单与索引。当前 schema 为 **v42**；面板启动时在事务内按 `PRAGMA user_version` 自动迁移，迁移失败回滚并阻止启动，无需随版本重装。
+> 拆自[框架设计索引](../framework-design.md)，对应原 §4。各表完整契约以所属专题设计文档为准，本表是全库清单与索引。当前 schema 为 **v43**；面板启动时在事务内按 `PRAGMA user_version` 自动迁移，迁移失败回滚并阻止启动，无需随版本重装。
 
 | 表 | 字段（要点） |
 |---|---|
-| `servers` | id, alias, kind(managed 被控服务器 / external 未托管外部直链节点，见[代理链与 NAT](chain-nat.md#未托管服务器外部直链出口)), machine_type(direct/nat), allowed_ports(NAT 端口映射 JSON), external_link(外部直链原文), external_config(外部出口规格 JSON：协议表单/链接解析结果), panel_latency_ms(面板到外部节点的 TCP 延迟), panel_probed_at(最近一次面板探测时间), country_code(ISO 3166-1 alpha-2), location(城市/机房位置), address(默认公网地址；外部节点为链接 host), addresses(地址列表 JSON，多公网地址), address_mode(auto/manual), learned_addr(拨入学习地址), nic_addresses(agent 上报网卡地址 JSON), tags(有序标签 JSON，名称模板 `TAG[n]` 来源), non_direct(非直连：Ban 巡检跳过), token(长期凭证), credential_epoch/credential_committed/credential_pending_token/credential_exchange_id(凭证换发), sort_order(服务器卡片排序，0 回退按 id), last_seen_at, xray_version, config_drift(见[服务器维护](server-maintenance.md)), server_settings_revision/error/reported_at(见[控制通道](control-channel.md) server settings 同步链), created_at |
+| `servers` | id, alias, kind(managed 被控服务器 / external 未托管外部直链节点，见[代理链与 NAT](chain-nat.md#未托管服务器外部直链出口)), agent_capabilities(最近一次握手声明的能力，旧 Agent 为空；`device_credentials_v1` 门控设备凭据下发), machine_type(direct/nat), allowed_ports(NAT 端口映射 JSON), external_link(外部直链原文), external_config(外部出口规格 JSON：协议表单/链接解析结果), panel_latency_ms(面板到外部节点的 TCP 延迟), panel_probed_at(最近一次面板探测时间), country_code(ISO 3166-1 alpha-2), location(城市/机房位置), address(默认公网地址；外部节点为链接 host), addresses(地址列表 JSON，多公网地址), address_mode(auto/manual), learned_addr(拨入学习地址), nic_addresses(agent 上报网卡地址 JSON), tags(有序标签 JSON，名称模板 `TAG[n]` 来源), non_direct(非直连：Ban 巡检跳过), token(长期凭证), credential_epoch/credential_committed/credential_pending_token/credential_exchange_id(凭证换发), sort_order(服务器卡片排序，0 回退按 id), last_seen_at, xray_version, config_drift(见[服务器维护](server-maintenance.md)), server_settings_revision/error/reported_at(见[控制通道](control-channel.md) server settings 同步链), created_at |
 | `users` | id, name, uuid, sub_token, expires_at(可空，unix 秒，NULL=长期), expired(0/1 到期停权标记，见[订阅](subscription.md)), disabled(0/1 显式停用标记，见[用户与分组](users-and-groups.md)), effective_at(可空，unix 秒，NULL=创建即生效), started_at(可空，unix 秒，激活扇出标记：sweeper 越过生效时刻后置位), is_trial(0/1 试用标记), quota_exhausted(0/1 流量配额停权标记，见[订阅](subscription.md)), created_at |
+| `user_devices` | id, user_id, public_id(稳定公开 ID，Xray 身份 `device:<public_id>[:<chain_id>]`), name, secret(设备密钥，仅存库、不返回/不记日志), sub_token(专属订阅令牌 `/d/{token}`), generation_status/generation_error(设备快照状态), created_at, updated_at, revoked_at(软撤销；保留归属以准确记账并防止身份恢复) |
 | `nodes` | id, name(解析后的管理/订阅名称), server_id, protocol, port, config_template(JSON), realized_config(JSON), status, error, created_at |
 | `commands` | id, request_id, trace_id, server_id, type, data(JSON), status(queued/sent/acked/failed/abandoned), error, attempts, created_at, updated_at |
 | `user_nodes` | user_id, node_id（[逐链路用户分配](users-and-groups.md)，默认全关） |
@@ -49,6 +50,7 @@
 | `subscription_content_blobs` | 内容寻址存储：sha256 主键、content BLOB、size_bytes、created_at；相同内容仅存一份，删除旧快照/缓存后回收无引用 blob |
 | `subscription_rule_artifact_cache` | 规则编译产物缓存：主键 (source_sha256, render_version, format)，指向 content_sha256 与 content_type |
 | `subscription_snapshots` / `published_subscription_snapshots` / `user_subscription_profiles` | 订阅快照（含 source_sha256、warnings、base_url、generated_at）、已发布指针与用户级模板配置，见[订阅分流与模板](../subscription-routing-design.md) |
+| `device_subscription_snapshots` / `device_subscription_files` / `device_subscription_rule_files` / `published_device_subscription_snapshots` | 设备专属订阅快照（按设备独立修订/发布指针/文件与规则制品，复用内容寻址 blob；与用户订阅缓存、ETag、内容隔离，撤销时清空） |
 | `user_subscription_visibility` | 用户订阅隐藏名单（user_id 主键 + hidden_ids JSON，`chain:`/`node:`/`external:` 稳定来源 ID） |
 | `subscription_publication_jobs` | 按用户排序的持久发布任务（visibility/template/template_reset、queued/running/completed/failed、queued_behind、base_url、payload、error） |
 | `subscription_group_credentials` | 历史用户组 × 链路分组在升级迁移时冻结的用户-链凭据记录（user_id, chain_id） |

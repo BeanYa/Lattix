@@ -43,6 +43,10 @@ Panel 生命周期为 `startup|active|updating|faulted`；每个 Agent 的连接
 
 读模型：每连接读循环只负责读取、续期与投递，业务信封由独立的 handlerPump goroutine 顺序消费（连接内保序，连接之间并发），回执落库等慢处理不阻塞读取与续期；上行处理队列 256 缓冲，写满按慢连接断开，未处理消息由 Agent 重连后补发。下行由每连接 writePump 串行写出：发送队列满时按背压返回可重试错误，Dispatcher 暂停本轮投递并在收到回执或短退避后继续，不再因瞬态背压踢断连接。业务命令门控在 dispatch 层统一下发入口执行（`src/backend/internal/dispatch` 的 `isBusinessCommand`）：面板处于 startup/faulted 时拒投 14 类业务命令，命令滞留 queued，待面板就绪后补发；握手、回执、上报等非业务信封不受影响。
 
+### 能力协商（frame_chunk_v1 / device_credentials_v1）
+
+除分片外，握手能力头还声明 `device_credentials_v1`：表示 Agent 支持按 node tag 分组的设备专属凭据字段（`node.apply.clients` / `user.add.clients` / `user.remove.clients`，协议凭据 ID 与 Xray 统计 email 分离）并上报在线源 `last_seen`。Panel 记录各服务器最近一次握手能力（`servers.agent_capabilities`），仅向声明该能力的 Agent 下发设备凭据；旧 Agent 明确降级：设备专属订阅跳过其节点并在快照 warnings/明细覆盖范围说明，旧用户凭据与旧订阅继续工作。能力变化（升级/降级）时 Panel 重算相关共享端点并重发布订阅快照。
+
 ### 大帧分片（frame_chunk_v1）
 
 WS 握手时双方通过 HTTP 头 `X-Lattix-Capabilities: frame_chunk_v1` 声明能力（Agent 在请求头声明，Panel 在响应头声明）；旧对端会自然忽略未知头，握手后仍按 1 MiB 单帧语义运行。协商成功时：

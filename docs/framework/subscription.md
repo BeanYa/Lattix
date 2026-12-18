@@ -4,6 +4,13 @@
 
 `GET /sub/{sub_token}` 按 User-Agent 或 `format` 返回 Mihomo、sing-box、Quantumult X 节点、Quantumult X 完整配置或 base64 分享链接。请求 `Accept` 含 `text/html`（浏览器）时返回订阅落地页。生成、模板缓存、规则制品和原子发布的完整约定见 [订阅分流与模板](../subscription-routing-design.md)。
 
+### 设备专属订阅（事项 26）
+
+- **入口**：`GET /d/{device_token}`（及 `GET /d/{device_token}/rules/{version}/{format}/{name}`）按同样 UA/`format` 语义交付设备专属订阅。`device_token` 是每台设备独立的随机令牌，只授予该设备的订阅内容，不能访问用户主订阅/管理 API，也不同于 Xray 协议凭据；设备配置中的远程规则地址使用 `/d/{device_token}/rules/...`，绝不出现用户主令牌；浏览器打开返回不含主链接/其他设备的最小落地页。
+- **设备身份与凭据**：`user_devices` 为每台设备保存稳定公开 ID、随机密钥与专属令牌。凭据按 `HMAC/UUIDv5(secret, scope)` 确定性派生：节点 inbound 用 `node:<nodeID>` 作用域、Xray 统计身份为 `device:<public_id>`；共享入口端点与 hy2 出口共享监听按链路用 `chain:<chainID>` 作用域、身份为 `device:<public_id>:<chainID>`。协议条目 ID 与 Xray email 分离（socks/http 以 email 作为 username、凭据作为 password；hy2/ss 2022 按协议派生口令）。设备仅继承原账号授权与生命周期（禁用/未生效/到期/配额耗尽/删除/恢复/重置订阅/撤销设备均覆盖节点与共享端点凭据下发、移除与重连自愈）；撤销为软删除（保留归属记账、阻止恢复已撤销身份），并清空设备订阅快照与文件缓存。
+- **发布与隔离**：设备专属订阅有独立快照表与发布指针（`device_subscription_snapshots` 等，内容寻址 blob 共享、引用独立），随用户快照在同一发布锁下原子更新，按设备独立缓存/ETag/304/gzip。仅包含已识别设备可用的受管节点/链（重写凭据）与外部订阅节点；凭据派生不创建伪用户，流量仍按原账户、链路与倍率归账一次（`device:*` 身份在流量快照中解析回原用户，撤销后残留连接仍记账但不计入在线设备）。
+- **旧 Agent 与覆盖范围**：Agent 通过握手能力头声明 `device_credentials_v1` 后才接收设备凭据（`node.apply.clients` / `user.add.clients` / `user.remove.clients`）；未声明的旧 Agent 不下发设备字段、旧用户凭据与旧订阅继续工作，设备专属订阅跳过该服务器的节点并记录 warning；外部订阅节点与不支持设备凭据的连接在在线明细中如实标注为未识别/覆盖限制，不按 IP/UA/下载/心跳推断设备。
+
 - 目标客户端：Mihomo 内核系、sing-box 和 Quantumult X。原版 Clash 不支持 VLESS+Reality，不在目标范围。
 - 内容：Lattix 节点、用户凭据和链路端点填入用户选择的分流策略；共享 Endpoint 的连接地址取链**入口跳**所选公网地址引用（`chain_hops.address`，空 = 跟随服务器默认地址；消费时 `ResolveServerAddress` 实时解析、引用失效回退默认，§9），端口取入口，凭据取该链 assignment 的 `access_uuid`，地区归属取出口。Mihomo、sing-box 与 Quantumult X 使用各自结构化渲染器，不做订阅格式互转；独立节点仍使用 `users.uuid`。
 - 链路命名在创建时解析并固化；服务器资料或自动端口后续变化不自动重命名。默认模板：
