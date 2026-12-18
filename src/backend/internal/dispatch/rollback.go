@@ -607,13 +607,14 @@ func (d *Dispatcher) buildPublishedPieceRestoreSpec(ctx context.Context, publish
 		if err != nil {
 			return restoreCommandSpec{}, err
 		}
-		payload := shared.ApplyNodePayload{
-			RevisionID: published.ID, NodeID: ref.PieceID, Config: vc, UserUUIDs: uuids,
-			DestCandidates: d.opts.DestCandidates,
-		}
 		exitServerID := snapshot.ServiceServerID
 		if len(snapshot.Hops) > 0 {
 			exitServerID = snapshot.Hops[len(snapshot.Hops)-1].ServerID
+		}
+		payload := shared.ApplyNodePayload{
+			RevisionID: published.ID, NodeID: ref.PieceID, Config: vc, UserUUIDs: uuids,
+			Clients:        d.nodeDeviceClients(ctx, exitServerID, ref.PieceID),
+			DestCandidates: d.opts.DestCandidates,
 		}
 		if exitServerID != 0 {
 			if srv, err := d.st.ServerByID(ctx, exitServerID); err == nil {

@@ -781,6 +781,51 @@ paths:
           description: 预览阶段：final（默认，正式交付内容）或 pre（预编译中间态，占位符未解压）
           schema: {type: string, enum: [final, pre]}
       responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
+  /api/user/online-detail:
+    get:
+      operationId: userOnlineDetail
+      description: |
+        读取用户在线明细（管理员权限）：设备及其脱敏 IP/节点/最后活跃时间、未识别来源、
+        数据新鲜度与覆盖范围。来源 IP 仅在后端脱敏后返回，不返回明文；列表接口不返回来源明细。
+      parameters:
+        - {name: user_id, in: query, required: true, schema: {type: integer, minimum: 1}}
+      responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
+  /api/user/device/create:
+    post:
+      operationId: userDeviceCreate
+      description: 为用户新增命名设备，返回专属订阅地址（独立令牌）与设备公开信息；不下发无设备凭据能力的旧 Agent。
+      parameters:
+        - {$ref: '#/components/parameters/CSRFToken'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody: {$ref: '#/components/requestBodies/RPCBody'}
+      responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
+  /api/user/device/rename:
+    post:
+      operationId: userDeviceRename
+      description: 修改设备显示名（不改身份/凭据/订阅令牌）。
+      parameters:
+        - {$ref: '#/components/parameters/CSRFToken'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody: {$ref: '#/components/requestBodies/RPCBody'}
+      responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
+  /api/user/device/revoke:
+    post:
+      operationId: userDeviceRevoke
+      description: 撤销设备：摘除节点与共享端点上的设备凭据、清空专属订阅快照并立即使设备链接失效。
+      parameters:
+        - {$ref: '#/components/parameters/CSRFToken'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody: {$ref: '#/components/requestBodies/RPCBody'}
+      responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
+  /api/user/device/regenerate:
+    post:
+      operationId: userDeviceRegenerate
+      description: 重新发布设备专属订阅快照（生成失败后的重试入口）。
+      parameters:
+        - {$ref: '#/components/parameters/CSRFToken'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody: {$ref: '#/components/requestBodies/RPCBody'}
+      responses: {'200': {$ref: '#/components/responses/RPCResponse'}, default: {$ref: '#/components/responses/ProtocolErrorResponse'}}
   /api/subscription/categories:
     get:
       operationId: subscriptionCategoryList

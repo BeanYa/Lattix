@@ -61,6 +61,9 @@ type Events struct {
 	OnLatencyReport func(context.Context, int64, []store.ServerLatencySample)
 	// OnTelemetryMetrics 在主机遥测（含网卡累计流量）落库后调用，供自动编排器检查服务器当期流量配额。
 	OnTelemetryMetrics func(context.Context, int64)
+	// OnAgentCapabilitiesChanged 在 Agent 握手能力变化（如旧 Agent 升级后支持设备凭据）时调用，
+	// 供面板重发布订阅快照（设备专属订阅覆盖范围随之变化）。
+	OnAgentCapabilitiesChanged func(context.Context, int64)
 }
 
 // Dispatcher 串联 store 与 Requester。
@@ -73,7 +76,8 @@ type Dispatcher struct {
 	opts   Options // 不可变配置（New 注入）
 	events Events  // 事件回调（New 注入）
 
-	catalogAccessSynced sync.Map // first connection after panel startup provisions the full catalog
+	catalogAccessSynced    sync.Map // first connection after panel startup provisions the full catalog
+	deviceCapabilityActive sync.Map // serverID → 已按支持设备凭据能力同步过端点
 
 	flushMu      sync.Mutex
 	flushPending map[int64]bool // 存在即有投递在运行，true 表示需要再次扫描
@@ -1323,6 +1327,13 @@ func (d *Dispatcher) OpenSession(ctx context.Context, auth ws.AuthResult, p shar
 	if err := d.st.TouchServer(ctx, srv.ID, p.XrayVersion, p.AgentVersion, remoteAddr, learnedAddr, nicAddrs); err != nil {
 		log.Printf("dispatch: touch server %d: %v", srv.ID, err)
 	}
+	capabilities := ""
+	if auth.Capabilities.SupportsDeviceCredentials() {
+		capabilities = shared.CapabilityDeviceCredentialsV1
+	}
+	if err := d.st.SetServerCapabilities(ctx, srv.ID, capabilities); err != nil {
+		log.Printf("dispatch: set server %d capabilities: %v", srv.ID, err)
+	}
 	// 地址列表双族采集（§9）：访问流学到的公网地址居首，NIC 公网地址全部并入去重，
 	// 管理员手工条目保留；仅本次上报了网卡地址时刷新（否则无法还原手工条目）。
 	if len(p.NICAddresses) > 0 {
@@ -1464,17 +1475,32 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 		log.Printf("dispatch: reset sent commands for server %d: %v", serverID, err)
 	}
 	d.Flush(ctx, serverID)
+	// 设备凭据同步（旧 Agent 跳过）：补齐节点设备凭据并兜底清理已撤销身份。
+	deviceCapable := d.serverSupportsDeviceCredentials(ctx, serverID)
+	prevCapability, seenCapability := d.deviceCapabilityActive.Load(serverID)
+	prevSupported, _ := prevCapability.(bool)
+	capabilityChanged := !seenCapability || prevSupported != deviceCapable
+	d.deviceCapabilityActive.Store(serverID, deviceCapable)
+	if deviceCapable {
+		d.syncServerDeviceCredentials(ctx, serverID)
+	}
+	if capabilityChanged && d.events.OnAgentCapabilitiesChanged != nil {
+		d.events.OnAgentCapabilitiesChanged(ctx, serverID)
+	}
 	// 自愈：服务器上有未生效的共享端点时重新 reconcile（覆盖命令丢失/死信场景）。
+	// 能力变化（旧 Agent 升级/降级）时重算全部端点：补入或摘除设备客户端/路由。
 	_, alreadySynced := d.catalogAccessSynced.LoadOrStore(serverID, true)
 	var endpoints []store.SharedEndpoint
 	var err error
-	if alreadySynced {
+	if alreadySynced && !capabilityChanged {
 		endpoints, err = d.st.NonActiveEndpointsByServer(ctx, serverID)
 	} else {
 		endpoints, err = d.st.SharedEndpointsByServer(ctx, serverID)
-		if nodeErr := d.provisionCatalogNodes(ctx, serverID); nodeErr != nil {
-			log.Printf("dispatch: provision catalog nodes on server %d: %v", serverID, nodeErr)
-			d.catalogAccessSynced.Delete(serverID)
+		if !alreadySynced {
+			if nodeErr := d.provisionCatalogNodes(ctx, serverID); nodeErr != nil {
+				log.Printf("dispatch: provision catalog nodes on server %d: %v", serverID, nodeErr)
+				d.catalogAccessSynced.Delete(serverID)
+			}
 		}
 	}
 	if err != nil {

@@ -561,6 +561,11 @@ func (s *Server) enqueueApply(r *http.Request, serverID, nodeID int64, vc shared
 		if ranges, err := shared.ParsePortRanges(srv.AllowedPorts); err == nil && len(ranges) > 0 {
 			payload.PortCandidates = shared.ListenCandidates(ranges)
 		}
+		if srv.SupportsDeviceCredentials() {
+			if clients, clientErr := s.st.CatalogNodeDeviceClients(r.Context(), nodeID, time.Now()); clientErr == nil {
+				payload.Clients = clients
+			}
+		}
 	}
 	_, err = s.disp.Enqueue(r.Context(), serverID, shared.TypeApplyNode, payload)
 	return err

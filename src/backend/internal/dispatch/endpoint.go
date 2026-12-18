@@ -118,6 +118,18 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 		for _, uuid := range uuids {
 			payload.Clients = append(payload.Clients, shared.ClientCredential{ID: uuid, Email: uuid})
 		}
+		if server.SupportsDeviceCredentials() {
+			deviceChains, err := d.st.CatalogServiceEndpointDeviceChains(ctx, endpointID, time.Now())
+			if err != nil {
+				return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
+			}
+			for _, item := range deviceChains {
+				payload.Clients = append(payload.Clients, shared.ClientCredential{
+					ID:    store.DeviceCredential(item.Secret, fmt.Sprintf("chain:%d", item.ChainID)),
+					Email: shared.FormatDeviceIdentity(item.PublicID, item.ChainID),
+				})
+			}
+		}
 		sort.Slice(payload.Clients, func(i, j int) bool { return payload.Clients[i].Email < payload.Clients[j].Email })
 		return endpoint, server, payload, false, nil
 	}
@@ -141,6 +153,13 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 	assignmentsByChain := map[int64][]store.UserChainAssignment{}
 	for _, assignment := range assignments {
 		assignmentsByChain[assignment.ChainID] = append(assignmentsByChain[assignment.ChainID], assignment)
+	}
+	var deviceRoutes map[int64][]store.DeviceChain
+	if server.SupportsDeviceCredentials() {
+		deviceRoutes, err = d.st.CatalogEndpointDeviceRoutes(ctx, endpointID, time.Now(), stagedIDs...)
+		if err != nil {
+			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
+		}
 	}
 	chains, err := d.st.ListChains(ctx)
 	if err != nil {
@@ -183,6 +202,14 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 			identity := assignment.Identity()
 			payload.Clients = append(payload.Clients, shared.ClientCredential{
 				ID: assignment.AccessUUID, Email: identity,
+			})
+			route.Users = append(route.Users, identity)
+		}
+		for _, item := range deviceRoutes[chain.ID] {
+			identity := shared.FormatDeviceIdentity(item.PublicID, chain.ID)
+			payload.Clients = append(payload.Clients, shared.ClientCredential{
+				ID:    store.DeviceCredential(item.Secret, fmt.Sprintf("chain:%d", chain.ID)),
+				Email: identity,
 			})
 			route.Users = append(route.Users, identity)
 		}

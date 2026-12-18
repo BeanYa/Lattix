@@ -281,7 +281,8 @@ func mergeAttributes(left, right map[string]string) map[string]string {
 }
 
 func shouldLogRequest(r *http.Request) bool {
-	return strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sub/")
+	return strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sub/") ||
+		strings.HasPrefix(r.URL.Path, "/d/")
 }
 
 func routePattern(r *http.Request) string {
@@ -296,7 +297,7 @@ func routePattern(r *http.Request) string {
 
 func safePath(r *http.Request) string {
 	path := r.URL.Path
-	if strings.HasPrefix(path, "/sub/") || strings.HasPrefix(path, "/api/sub/") {
+	if strings.HasPrefix(path, "/sub/") || strings.HasPrefix(path, "/api/sub/") || strings.HasPrefix(path, "/d/") {
 		token := r.PathValue("token")
 		if token != "" {
 			sum := sha256.Sum256([]byte(token))

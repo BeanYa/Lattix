@@ -130,6 +130,14 @@ func buildRuleArtifacts(cached []store.SubscriptionTemplateRule) ([]store.Subscr
 func rewriteRemoteRuleURLs(
 	policy portablePolicy, cached []store.SubscriptionTemplateRule, format, baseURL, token string,
 ) (portablePolicy, error) {
+	return rewriteRemoteRuleURLsWithPrefix(policy, cached, format, baseURL, token, "/sub/")
+}
+
+// rewriteRemoteRuleURLsWithPrefix 同 rewriteRemoteRuleURLs，规则地址前缀可指定
+// （用户订阅 /sub/，设备专属订阅 /d/ 以确保设备配置不泄露主订阅令牌）。
+func rewriteRemoteRuleURLsWithPrefix(
+	policy portablePolicy, cached []store.SubscriptionTemplateRule, format, baseURL, token, prefix string,
+) (portablePolicy, error) {
 	byName := make(map[string]store.SubscriptionTemplateRule, len(cached))
 	for _, rule := range cached {
 		byName[rule.Name] = rule
@@ -139,7 +147,7 @@ func rewriteRemoteRuleURLs(
 		if !ok {
 			return portablePolicy{}, fmt.Errorf("rule artifact %s is missing", policy.RemoteRule[index].Name)
 		}
-		policy.RemoteRule[index].URL = strings.TrimRight(baseURL, "/") + "/sub/" + url.PathEscape(token) +
+		policy.RemoteRule[index].URL = strings.TrimRight(baseURL, "/") + prefix + url.PathEscape(token) +
 			"/rules/" + rule.ContentSHA256 + "/" + format + "/" + url.PathEscape(rule.Name)
 	}
 	return policy, nil

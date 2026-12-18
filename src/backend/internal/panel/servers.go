@@ -1523,6 +1523,11 @@ func (s *Server) handleRebuildXray(w http.ResponseWriter, r *http.Request) {
 		spec := shared.ApplyNodePayload{
 			NodeID: n.ID, Config: vc, UserUUIDs: uuids, DestCandidates: destCandidates,
 		}
+		if srv.SupportsDeviceCredentials() {
+			if clients, clientErr := s.st.CatalogNodeDeviceClients(r.Context(), n.ID, time.Now()); clientErr == nil {
+				spec.Clients = clients
+			}
+		}
 		if ranges, err := shared.ParsePortRanges(srv.AllowedPorts); err == nil && len(ranges) > 0 {
 			spec.PortCandidates = shared.ListenCandidates(ranges)
 		}

@@ -40,6 +40,7 @@ type userBundle struct {
 	quanxPolicy   portablePolicy
 	overrides     []nativeTemplateOverride
 	sourceSHA     string
+	linkFallback  string // links 渲染的兜底凭据（用户订阅=用户 UUID；设备订阅不允许回退，置空）
 }
 
 func isSubscriptionFormat(format string) bool {
@@ -139,7 +140,7 @@ func (s *Server) buildUserBundle(ctx context.Context, userID int64, baseURL stri
 		user: user, profile: profile, policy: policy, sourceLabel: sourceLabel, template: template,
 		items: items, nodes: nodes, warnings: warnings, panelShort: panelShort, baseURL: baseURL,
 		cachedRules: cachedRules, mihomoPolicy: mihomoPolicy, singboxPolicy: singboxPolicy,
-		quanxPolicy: quanxPolicy, overrides: overrides, sourceSHA: sourceSHA,
+		quanxPolicy: quanxPolicy, overrides: overrides, sourceSHA: sourceSHA, linkFallback: user.UUID,
 	}, nil
 }
 
@@ -287,7 +288,7 @@ func (b *userBundle) renderFinalFiles() (map[string]store.SubscriptionFile, map[
 	if err := add("quanx-config", "text/plain; charset=utf-8", renderQuanXConfigPre(b.quanxPolicy).expand(b.nodes), nil); err != nil {
 		return nil, nil, err
 	}
-	if err := add("links", "text/plain; charset=utf-8", renderLinksPre(b.items, b.user.UUID).expand(), nil); err != nil {
+	if err := add("links", "text/plain; charset=utf-8", renderLinksPre(b.items, b.linkFallback).expand(), nil); err != nil {
 		return nil, nil, err
 	}
 	// Native templates replace only their matching renderer. Other formats keep

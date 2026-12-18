@@ -50,8 +50,9 @@ type AgentRequester interface {
 }
 
 type AuthResult struct {
-	ServerID  int64
-	Reconnect bool
+	ServerID     int64
+	Reconnect    bool
+	Capabilities shared.Capabilities
 }
 
 type OpenSessionResult struct {

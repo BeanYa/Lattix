@@ -67,6 +67,7 @@ type Server struct {
 
 	// 已发布订阅文件 BLOB 的有界 LRU 与规则产物内容哈希缓存（热请求免读 SQLite BLOB）。
 	publishedFiles       publishedFileCache
+	publishedDeviceFiles publishedFileCache
 	ruleArtifactsCache   ruleArtifactsCache
 	ruleArtifactsFlights ruleArtifactFlights
 }
@@ -656,6 +657,11 @@ type proxyItem struct {
 	credential string
 	external   *extsub.Node
 	group      string
+	// 设备专属订阅所需的资源元数据：
+	chainID         int64 // 链条目所属链路；单机节点为 0
+	hostServerID    int64 // 认证该条目凭据的服务器（节点/入口端点/出口共享监听）
+	sharedEntry     bool  // 共享入口端点链（按 chain:<id> 派生设备凭据）
+	serviceEndpoint bool  // hy2 出口共享监听链（按 chain:<id> 派生设备凭据）
 }
 
 // subscriptionItems assembles one entry per visible panel item, and all
@@ -685,7 +691,7 @@ func (s *Server) subscriptionItemsWithCatalog(r *http.Request, user *store.User,
 		if err := json.Unmarshal(n.RealizedConfig, &rc); err != nil {
 			continue
 		}
-		items = append(items, proxyItem{node: n, rc: rc})
+		items = append(items, proxyItem{node: n, rc: rc, hostServerID: n.ServerID})
 	}
 	allowed, assignments, err := s.userAccess(ctx, user)
 	if err != nil {
@@ -821,7 +827,8 @@ func (s *Server) chainSubscriptionItemWithRevisionLookup(chain store.Chain, allo
 			ServerID: snapshot.ServiceServerID, ServerAlias: entrySrv.Alias, ServerAddress: entryAddr,
 			Protocol: shared.ProtocolVLESS, ConfigTemplate: endpoint.ConfigTemplate,
 			RealizedConfig: endpoint.RealizedConfig, Status: store.NodeStatusActive}
-		return &proxyItem{node: entryNode, rc: rc, credential: assignment.AccessUUID}, nil
+		return &proxyItem{node: entryNode, rc: rc, credential: assignment.AccessUUID,
+			chainID: chainID, hostServerID: endpoint.ServerID, sharedEntry: true}, nil
 	}
 	if !allowed[snapshot.ServiceNodeID] && snapshot.ServiceEndpointID == 0 {
 		return nil, fmt.Errorf("链 %d 出口节点未分配给该用户", chainID)
@@ -863,7 +870,8 @@ func (s *Server) chainSubscriptionItemWithRevisionLookup(chain store.Chain, allo
 	entryNode.ServerAlias = entrySrv.Alias
 	entryNode.ServerAddress = entryAddr
 	rc.Port = port
-	return &proxyItem{node: entryNode, rc: rc}, nil
+	return &proxyItem{node: entryNode, rc: rc, chainID: chainID,
+		hostServerID: entryNode.ServerID, serviceEndpoint: snapshot.ServiceEndpointID != 0 && snapshot.EndpointID == 0}, nil
 }
 
 // buildProxy 按节点协议构造 mihomo 代理项；uuid 为该订阅用户自己的 UUID（§8/§9）。

@@ -278,6 +278,7 @@ func (d *Dispatcher) advanceChain(ctx context.Context, chainID int64) {
 				NodeID:         node.ID,
 				Config:         vc,
 				UserUUIDs:      uuids,
+				Clients:        d.nodeDeviceClients(ctx, exit.ServerID, node.ID),
 				DestCandidates: d.opts.DestCandidates,
 			}
 			// NAT 受限直连机总是携带监听侧候选（自动挑选 + 手动端口段内校验，§21）。

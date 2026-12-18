@@ -55,7 +55,13 @@ type userDTO struct {
 	AppURL                string                           `json:"app_url"`
 	Routing               subscriptionProfileDTO           `json:"routing"`
 	SubscriptionSnapshot  store.SubscriptionSnapshotStatus `json:"subscription_snapshot"`
-	OnlineConnections     int                              `json:"online_connections"` // 跨服务器去重后的在线连接数（telemetry 快照）
+	OnlineConnections     int                              `json:"online_connections"`  // 兼容字段：跨服务器去重后的在线 IP 数
+	OnlineIPCount         *int                             `json:"online_ip_count"`     // 跨服务器去重在线 IP 数（无可信样本为 null）
+	OnlineDeviceCount     *int                             `json:"online_device_count"` // 跨服务器去重在线设备数（仅已识别设备；无可信样本为 null）
+	OnlineUnidentified    bool                             `json:"online_unidentified"` // 是否混有未识别来源（旧订阅/不支持识别的连接）
+	OnlineUnidentifiedIPs int                              `json:"online_unidentified_ip_count"`
+	OnlineHasSample       bool                             `json:"online_has_sample"` // 是否存在新鲜在线样本（真实 0 与无样本区分）
+	OnlineUpdatedAt       *time.Time                       `json:"online_updated_at,omitempty"`
 	CreatedAt             time.Time                        `json:"created_at"`
 }
 
@@ -83,6 +89,37 @@ type mergedTrafficDTO struct {
 	Download int64  `json:"download"`
 	Total    int64  `json:"total"`
 	Expire   *int64 `json:"expire,omitempty"`
+}
+
+func applyOnlineStats(dto *userDTO, stats OnlineUserStats, updatedAt *time.Time) {
+	dto.OnlineConnections = stats.IPs
+	dto.OnlineUnidentified = stats.HasUnidentified
+	dto.OnlineUnidentifiedIPs = stats.UnidentifiedIPs
+	dto.OnlineHasSample = stats.HasSample
+	if stats.HasSample {
+		ips, devices := stats.IPs, stats.Devices
+		dto.OnlineIPCount = &ips
+		dto.OnlineDeviceCount = &devices
+		if updatedAt != nil {
+			v := updatedAt.UTC()
+			dto.OnlineUpdatedAt = &v
+		}
+	}
+}
+
+func latestFreshOnlineSnapshot(s *Server, now time.Time) *time.Time {
+	_, snapshots := s.OnlineUsers().Freshness(now)
+	var latest *time.Time
+	for _, snap := range snapshots {
+		if !snap.Fresh {
+			continue
+		}
+		if latest == nil || snap.UpdatedAt.After(*latest) {
+			t := snap.UpdatedAt
+			latest = &t
+		}
+	}
+	return latest
 }
 
 func (s *Server) toUserDTO(r *http.Request, u store.User, nodeIDs []int64) userDTO {
@@ -187,6 +224,8 @@ func (s *Server) toUserDTO(r *http.Request, u store.User, nodeIDs []int64) userD
 	if dto.ExternalSubscriptions == nil {
 		dto.ExternalSubscriptions = []userExternalSubscriptionDTO{}
 	}
+	now := time.Now().UTC()
+	applyOnlineStats(&dto, s.OnlineUsers().StatsByUsers([]string{u.UUID}, now)[u.UUID], latestFreshOnlineSnapshot(s, now))
 	return dto
 }
 
@@ -369,6 +408,8 @@ type userListBatch struct {
 	externalOK           bool
 	traffic              map[string]store.TrafficTotals
 	online               map[string]int
+	onlineStats          map[string]OnlineUserStats
+	onlineUpdatedAt      *time.Time
 }
 
 // toUserDTOBatch 与 toUserDTO 输出保持 100% 一致，但不执行任何逐用户 SQL。
@@ -378,27 +419,26 @@ func (s *Server) toUserDTOBatch(u store.User, b *userListBatch) userDTO {
 		nodeIDs = []int64{}
 	}
 	dto := userDTO{
-		ID:                u.ID,
-		Name:              u.Name,
-		UUID:              u.UUID,
-		SubToken:          u.SubToken,
-		SubURL:            fmt.Sprintf("%s/sub/%s", b.base, u.SubToken),
-		SubLinksURL:       fmt.Sprintf("%s/sub/%s?format=links", b.base, u.SubToken),
-		NodeIDs:           nodeIDs,
-		ExpiresAt:         u.ExpiresAt,
-		Expired:           u.Expired,
-		Disabled:          u.Disabled,
-		EffectiveAt:       u.EffectiveAt,
-		IsTrial:           u.IsTrial,
-		QuotaExhausted:    u.QuotaExhausted,
-		TrafficLimit:      u.TrafficLimit,
-		TrafficResetDay:   u.TrafficResetDay,
-		SubTitle:          u.SubTitle,
-		SubAnnouncement:   u.SubAnnouncement,
-		PlanName:          u.PlanName,
-		AppURL:            u.AppURL,
-		CreatedAt:         u.CreatedAt,
-		OnlineConnections: b.online[u.UUID],
+		ID:              u.ID,
+		Name:            u.Name,
+		UUID:            u.UUID,
+		SubToken:        u.SubToken,
+		SubURL:          fmt.Sprintf("%s/sub/%s", b.base, u.SubToken),
+		SubLinksURL:     fmt.Sprintf("%s/sub/%s?format=links", b.base, u.SubToken),
+		NodeIDs:         nodeIDs,
+		ExpiresAt:       u.ExpiresAt,
+		Expired:         u.Expired,
+		Disabled:        u.Disabled,
+		EffectiveAt:     u.EffectiveAt,
+		IsTrial:         u.IsTrial,
+		QuotaExhausted:  u.QuotaExhausted,
+		TrafficLimit:    u.TrafficLimit,
+		TrafficResetDay: u.TrafficResetDay,
+		SubTitle:        u.SubTitle,
+		SubAnnouncement: u.SubAnnouncement,
+		PlanName:        u.PlanName,
+		AppURL:          u.AppURL,
+		CreatedAt:       u.CreatedAt,
 	}
 	for _, assignment := range b.assignments[u.ID] {
 		dto.ChainIDs = append(dto.ChainIDs, assignment.ChainID)
@@ -491,6 +531,11 @@ func (s *Server) toUserDTOBatch(u store.User, b *userListBatch) userDTO {
 	if dto.ExternalSubscriptions == nil {
 		dto.ExternalSubscriptions = []userExternalSubscriptionDTO{}
 	}
+	if b.onlineStats != nil {
+		applyOnlineStats(&dto, b.onlineStats[u.UUID], b.onlineUpdatedAt)
+	} else {
+		dto.OnlineConnections = b.online[u.UUID]
+	}
 	return dto
 }
 
@@ -533,7 +578,10 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	if sourcesErr == nil && modesErr == nil {
 		b.externalSources, b.externalModes, b.externalOK = sources, modes, true
 	}
-	b.online = s.OnlineUsers().ConnectionsByUsers(userUUIDs, time.Now().UTC())
+	now := time.Now().UTC()
+	b.online = s.OnlineUsers().ConnectionsByUsers(userUUIDs, now)
+	b.onlineStats = s.OnlineUsers().StatsByUsers(userUUIDs, now)
+	b.onlineUpdatedAt = latestFreshOnlineSnapshot(s, now)
 	out := make([]userDTO, 0, len(users))
 	for _, u := range users {
 		dto := s.toUserDTOBatch(u, b)
@@ -1225,6 +1273,7 @@ func (s *Server) fanoutUserDiff(ctx context.Context, uuid string, nodes []store.
 			log.Printf("panel: fanout remove_user user=%s server=%d: %v", uuid, srvID, err)
 		}
 	}
+	s.fanoutDeviceDiff(ctx, uuid, nodes, added, removed)
 }
 
 // handleDeleteUser 处理 DELETE /api/users/{id}：扇出 remove_user 后删除（§8）。
@@ -1298,12 +1347,44 @@ func (s *Server) fanoutRemoveUser(r *http.Request, uuid string) {
 		log.Printf("panel: fanout remove_user user=%s: list servers: %v", uuid, err)
 		return
 	}
+	// 设备凭据：删除用户前摘除其全部设备（含已撤销）在节点上的身份。
+	var deviceClients map[string][]shared.ClientCredential
+	user, userErr := s.st.UserByUUID(r.Context(), uuid)
+	if userErr == nil {
+		if devices, deviceErr := s.st.ListUserDevices(r.Context(), user.ID, true); deviceErr == nil && len(devices) > 0 {
+			deviceClients = map[string][]shared.ClientCredential{}
+			for _, srv := range servers {
+				params := byServer[srv.ID]
+				if len(params) == 0 {
+					continue
+				}
+				if !srv.SupportsDeviceCredentials() {
+					continue
+				}
+				for tag := range params {
+					creds := make([]shared.ClientCredential, 0, len(devices))
+					for _, device := range devices {
+						creds = append(creds, shared.ClientCredential{Email: store.NodeDeviceEmail(device)})
+					}
+					deviceClients[tag] = creds
+				}
+			}
+		}
+	}
 	for _, srv := range servers {
 		params := byServer[srv.ID]
 		if len(params) == 0 {
 			continue
 		}
-		payload := shared.RemoveUserPayload{UUID: uuid, Nodes: params}
+		clients := map[string][]shared.ClientCredential{}
+		if deviceClients != nil && srv.SupportsDeviceCredentials() {
+			for tag := range params {
+				if creds, ok := deviceClients[tag]; ok {
+					clients[tag] = creds
+				}
+			}
+		}
+		payload := shared.RemoveUserPayload{UUID: uuid, Nodes: params, Clients: clients}
 		if _, err := s.disp.Enqueue(r.Context(), srv.ID, shared.TypeRemoveUser, payload); err != nil {
 			log.Printf("panel: fanout remove_user user=%s server=%d: %v", uuid, srv.ID, err)
 		}
@@ -1622,6 +1703,25 @@ func (s *Server) handleResetUserSubscriptionToken(w http.ResponseWriter, r *http
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 设备专属订阅继承主订阅重置：轮换全部设备令牌并随用户快照重发布，
+	// 旧设备链接立即失效（失败回滚）。
+	oldDeviceTokens := map[int64]string{}
+	if beforeDevices, devErr := s.st.ListUserDevices(r.Context(), req.UserID, false); devErr == nil {
+		for _, device := range beforeDevices {
+			oldDeviceTokens[device.ID] = device.SubToken
+		}
+	}
+	rotatedDevices, devErr := s.st.RotateUserDeviceTokens(r.Context(), req.UserID)
+	if devErr != nil {
+		log.Printf("panel: reset sub token user %d: rotate device tokens: %v", req.UserID, devErr)
+		_ = s.st.SetUserSubToken(r.Context(), req.UserID, u.SubToken)
+		writeError(w, http.StatusInternalServerError, devErr.Error())
+		return
+	}
+	newDeviceTokens := map[int64]string{}
+	for _, device := range rotatedDevices {
+		newDeviceTokens[device.ID] = device.SubToken
+	}
 	base := s.panelBase(r)
 	if _, err := s.subscriptions.PublishUser(r.Context(), req.UserID, base); err != nil {
 		// 发布失败时回滚 token：保持"轮换成功 ⇔ 发布成功"的不变量，
@@ -1629,6 +1729,16 @@ func (s *Server) handleResetUserSubscriptionToken(w http.ResponseWriter, r *http
 		log.Printf("panel: reset sub token user %d (%s): publish failed: %v; rolling back token", req.UserID, u.Name, err)
 		if rbErr := s.st.SetUserSubToken(r.Context(), req.UserID, u.SubToken); rbErr != nil {
 			log.Printf("panel: reset sub token user %d: rollback failed: %v", req.UserID, rbErr)
+		}
+		if len(oldDeviceTokens) > 0 {
+			if rbErr := s.st.UpdateDeviceSubscriptionTokens(r.Context(), oldDeviceTokens); rbErr != nil {
+				log.Printf("panel: reset sub token user %d: rollback device tokens failed: %v", req.UserID, rbErr)
+			}
+		}
+		if s.subscriptions != nil {
+			for id := range newDeviceTokens {
+				s.subscriptions.InvalidateDeviceFiles(id)
+			}
 		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
