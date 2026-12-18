@@ -448,6 +448,37 @@ func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
 	}
 	var pending []pendingHotOp
 	for i, op := range mutations {
+		if op.SyncClients {
+			// 权威全量期望状态：只走 syncNodeClients 的真实差异计算，绝不再叠加
+			// 增量 mutateClients/mutateCredentialClients（避免整批凭据被重复热加，
+			// 或每条变化触发整表多次反序列化）。
+			cand, delta, tags := cur.syncNodeClients(op.Params, op.Users, op.Clients)
+			if len(tags) > 0 {
+				cur = cand
+				for _, tag := range tags {
+					var ops []pendingClientOp
+					for _, userUUID := range delta.RemoveUsers[tag] {
+						ops = append(ops, pendingClientOp{legacy: true, add: false, uuid: userUUID})
+					}
+					for _, userUUID := range delta.AddUsers[tag] {
+						ops = append(ops, pendingClientOp{legacy: true, add: true, uuid: userUUID})
+					}
+					for _, cred := range delta.Removals[tag] {
+						ops = append(ops, pendingClientOp{add: false, cred: cred})
+					}
+					for _, cred := range delta.Additions[tag] {
+						ops = append(ops, pendingClientOp{add: true, cred: cred})
+					}
+					if len(ops) == 0 {
+						continue
+					}
+					pending = append(pending, pendingHotOp{
+						index: i, tag: tag, params: op.Params[tag], ops: ops,
+					})
+				}
+			}
+			continue
+		}
 		if op.UUID != "" {
 			cand, tags := cur.mutateClients(op.UUID, op.Add, op.Params)
 			if len(tags) > 0 {
@@ -472,33 +503,6 @@ func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
 					ops := make([]pendingClientOp, 0, len(creds))
 					for _, cred := range creds {
 						ops = append(ops, pendingClientOp{add: op.Add, cred: cred})
-					}
-					pending = append(pending, pendingHotOp{
-						index: i, tag: tag, params: op.Params[tag], ops: ops,
-					})
-				}
-			}
-		}
-		if op.SyncClients {
-			cand, delta, tags := cur.syncNodeClients(op.Params, op.Users, op.Clients)
-			if len(tags) > 0 {
-				cur = cand
-				for _, tag := range tags {
-					var ops []pendingClientOp
-					for _, userUUID := range delta.RemoveUsers[tag] {
-						ops = append(ops, pendingClientOp{legacy: true, add: false, uuid: userUUID})
-					}
-					for _, userUUID := range delta.AddUsers[tag] {
-						ops = append(ops, pendingClientOp{legacy: true, add: true, uuid: userUUID})
-					}
-					for _, cred := range delta.Removals[tag] {
-						ops = append(ops, pendingClientOp{add: false, cred: cred})
-					}
-					for _, cred := range delta.Additions[tag] {
-						ops = append(ops, pendingClientOp{add: true, cred: cred})
-					}
-					if len(ops) == 0 {
-						continue
 					}
 					pending = append(pending, pendingHotOp{
 						index: i, tag: tag, params: op.Params[tag], ops: ops,

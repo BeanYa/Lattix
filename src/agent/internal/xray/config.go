@@ -433,6 +433,7 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 	}
 	type desiredEntry struct {
 		entry []byte
+		cred  shared.ClientCredential
 	}
 	desiredByIdentity := make(map[string]desiredEntry, len(userUUIDs)+len(clients))
 	order := make([]string, 0, len(userUUIDs)+len(clients))
@@ -465,7 +466,10 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 		if _, seen := desiredByIdentity[identity]; !seen {
 			order = append(order, identity)
 		}
-		desiredByIdentity[identity] = desiredEntry{entry: entry}
+		desiredByIdentity[identity] = desiredEntry{
+			entry: entry,
+			cred:  shared.ClientCredential{ID: cred.ID, Email: identity},
+		}
 	}
 	kept := make([]json.RawMessage, 0, len(list)+len(order))
 	present := map[string]bool{}
@@ -510,16 +514,10 @@ func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUU
 		want := desiredByIdentity[identity]
 		kept = append(kept, want.entry)
 		if shared.IsDeviceIdentity(identity) {
-			// 从 clients 期望集合中取原始凭据 ID（由 entry 无法还原，按顺序映射）。
-			for _, cred := range clients {
-				credIdentity := cred.Email
-				if credIdentity == "" {
-					credIdentity = cred.ID
-				}
-				if credIdentity == identity {
-					d.Additions = append(d.Additions, shared.ClientCredential{ID: cred.ID, Email: identity})
-					break
-				}
+			// 构造期望集合时已按 identity 建立索引，直接取原始凭据 ID；避免每个
+			// 新增设备逐项回扫整个 clients 列表（O(N²)）。
+			if want.cred.ID != "" {
+				d.Additions = append(d.Additions, want.cred)
 			}
 		} else {
 			d.AddUsers = append(d.AddUsers, identity)

@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
 
@@ -236,14 +238,48 @@ exit 1
 	}
 }
 
+type recordingAlter struct {
+	Tag   string
+	Kind  string
+	Email string
+}
+
 type recordingHandlerService struct {
 	command.UnimplementedHandlerServiceServer
 	alters atomic.Int32
+	mu     sync.Mutex
+	events []recordingAlter
 }
 
-func (h *recordingHandlerService) AlterInbound(context.Context, *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
+func (h *recordingHandlerService) AlterInbound(_ context.Context, req *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
 	h.alters.Add(1)
+	event := recordingAlter{Tag: req.GetTag()}
+	if op := req.GetOperation(); op != nil {
+		switch {
+		case strings.Contains(op.GetType(), "AddUserOperation"):
+			var add command.AddUserOperation
+			if proto.Unmarshal(op.GetValue(), &add) == nil && add.GetUser() != nil {
+				event.Kind = "add"
+				event.Email = add.GetUser().GetEmail()
+			}
+		case strings.Contains(op.GetType(), "RemoveUserOperation"):
+			var remove command.RemoveUserOperation
+			if proto.Unmarshal(op.GetValue(), &remove) == nil {
+				event.Kind = "remove"
+				event.Email = remove.GetEmail()
+			}
+		}
+	}
+	h.mu.Lock()
+	h.events = append(h.events, event)
+	h.mu.Unlock()
 	return &command.AlterInboundResponse{}, nil
+}
+
+func (h *recordingHandlerService) snapshot() []recordingAlter {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]recordingAlter(nil), h.events...)
 }
 
 func startRecordingHandler(t *testing.T) (string, *recordingHandlerService) {

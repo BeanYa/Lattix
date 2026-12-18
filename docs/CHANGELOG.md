@@ -17,6 +17,7 @@
 - 本地隔离真实连接端到端验收脚本 `scripts/e2e/devices.sh`：从 API 建服/建节点/建用户与设备、专属订阅导入真实 Xray 客户端建立连接，验证面板在线 IP/设备双读数、脱敏明细、仅设备流量导致的账户流量增量、同 NAT 两台设备 1 IP/2 台、共享端点链路真实往返、撤销后原导入配置重建连接失败且其他设备/旧订阅仍可传输、Agent 重连不恢复撤销身份、离线/派发丢失下解除分配/停权/删除/恢复的权威同步收敛，以及解码订阅/响应/日志脱敏；trap 保留原始退出码（`LATX_DEVICES_E2E_FORCE_FAILURE=1` 回归非零退出）；并验证 SOCKS/HTTP 真实设备/旧订阅连接、撤销与负向探针启动故障注入（`LATX_DEVICES_E2E_FORCE_PROBE_START_FAILURE=1` 必须非零失败）。仅使用临时库与本机进程，不使用生产或真实用户数据。
 
 ### Fixed
+- Agent 权威 `SyncClients` 路径与旧式增量路径分离：`ApplyUserMutations` 对 `SyncClients` 只计算一次 `syncNodeClients` 真实差异（不再先叠加对全部 `Clients` 的增量 mutate），并按身份索引避免新增设备逐项回扫全表；多设备已有 A 加 B、撤销 A 留 B、重复同步幂等均只热操作实际变更且 VLESS 不触发不必要重启（保留 tunnel/legacy 与 SOCKS/HTTP deny 占位语义）；新增 10,000 条正常长度合成凭据的同步增删/幂等耗时测量（非硬耗时断言）。发布 e2e 的 `xray.sh` 改为真实面板 API 创建/分配/解除分配用户与节点并校验权威同步、Xray PID 不变及节点热删除；`control-channel.sh` 的 sent 重发夹具改为不会被重连取代的合法 `node.remove` 并精确校验 request_id 的实际投递与终态。
 - Agent 分段同步/代际协调器归属整个 Agent 生命周期并持久化到 `sync-state.json`：真实出队（`Submit`/`AttachBatch`/`executeQueuedCommand`）与跨 WS 重连共享同一协调状态，重启后持久化队列中的旧代际快照仍被拒绝；经真实队列/正常 handle 验证节点与共享端点 >16MiB 多片收齐、一次应用与原 logical request_id 回执，缺片/重试不误应用，普通与分片命令交错及旧式无代际增量不能恢复已撤销身份。
 - 权威快照与代际一致：节点用户/设备集合与代际在同一 SQLite 写事务内按先代际后读取取得，读取失败回滚且不下发空集合；共享端点正常 reconcile 与回滚清理共用 `endpointApplyMu` 串行化（锁序 rollbackMu→endpointApplyMu，不持锁网络/Flush），并发撤销/解除分配/重连下最高有效代际快照不含已撤销身份并保留正常身份。支持设备凭据的节点仅由带代际的权威 SyncClients 修改凭据，重连会显式作废旧队列 user.add/remove，避免旧增量重试在新快照后恢复失效凭据。
 - 在线明细切换会话的首个 commit 即按 session/owner 过滤旧明细、错误与操作状态，不再出现 B 标题配 A 内容；修复 React StrictMode 首次 open=true 时 cleanup 失效后二次 setup 无法加载/轮询的问题，保留既有迟到动作隔离。
