@@ -4,9 +4,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -106,9 +109,11 @@ func defaultSyncCoordinatorLimits() syncCoordinatorLimits {
 type syncCoordinator struct {
 	mu             sync.Mutex
 	dir            string
+	statePath      string
 	transfers      map[string]*syncTransferState
 	targetTransfer map[string]string
 	lastApplied    map[string]syncTargetState
+	targetOrder    []string
 	results        map[string]syncCachedResponse
 	resultOrder    []string
 	totalStaged    int64
@@ -116,11 +121,40 @@ type syncCoordinator struct {
 	now            func() time.Time
 }
 
+const (
+	syncPersistedStateVersion = 1
+	syncMaxPersistedTargets   = 4096
+)
+
+type syncPersistedResponse struct {
+	Code    string          `json:"code"`
+	Message string          `json:"message,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+type syncPersistedTarget struct {
+	Generation int64                 `json:"generation"`
+	Digest     string                `json:"digest"`
+	Response   syncPersistedResponse `json:"response"`
+}
+
+type syncPersistedState struct {
+	Version int                            `json:"version"`
+	Targets map[string]syncPersistedTarget `json:"targets"`
+}
+
 func newSyncCoordinator(limits syncCoordinatorLimits) *syncCoordinator {
+	return newSyncCoordinatorWithPersistence(limits, "")
+}
+
+// newSyncCoordinatorWithPersistence 创建协调器并从 statePath 恢复已应用目标代际/
+// 摘要/回执缓存；进程重启后持久化队列中的旧快照仍会被拒绝，避免恢复已撤销身份。
+func newSyncCoordinatorWithPersistence(limits syncCoordinatorLimits, statePath string) *syncCoordinator {
 	if limits.MaxBytes <= 0 {
 		limits = defaultSyncCoordinatorLimits()
 	}
-	return &syncCoordinator{
+	c := &syncCoordinator{
+		statePath:      statePath,
 		transfers:      map[string]*syncTransferState{},
 		targetTransfer: map[string]string{},
 		lastApplied:    map[string]syncTargetState{},
@@ -128,6 +162,100 @@ func newSyncCoordinator(limits syncCoordinatorLimits) *syncCoordinator {
 		limits:         limits,
 		now:            time.Now,
 	}
+	c.loadPersistedStateLocked()
+	return c
+}
+
+func (c *syncCoordinator) loadPersistedStateLocked() {
+	if c.statePath == "" {
+		return
+	}
+	raw, err := os.ReadFile(c.statePath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("sync coordinator: read state %s: %v", c.statePath, err)
+		}
+		return
+	}
+	var persisted syncPersistedState
+	if err := json.Unmarshal(raw, &persisted); err != nil || persisted.Version != syncPersistedStateVersion {
+		log.Printf("sync coordinator: ignore invalid state %s (version=%d err=%v)", c.statePath, persisted.Version, err)
+		return
+	}
+	keys := make([]string, 0, len(persisted.Targets))
+	for key, target := range persisted.Targets {
+		if key == "" || target.Generation <= 0 || len(target.Digest) != 64 {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if len(keys) > syncMaxPersistedTargets {
+		keys = keys[len(keys)-syncMaxPersistedTargets:]
+	}
+	for _, key := range keys {
+		target := persisted.Targets[key]
+		c.lastApplied[key] = syncTargetState{
+			Generation: target.Generation,
+			Digest:     target.Digest,
+			Response: syncCachedResponse{
+				Code: target.Response.Code, Message: target.Response.Message, Data: target.Response.Data,
+			},
+		}
+		c.targetOrder = append(c.targetOrder, key)
+	}
+}
+
+func (c *syncCoordinator) savePersistedStateLocked() {
+	if c.statePath == "" {
+		return
+	}
+	persisted := syncPersistedState{
+		Version: syncPersistedStateVersion,
+		Targets: make(map[string]syncPersistedTarget, len(c.targetOrder)),
+	}
+	for _, key := range c.targetOrder {
+		state, ok := c.lastApplied[key]
+		if !ok {
+			continue
+		}
+		persisted.Targets[key] = syncPersistedTarget{
+			Generation: state.Generation, Digest: state.Digest,
+			Response: syncPersistedResponse{Code: state.Response.Code, Message: state.Response.Message, Data: state.Response.Data},
+		}
+	}
+	raw, err := json.Marshal(persisted)
+	if err != nil {
+		log.Printf("sync coordinator: encode state: %v", err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(c.statePath), 0o700); err != nil {
+		log.Printf("sync coordinator: create state dir: %v", err)
+		return
+	}
+	tmp := c.statePath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("sync coordinator: write state: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, c.statePath); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("sync coordinator: commit state: %v", err)
+	}
+}
+
+// recordTargetStateLocked 更新目标代际状态并落盘；持久目标数量有界（淘汰最旧键）。
+func (c *syncCoordinator) recordTargetStateLocked(key string, state syncTargetState) {
+	if _, exists := c.lastApplied[key]; !exists {
+		c.targetOrder = append(c.targetOrder, key)
+	}
+	c.lastApplied[key] = state
+	for len(c.targetOrder) > syncMaxPersistedTargets {
+		oldest := c.targetOrder[0]
+		c.targetOrder = c.targetOrder[1:]
+		delete(c.lastApplied, oldest)
+	}
+	c.savePersistedStateLocked()
 }
 
 func (c *syncCoordinator) Close() {
@@ -226,6 +354,19 @@ func (c *syncCoordinator) BeginDirect(target shared.SyncTarget, digest string) (
 	return syncApply, nil
 }
 
+// HasAppliedTarget 报告目标是否已应用过权威代际（>0）；用于拒绝已过时的非权威
+// 增量客户端变更在权威快照之后重新加回撤销/停用身份。
+func (c *syncCoordinator) HasAppliedTarget(target shared.SyncTarget) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := targetKindKey(target)
+	if key == "" {
+		return false
+	}
+	state, ok := c.lastApplied[key]
+	return ok && state.Generation > 0
+}
+
 // RecordTargetSuccess 记录成功应用的权威状态与回执（供同代重试幂等返回）。
 func (c *syncCoordinator) RecordTargetSuccess(target shared.SyncTarget, digest string, response syncCachedResponse) {
 	c.mu.Lock()
@@ -241,7 +382,7 @@ func (c *syncCoordinator) RecordTargetSuccess(target shared.SyncTarget, digest s
 	if ok && target.Generation == state.Generation && digest != state.Digest {
 		return
 	}
-	c.lastApplied[key] = syncTargetState{Generation: target.Generation, Digest: digest, Response: response}
+	c.recordTargetStateLocked(key, syncTargetState{Generation: target.Generation, Digest: digest, Response: response})
 }
 
 func targetKindKey(target shared.SyncTarget) string {
@@ -462,5 +603,5 @@ func (c *syncCoordinator) registerCompletedTransfer(transferID string, target sh
 	if ok && (target.Generation < state.Generation || (target.Generation == state.Generation && digest != state.Digest)) {
 		return
 	}
-	c.lastApplied[key] = syncTargetState{Generation: target.Generation, Digest: digest, Response: response}
+	c.recordTargetStateLocked(key, syncTargetState{Generation: target.Generation, Digest: digest, Response: response})
 }

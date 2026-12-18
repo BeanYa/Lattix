@@ -136,6 +136,11 @@ type Dispatcher struct {
 
 	// 遥测 CQRS 写缓冲：合并周期遥测的版本/指标/流量快照，后台 group commit 落库。
 	telemetry *TelemetryAggregator
+
+	// 测试专用屏障钩子（生产 nil）：在权威快照读取完成后、分配/入队代际前调用，
+	// 用于确定性复现并发撤销/重连交错，不改变生产行为。
+	testNodeSnapshotAfterRead     func(nodeID int64)
+	testEndpointSnapshotAfterRead func(path string, endpointID int64)
 }
 
 // syncWaiterOut 是一次同步命令等待的投递结果。
@@ -1493,6 +1498,7 @@ func (d *Dispatcher) OnAgentConnect(ctx context.Context, serverID int64) {
 	}
 	if deviceCapable {
 		d.cancelQueuedEndpointApplies(ctx, serverID, "superseded by Agent reconnect authoritative sync")
+		d.cancelQueuedCredentialCommands(ctx, serverID, "superseded by Agent reconnect authoritative sync")
 	}
 	if deviceCapable {
 		if syncErr := d.syncServerCredentials(ctx, serverID); syncErr != nil {

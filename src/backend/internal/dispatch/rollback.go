@@ -520,6 +520,11 @@ func (d *Dispatcher) enqueueRollbackTask(ctx context.Context, failedRevisionID, 
 //   - 仍被其他发布链共享：仅 reconcile 移除失败 revision 的 staged 路由，入队
 //     apply_shared_endpoint 同样关联 rollback task 等待回执。
 func (d *Dispatcher) enqueueEndpointCleanupTask(ctx context.Context, failedRevisionID int64, task store.ChainRevisionTask, effects *rollbackEffects) error {
+	// 与正常端点 reconcile 共用 endpointApplyMu：锁序为 rollbackMu → endpointApplyMu
+	// （endpoint 路径不反向获取 rollbackMu），确保回滚清理与并发重算的端点快照/代际
+	// 顺序一致且不持锁执行网络/Flush。
+	d.endpointApplyMu.Lock()
+	defer d.endpointApplyMu.Unlock()
 	ep, err := d.st.SharedEndpointByID(ctx, task.HopID)
 	if errors.Is(err, store.ErrNotFound) {
 		_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
@@ -545,6 +550,10 @@ func (d *Dispatcher) enqueueEndpointCleanupTask(ctx context.Context, failedRevis
 		return err
 	}
 	if referencedByOthers {
+		generation, genErr := d.st.NextSyncGeneration(ctx, srv.ID, fmt.Sprintf("endpoint:%d", ep.ID))
+		if genErr != nil {
+			return genErr
+		}
 		_, server, payload, skip, err := d.prepareSharedEndpointPayload(ctx, ep.ID, 0, nil)
 		if err != nil {
 			return err
@@ -553,9 +562,8 @@ func (d *Dispatcher) enqueueEndpointCleanupTask(ctx context.Context, failedRevis
 			_ = d.st.SetRevisionTaskResult(ctx, task.ID, true, "")
 			return nil
 		}
-		generation, genErr := d.st.NextSyncGeneration(ctx, server.ID, fmt.Sprintf("endpoint:%d", ep.ID))
-		if genErr != nil {
-			return genErr
+		if d.testEndpointSnapshotAfterRead != nil {
+			d.testEndpointSnapshotAfterRead("rollback", ep.ID)
 		}
 		payload.SyncGeneration = generation
 		if err := d.efsm.Transition(ctx, ep.ID, store.EndpointStatusApplying, "回滚清理失败 revision 端点路由", nil); err != nil {

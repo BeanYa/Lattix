@@ -133,3 +133,23 @@ func endpointPayloadHasDevice(p shared.ApplySharedEndpointPayload) bool {
 	}
 	return false
 }
+
+// cancelQueuedCredentialCommands 在支持设备凭据的 Agent 重连时作废旧队列中的
+// 全部 user.add/user.remove：重连随后会按当前数据库状态为每个节点下发更高代际的
+// 权威 SyncClients；保留旧增量命令（尤其旧版本遗留的无代际设备/用户增量）可能在
+// 新快照之后重试并恢复已撤销/停用/解除分配的身份。
+func (d *Dispatcher) cancelQueuedCredentialCommands(ctx context.Context, serverID int64, reason string) {
+	commands, err := d.st.QueuedCommands(ctx, serverID)
+	if err != nil {
+		log.Printf("dispatch: cancel queued credential commands server %d: %v", serverID, err)
+		return
+	}
+	for _, cmd := range commands {
+		if cmd.Type != shared.TypeAddUser && cmd.Type != shared.TypeRemoveUser {
+			continue
+		}
+		if _, err := d.st.MarkCommandFailedWithError(ctx, cmd.ID, reason); err != nil {
+			log.Printf("dispatch: cancel credential command %d: %v", cmd.ID, err)
+		}
+	}
+}

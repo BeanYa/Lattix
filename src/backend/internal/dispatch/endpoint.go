@@ -28,13 +28,20 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 			d.Flush(ctx, flushServer)
 		}
 	}()
+	endpoint, err := d.st.SharedEndpointByID(ctx, endpointID)
+	if err != nil {
+		return err
+	}
+	generation, err := d.st.NextSyncGeneration(ctx, endpoint.ServerID, fmt.Sprintf("endpoint:%d", endpointID))
+	if err != nil {
+		return err
+	}
 	_, server, payload, skip, err := d.prepareSharedEndpointPayload(ctx, endpointID, revisionID, realizedPayload)
 	if err != nil || skip {
 		return err
 	}
-	generation, err := d.st.NextSyncGeneration(ctx, server.ID, fmt.Sprintf("endpoint:%d", endpointID))
-	if err != nil {
-		return err
+	if d.testEndpointSnapshotAfterRead != nil {
+		d.testEndpointSnapshotAfterRead("reconcile", endpointID)
 	}
 	payload.SyncGeneration = generation
 	if err := d.efsm.Transition(ctx, endpointID, store.EndpointStatusApplying, "下发端点部署命令", nil); err != nil {

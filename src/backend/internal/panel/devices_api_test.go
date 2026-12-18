@@ -130,14 +130,25 @@ func TestUserDeviceAPICreateRenameRevokeAndIsolation(t *testing.T) {
 	if drec.Code != http.StatusNotFound {
 		t.Fatalf("revoked link status=%d body=%s", drec.Code, drec.Body.String())
 	}
-	removeCount := func() int {
-		commands, err := st.CommandsByType(ctx, shared.TypeRemoveUser)
+	syncSnapshot := func() (int, int64) {
+		commands, err := st.CommandsByType(ctx, shared.TypeAddUser)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return len(commands)
+		count := 0
+		var maxGen int64
+		for _, cmd := range commands {
+			var payload shared.AddUserPayload
+			if json.Unmarshal(cmd.Data, &payload) == nil && payload.SyncClients {
+				count++
+				if payload.SyncGeneration > maxGen {
+					maxGen = payload.SyncGeneration
+				}
+			}
+		}
+		return count, maxGen
 	}
-	beforeRepeat := removeCount()
+	beforeCount, beforeGen := syncSnapshot()
 	again := post(server.handleRevokeUserDevice, "/api/user/device/revoke", fmt.Sprintf(`{"device_id":%d}`, device.ID))
 	var againResp struct {
 		Code string `json:"code"`
@@ -145,8 +156,10 @@ func TestUserDeviceAPICreateRenameRevokeAndIsolation(t *testing.T) {
 	if err := json.Unmarshal(again.Body.Bytes(), &againResp); err != nil || againResp.Code != shared.CodeOK {
 		t.Fatalf("idempotent revoke body=%s err=%v", again.Body.String(), err)
 	}
-	if removeCount() <= beforeRepeat {
-		t.Fatal("repeated revoke must retry device credential removal fanout")
+	afterCount, afterGen := syncSnapshot()
+	if afterCount <= beforeCount || afterGen <= beforeGen {
+		t.Fatalf("repeated revoke must enqueue a higher-generation authoritative sync (count %d→%d gen %d→%d)",
+			beforeCount, afterCount, beforeGen, afterGen)
 	}
 }
 
@@ -225,26 +238,31 @@ func TestRevokeUserDeviceFailureNotReportedSuccessAndRetries(t *testing.T) {
 	if okResp.Code != shared.CodeOK || !okResp.Data.Revoked {
 		t.Fatalf("retry revoke failed: %s", retry.Body.String())
 	}
-	commands, err := st.CommandsByType(ctx, shared.TypeRemoveUser)
+	commands, err := st.CommandsByType(ctx, shared.TypeAddUser)
 	if err != nil || len(commands) == 0 {
-		t.Fatalf("retry did not enqueue remove_user: commands=%d err=%v", len(commands), err)
+		t.Fatalf("retry did not enqueue authoritative sync_clients: commands=%d err=%v", len(commands), err)
 	}
-	foundIdentity := false
+	revokedIdentity := store.NodeDeviceStatIdentity(*device, shared.ProtocolVLESS)
+	foundSync := false
 	for _, cmd := range commands {
-		var payload shared.RemoveUserPayload
+		var payload shared.AddUserPayload
 		if err := json.Unmarshal(cmd.Data, &payload); err != nil {
 			t.Fatal(err)
 		}
+		if !payload.SyncClients || payload.SyncGeneration <= 0 {
+			t.Fatalf("retry enqueued non-authoritative credential command: %+v", payload)
+		}
+		foundSync = true
 		for _, creds := range payload.Clients {
 			for _, cred := range creds {
-				if cred.Email == store.NodeDeviceEmail(*device) {
-					foundIdentity = true
+				if cred.Email == revokedIdentity {
+					t.Fatalf("retry authoritative sync still contains revoked device identity %s", revokedIdentity)
 				}
 			}
 		}
 	}
-	if !foundIdentity {
-		t.Fatalf("remove_user commands missing device identity %s", store.NodeDeviceEmail(*device))
+	if !foundSync {
+		t.Fatal("retry did not enqueue authoritative sync_clients")
 	}
 }
 

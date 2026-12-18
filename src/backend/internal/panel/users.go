@@ -1283,21 +1283,39 @@ func (s *Server) fanoutUserDiff(ctx context.Context, uuid string, nodes []store.
 		return out
 	}
 	addNodes, removeNodes = filter(addNodes), filter(removeNodes)
-	for srvID, params := range nodeParamsByServer(addNodes) {
+	// 支持设备凭据的节点只走权威 SyncClients（含旧用户 UUID 与设备凭据，带单调
+	// 代际），不再并排扇出不带代际的增量命令；旧 Agent 保留增量 UUID 扇出。
+	capableServers := map[int64]bool{}
+	if servers, listErr := s.st.ListServers(ctx); listErr == nil {
+		for i := range servers {
+			capableServers[servers[i].ID] = servers[i].SupportsDeviceCredentials()
+		}
+	} else {
+		log.Printf("panel: fanout list servers for capability gate: %v", listErr)
+	}
+	legacyAdd := make([]store.Node, 0, len(addNodes))
+	for _, n := range addNodes {
+		if !capableServers[n.ServerID] {
+			legacyAdd = append(legacyAdd, n)
+		}
+	}
+	legacyRemove := make([]store.Node, 0, len(removeNodes))
+	for _, n := range removeNodes {
+		if !capableServers[n.ServerID] {
+			legacyRemove = append(legacyRemove, n)
+		}
+	}
+	for srvID, params := range nodeParamsByServer(legacyAdd) {
 		if _, err := s.disp.Enqueue(ctx, srvID, shared.TypeAddUser,
 			shared.AddUserPayload{UUID: uuid, Nodes: params}); err != nil {
 			log.Printf("panel: fanout add_user user_present=%t server=%d: %v", uuid != "", srvID, err)
 		}
 	}
-	for srvID, params := range nodeParamsByServer(removeNodes) {
+	for srvID, params := range nodeParamsByServer(legacyRemove) {
 		if _, err := s.disp.Enqueue(ctx, srvID, shared.TypeRemoveUser,
 			shared.RemoveUserPayload{UUID: uuid, Nodes: params}); err != nil {
 			log.Printf("panel: fanout remove_user user_present=%t server=%d: %v", uuid != "", srvID, err)
 		}
-	}
-	if err := s.fanoutDeviceDiff(ctx, uuid, nodes, added, removed); err != nil {
-		// 设备凭据扇出失败由 Agent 重连时的权威同步与共享端点全量 reconcile 补偿。
-		log.Printf("panel: fanout device diff user_present=%t: %v", uuid != "", err)
 	}
 	// 权威节点同步屏障：为受影响节点生成更高 generation 的全量期望状态，防止旧排队
 	// sync/旧设备增量覆盖刚发生的停权/恢复/解除分配操作（新 Agent 才下发）。
@@ -1395,46 +1413,17 @@ func (s *Server) fanoutRemoveUser(r *http.Request, uuid string) {
 		log.Printf("panel: fanout remove_user user_present=%t: list servers: %v", uuid != "", err)
 		return
 	}
-	// 设备凭据：删除用户前摘除其全部设备（含已撤销）在节点上的身份；
-	// SOCKS/HTTP 使用无冒号安全统计身份，其余协议使用 device:<public_id>。
-	var deviceClients map[string][]shared.ClientCredential
-	tagProtocol := nodeProtocolsByTag(nodes)
-	user, userErr := s.st.UserByUUID(r.Context(), uuid)
-	if userErr == nil {
-		if devices, deviceErr := s.st.ListUserDevices(r.Context(), user.ID, true); deviceErr == nil && len(devices) > 0 {
-			deviceClients = map[string][]shared.ClientCredential{}
-			for _, srv := range servers {
-				params := byServer[srv.ID]
-				if len(params) == 0 {
-					continue
-				}
-				if !srv.SupportsDeviceCredentials() {
-					continue
-				}
-				for tag := range params {
-					creds := make([]shared.ClientCredential, 0, len(devices))
-					for _, device := range devices {
-						creds = append(creds, shared.ClientCredential{Email: store.NodeDeviceStatIdentity(device, tagProtocol[tag])})
-					}
-					deviceClients[tag] = creds
-				}
-			}
-		}
-	}
+	// 支持设备凭据的节点由删除后的权威 SyncClients 清理用户与设备；旧 Agent 没有
+	// 设备字段，继续发送旧 UUID remove_user。
 	for _, srv := range servers {
+		if srv.SupportsDeviceCredentials() {
+			continue
+		}
 		params := byServer[srv.ID]
 		if len(params) == 0 {
 			continue
 		}
-		clients := map[string][]shared.ClientCredential{}
-		if deviceClients != nil && srv.SupportsDeviceCredentials() {
-			for tag := range params {
-				if creds, ok := deviceClients[tag]; ok {
-					clients[tag] = creds
-				}
-			}
-		}
-		payload := shared.RemoveUserPayload{UUID: uuid, Nodes: params, Clients: clients}
+		payload := shared.RemoveUserPayload{UUID: uuid, Nodes: params}
 		if _, err := s.disp.Enqueue(r.Context(), srv.ID, shared.TypeRemoveUser, payload); err != nil {
 			log.Printf("panel: fanout remove_user user_present=%t server=%d: %v", uuid != "", srv.ID, err)
 		}

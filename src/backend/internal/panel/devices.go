@@ -33,191 +33,27 @@ func nodeProtocolsByTag(nodes []store.Node) map[string]string {
 	return out
 }
 
-// fanoutDeviceDiff 在用户的节点授权差量上追加设备专属凭据下发/移除：
-//   - added 节点：为全部未撤销设备下发按 node:<id> 派生的凭据（仅支持设备凭据
-//     能力的服务器）；
-//   - removed 节点：移除该用户全部设备身份（含已撤销设备，幂等）。
-//
-// 与旧用户 UUID 的 add_user/remove_user 并行；旧 Agent 不接收设备字段。
-func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []store.Node, added, removed []int64) error {
-	if len(added) == 0 && len(removed) == 0 {
-		return nil
-	}
-	if s.disp == nil {
-		return errors.New("dispatcher unavailable")
-	}
-	user, err := s.st.UserByUUID(ctx, userUUID)
-	if err != nil {
-		return err
-	}
-	devices, err := s.st.ListUserDevices(ctx, user.ID, true)
-	if err != nil {
-		return fmt.Errorf("list devices for user %s: %w", userUUID, err)
-	}
-	if len(devices) == 0 {
-		return nil
-	}
-	active := make([]store.UserDevice, 0, len(devices))
-	for _, device := range devices {
-		if !device.Revoked() {
-			active = append(active, device)
-		}
-	}
-	servers, err := s.st.ListServers(ctx)
-	if err != nil {
-		return fmt.Errorf("list servers for device fanout: %w", err)
-	}
-	support := make(map[int64]bool, len(servers))
-	for i := range servers {
-		support[servers[i].ID] = servers[i].SupportsDeviceCredentials()
-	}
-	inSet := func(id int64, set []int64) bool {
-		for _, x := range set {
-			if x == id {
-				return true
-			}
-		}
-		return false
-	}
-	type serverFanout struct {
-		params  map[string]shared.UserNodeParams
-		clients map[string][]shared.ClientCredential
-	}
-	addByServer := map[int64]*serverFanout{}
-	removeByServer := map[int64]*serverFanout{}
-	ensure := func(m map[int64]*serverFanout, serverID int64) *serverFanout {
-		entry := m[serverID]
-		if entry == nil {
-			entry = &serverFanout{params: map[string]shared.UserNodeParams{}, clients: map[string][]shared.ClientCredential{}}
-			m[serverID] = entry
-		}
-		return entry
-	}
-	for _, n := range nodes {
-		addNode := inSet(n.ID, added)
-		removeNode := inSet(n.ID, removed)
-		if !addNode && !removeNode {
-			continue
-		}
-		if !support[n.ServerID] {
-			continue
-		}
-		var vc shared.VirtualConfig
-		if err := json.Unmarshal(n.ConfigTemplate, &vc); err != nil || !shared.HasUserList(vc.Protocol) {
-			continue
-		}
-		tag := shared.NodeTag(n.ID)
-		param := shared.UserNodeParams{Protocol: vc.Protocol, Flow: vc.Flow, Method: vc.Method}
-		if addNode && len(active) > 0 {
-			entry := ensure(addByServer, n.ServerID)
-			entry.params[tag] = param
-			creds := make([]shared.ClientCredential, 0, len(active))
-			for _, device := range active {
-				creds = append(creds, shared.ClientCredential{
-					ID:    store.NodeDeviceCredential(device, n.ID),
-					Email: store.NodeDeviceStatIdentity(device, vc.Protocol),
-				})
-			}
-			entry.clients[tag] = creds
-		}
-		if removeNode && len(devices) > 0 {
-			entry := ensure(removeByServer, n.ServerID)
-			entry.params[tag] = param
-			creds := make([]shared.ClientCredential, 0, len(devices))
-			for _, device := range devices {
-				creds = append(creds, shared.ClientCredential{Email: store.NodeDeviceStatIdentity(device, vc.Protocol)})
-			}
-			entry.clients[tag] = creds
-		}
-	}
-	var problems []error
-	for serverID, entry := range addByServer {
-		if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeAddUser, shared.AddUserPayload{
-			Nodes: entry.params, Clients: entry.clients,
-		}); err != nil {
-			problems = append(problems, fmt.Errorf("fanout device add server %d: %w", serverID, err))
-		}
-	}
-	for serverID, entry := range removeByServer {
-		if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeRemoveUser, shared.RemoveUserPayload{
-			Nodes: entry.params, Clients: entry.clients,
-		}); err != nil {
-			problems = append(problems, fmt.Errorf("fanout device remove server %d: %w", serverID, err))
-		}
-	}
-	return errors.Join(problems...)
+// fanoutDeviceDiff 保留兼容入口：支持设备凭据的节点已由带单调代际的权威
+// SyncClients 覆盖全部用户/设备集合；旧 Agent 不接收设备字段。因此不再并排
+// 扇出不带代际的增量设备 add/remove_user（避免其重试在新快照后恢复失效凭据）。
+func (s *Server) fanoutDeviceDiff(context.Context, string, []store.Node, []int64, []int64) error {
+	return nil
 }
 
-// fanoutDeviceCredential 为单台设备在所有已授权节点上下发或移除凭据，并重算全部
-// 共享端点（端点路由/客户端为全量期望状态，设备变更会影响所有端点）。
+// fanoutDeviceCredential 为单台设备的增/撤销触发共享端点重算，并为当前用户可访问
+// 节点下发更高代际的权威 SyncClients 全量期望状态。支持设备凭据的节点不再收到
+// 无代际增量设备命令，撤销/新增身份只通过权威快照收敛（重试/乱序也不回退）。
 func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, device store.UserDevice, add bool) error {
 	if s.disp == nil {
 		return errors.New("dispatcher unavailable")
 	}
-	nodes, err := s.st.ListNodes(ctx)
-	if err != nil {
-		return fmt.Errorf("list nodes for device fanout: %w", err)
-	}
+	_ = device
+	_ = add
 	assigned, err := s.st.CatalogUserNodeIDs(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("list assigned nodes for user %d: %w", userID, err)
 	}
-	assignedSet := make(map[int64]bool, len(assigned))
-	for _, id := range assigned {
-		assignedSet[id] = true
-	}
-	servers, err := s.st.ListServers(ctx)
-	if err != nil {
-		return fmt.Errorf("list servers for device fanout: %w", err)
-	}
-	support := make(map[int64]bool, len(servers))
-	for i := range servers {
-		support[servers[i].ID] = servers[i].SupportsDeviceCredentials()
-	}
-	type serverFanout struct {
-		params  map[string]shared.UserNodeParams
-		clients map[string][]shared.ClientCredential
-	}
-	byServer := map[int64]*serverFanout{}
-	for _, n := range nodes {
-		if !assignedSet[n.ID] || !support[n.ServerID] {
-			continue
-		}
-		var vc shared.VirtualConfig
-		if err := json.Unmarshal(n.ConfigTemplate, &vc); err != nil || !shared.HasUserList(vc.Protocol) {
-			continue
-		}
-		entry := byServer[n.ServerID]
-		if entry == nil {
-			entry = &serverFanout{params: map[string]shared.UserNodeParams{}, clients: map[string][]shared.ClientCredential{}}
-			byServer[n.ServerID] = entry
-		}
-		tag := shared.NodeTag(n.ID)
-		entry.params[tag] = shared.UserNodeParams{Protocol: vc.Protocol, Flow: vc.Flow, Method: vc.Method}
-		if add {
-			entry.clients[tag] = []shared.ClientCredential{{
-				ID: store.NodeDeviceCredential(device, n.ID), Email: store.NodeDeviceStatIdentity(device, vc.Protocol),
-			}}
-		} else {
-			entry.clients[tag] = []shared.ClientCredential{{Email: store.NodeDeviceStatIdentity(device, vc.Protocol)}}
-		}
-	}
 	var problems []error
-	for serverID, entry := range byServer {
-		if add {
-			if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeAddUser, shared.AddUserPayload{
-				Nodes: entry.params, Clients: entry.clients,
-			}); err != nil {
-				problems = append(problems, fmt.Errorf("device add fanout server %d: %w", serverID, err))
-			}
-		} else {
-			if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeRemoveUser, shared.RemoveUserPayload{
-				Nodes: entry.params, Clients: entry.clients,
-			}); err != nil {
-				problems = append(problems, fmt.Errorf("device remove fanout server %d: %w", serverID, err))
-			}
-		}
-	}
 	if err := s.reconcileAllSharedEndpoints(ctx); err != nil {
 		problems = append(problems, err)
 	}

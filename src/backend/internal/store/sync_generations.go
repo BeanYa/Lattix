@@ -17,16 +17,25 @@ func (s *Store) NextSyncGeneration(ctx context.Context, serverID int64, scope st
 		return 0, err
 	}
 	defer tx.Rollback()
+	generation, err := nextSyncGenerationTx(ctx, tx, serverID, scope)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return generation, nil
+}
+
+// nextSyncGenerationTx 在调用方的写事务内原子自增代际，供事务快照与单独计数复用。
+func nextSyncGenerationTx(ctx context.Context, tx sqlTx, serverID int64, scope string) (int64, error) {
 	var generation int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO sync_generations(server_id, scope, generation)
+	err := tx.QueryRowContext(ctx, `INSERT INTO sync_generations(server_id, scope, generation)
 		VALUES (?, ?, 1)
 		ON CONFLICT(server_id, scope) DO UPDATE SET generation = sync_generations.generation + 1
 		RETURNING generation`, serverID, scope).Scan(&generation)
 	if err != nil {
 		return 0, fmt.Errorf("next sync generation: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
 	}
 	return generation, nil
 }

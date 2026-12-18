@@ -82,33 +82,28 @@ func (d *Dispatcher) SyncNodeCredentials(ctx context.Context, nodeIDs []int64) e
 		if err := json.Unmarshal(node.ConfigTemplate, &config); err != nil || !shared.HasUserList(config.Protocol) {
 			continue
 		}
-		users, err := d.st.CatalogNodeUserUUIDs(ctx, node.ID, now)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("list users for node %d: %w", node.ID, err))
+		// 代际与用户/设备集合必须在同一 SQLite 写事务内按「先代际后读取」取得：
+		// 并发撤销/停用/解除分配不会产生旧集合配更高代际，读取失败回滚且不发送空集合。
+		snapshot, snapErr := d.st.NodeCredentialSnapshot(ctx, node.ID, now)
+		if snapErr != nil {
+			problems = append(problems, fmt.Errorf("snapshot credentials for node %d: %w", node.ID, snapErr))
 			continue
 		}
-		clients, err := d.st.CatalogNodeDeviceClients(ctx, node.ID, now)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("list device clients for node %d: %w", node.ID, err))
-			continue
-		}
-		generation, err := d.st.NextSyncGeneration(ctx, node.ServerID, fmt.Sprintf("node:%d", node.ID))
-		if err != nil {
-			problems = append(problems, fmt.Errorf("sync generation for node %d: %w", node.ID, err))
-			continue
+		if d.testNodeSnapshotAfterRead != nil {
+			d.testNodeSnapshotAfterRead(node.ID)
 		}
 		tag := shared.NodeTag(node.ID)
 		payload := shared.AddUserPayload{
 			Nodes:          map[string]shared.UserNodeParams{tag: {Protocol: config.Protocol, Flow: config.Flow, Method: config.Method}},
-			Users:          map[string][]string{tag: users},
-			Clients:        map[string][]shared.ClientCredential{tag: clients},
+			Users:          map[string][]string{tag: snapshot.Users},
+			Clients:        map[string][]shared.ClientCredential{tag: snapshot.Clients},
 			SyncClients:    true,
-			SyncGeneration: generation,
+			SyncGeneration: snapshot.Generation,
 		}
-		if len(users) == 0 {
+		if len(snapshot.Users) == 0 {
 			delete(payload.Users, tag)
 		}
-		if len(clients) == 0 {
+		if len(snapshot.Clients) == 0 {
 			delete(payload.Clients, tag)
 		}
 		if _, err := d.enqueueCommand(ctx, node.ServerID, shared.TypeAddUser, payload); err != nil {

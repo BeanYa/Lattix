@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"log"
+	"strconv"
+	"strings"
 
 	"lattix/shared"
 )
@@ -135,4 +137,23 @@ func handleSyncChunk(sc *safeConn, env shared.Envelope, latency *latencyTracker,
 			Code: shared.CodeInternalError, Message: "unexpected sync stage state", Data: json.RawMessage(`{}`),
 		})
 	}
+}
+
+// nodesHaveAppliedSync 报告命令涉及的任一节点是否已应用权威 SyncClients 代际。
+// 一旦有权威快照，任何无代际/非 SyncClients 的增量用户或设备变更都可能是旧排队
+// 重试，必须拒绝以免重新加回已撤销/停用/解除分配身份。
+func nodesHaveAppliedSync(ctx *agentContext, nodes map[string]shared.UserNodeParams) bool {
+	for tag := range nodes {
+		if !strings.HasPrefix(tag, "node_") {
+			continue
+		}
+		id, err := strconv.ParseInt(strings.TrimPrefix(tag, "node_"), 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		if ctx.syncState().HasAppliedTarget(shared.SyncTarget{Kind: "node", ID: id}) {
+			return true
+		}
+	}
+	return false
 }
