@@ -29,6 +29,9 @@ import type {
 export interface ClusterLoadOverview extends TrafficStatsOverview {
   online_connections?: number | null
   online_connections_by_server?: Record<string, number> | null
+  online_devices?: number | null
+  online_devices_by_server?: Record<string, number> | null
+  online_has_sample?: boolean
 }
 
 export type ClusterLoadLevel = 'idle' | 'normal' | 'elevated' | 'overloaded'
@@ -75,10 +78,14 @@ export interface ClusterLoadNode {
   label: string
   online: boolean | null
   connectionState: ServerConnectionState | null
-  /** 在线连接数（节点内按 用户+IP 去重；无连接数据时按 0 展示，并以 hasConnectionData 区分）。 */
+  /** 在线 IP 数（节点内按 用户+IP 去重；无数据时按 0 展示，并以 hasConnectionData 区分）。 */
   connections: number
-  /** 节点在线连接数 / 全部节点连接数之和，0–1。 */
+  /** 节点在线 IP 数 / 全部节点 IP 数之和，0–1。 */
   connectionShare: number
+  /** 在线设备数（节点内按 用户+设备 去重；无数据时按 0 展示）。 */
+  devices: number
+  /** 节点在线设备数 / 全部节点设备数之和，0–1。 */
+  deviceShare: number
   /** 节点周期/本月流量（trafficBasis 决定口径），字节。 */
   trafficBytes: number
   /** 节点流量 / 集群节点流量合计，0–1。 */
@@ -110,10 +117,15 @@ export interface ClusterLoadView {
   nodes: ClusterLoadNode[]
   hotspots: ClusterLoadHotspot[]
   hasConnectionData: boolean
+  hasDeviceData: boolean
   trafficBasis: ClusterLoadBasis
   totals: {
     connections: number
     nodeConnections: number
+    devices: number
+    nodeDevices: number
+    meanDevices: number
+    peakDevices: number
     activeNodes: number
     nodesTotal: number
     meanConnections: number
@@ -286,6 +298,7 @@ interface NodeAccumulator {
   online: boolean | null
   connectionState: ServerConnectionState | null
   connections: number
+  devices: number
   trafficBytes: number
   rateBps: number | null
   quotaBytes: number | null
@@ -389,6 +402,16 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     overview.online_connections >= 0
   const hasConnectionData = connectionMapPresent || hasOverviewTotal
   const connectionsByServer = sanitizeConnectionsByServer(overview?.online_connections_by_server)
+  const deviceMapPresent =
+    Boolean(overview?.online_devices_by_server) &&
+    typeof overview?.online_devices_by_server === 'object' &&
+    !Array.isArray(overview?.online_devices_by_server)
+  const hasOverviewDeviceTotal =
+    typeof overview?.online_devices === 'number' &&
+    Number.isFinite(overview.online_devices) &&
+    overview.online_devices >= 0
+  const hasDeviceData = deviceMapPresent || hasOverviewDeviceTotal
+  const devicesByServer = sanitizeConnectionsByServer(overview?.online_devices_by_server)
 
   const cycleTotal = servers.reduce(
     (sum, server) => sum + finiteNonNegative(server.traffic_plan?.used_bytes),
@@ -408,6 +431,7 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
         online: null,
         connectionState: null,
         connections: connectionsByServer.get(serverId) ?? 0,
+        devices: devicesByServer.get(serverId) ?? 0,
         trafficBytes: 0,
         rateBps: null,
         quotaBytes: null,
@@ -459,9 +483,16 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
       node.connections = connections
     }
   }
+  for (const [serverId, devices] of devicesByServer) {
+    if (!nodes.has(serverId)) {
+      const node = ensureNode(serverId, `服务器 #${serverId}`)
+      node.devices = devices
+    }
+  }
 
   let trafficTotal = 0
   let nodeConnections = 0
+  let nodeDevices = 0
   let peakTrafficBytes = 0
   let peakTrafficNodeId: number | null = null
   let peakConnections = 0
@@ -469,6 +500,7 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
   for (const node of nodes.values()) {
     trafficTotal += node.trafficBytes
     nodeConnections += node.connections
+    nodeDevices += node.devices
     if (node.trafficBytes > peakTrafficBytes) {
       peakTrafficBytes = node.trafficBytes
       peakTrafficNodeId = node.serverId
@@ -480,6 +512,7 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
   }
   trafficTotal = finiteNonNegative(trafficTotal)
   nodeConnections = finiteNonNegative(nodeConnections)
+  nodeDevices = finiteNonNegative(nodeDevices)
 
   const nodeCount = nodes.size
   const peakTrafficShare = Math.max(
@@ -496,6 +529,7 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     .map((node) => {
       const trafficShare = safeRatio(node.trafficBytes, trafficTotal)
       const connectionShare = hasConnectionData ? safeRatio(node.connections, nodeConnections) : 0
+      const deviceShare = hasDeviceData ? safeRatio(node.devices, nodeDevices) : 0
       return {
         serverId: node.serverId,
         label: node.label,
@@ -503,6 +537,8 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
         connectionState: node.connectionState,
         connections: hasConnectionData ? node.connections : 0,
         connectionShare,
+        devices: hasDeviceData ? node.devices : 0,
+        deviceShare,
         trafficBytes: node.trafficBytes,
         trafficShare,
         rateBps: node.rateBps,
@@ -586,17 +622,17 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
   }
   const connectionSkewComponent: ClusterLoadComponent = {
     key: 'connectionSkew',
-    label: '连接倾斜度',
+    label: '在线 IP 倾斜度',
     available: connectionSkewAvailable,
     value: connectionSkewValue,
     dominant: false,
     detail: connectionSkewAvailable
-      ? `峰值节点 ${formatSharePercent(peakConnectionShare)} · 共 ${nodeConnections} 连接`
+      ? `峰值节点 ${formatSharePercent(peakConnectionShare)} · 节点内 IP 合计 ${nodeConnections}`
       : !hasConnectionData
-        ? '暂无在线连接数据'
+        ? '暂无在线 IP 数据'
         : nodeCount < 2
           ? '需至少 2 个节点'
-          : '当前无在线连接',
+          : '当前无在线 IP',
     tone: connectionSkewAvailable ? shareTone(peakConnectionShare) : 'muted',
   }
 
@@ -646,6 +682,12 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
       : nodeConnections
   const meanDenominator = activeNodes > 0 ? activeNodes : nodeCount
   const meanConnections = meanDenominator > 0 ? clusterConnections / meanDenominator : 0
+  const overviewDevices = overview?.online_devices
+  const clusterDevices =
+    hasOverviewDeviceTotal && typeof overviewDevices === 'number'
+      ? Math.round(overviewDevices)
+      : nodeDevices
+  const meanDevices = meanDenominator > 0 ? clusterDevices / meanDenominator : 0
 
   const peakConnectionNode =
     peakConnectionNodeId === null
@@ -669,6 +711,7 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     nodeCount > 0 ||
     trafficTotal > 0 ||
     clusterConnections > 0 ||
+    clusterDevices > 0 ||
     quotaTotalBytes > 0 ||
     bandwidth.peakBps > 0
 
@@ -681,10 +724,15 @@ export function buildClusterLoad(input: ClusterLoadInput): ClusterLoadView {
     nodes: viewNodes,
     hotspots,
     hasConnectionData,
+    hasDeviceData,
     trafficBasis,
     totals: {
       connections: clusterConnections,
       nodeConnections,
+      devices: clusterDevices,
+      nodeDevices,
+      meanDevices: Number.isFinite(meanDevices) ? meanDevices : 0,
+      peakDevices: viewNodes.reduce((max, node) => Math.max(max, node.devices), 0),
       activeNodes,
       nodesTotal,
       meanConnections: Number.isFinite(meanConnections) ? meanConnections : 0,

@@ -93,6 +93,8 @@ function buildHotspotView(): ClusterLoadView {
       },
       online_connections: 100,
       online_connections_by_server: { '1': 70, '2': 10, '3': 10, '4': 10 },
+      online_devices: 40,
+      online_devices_by_server: { '1': 28, '2': 4, '3': 4, '4': 4 },
     },
     servers: [
       makeServer(1, '东京-超长名称-主入口-用于测试省略号与完整提示', {
@@ -149,13 +151,16 @@ describe('ClusterLoadPanel', () => {
     expect(host.querySelector('.rt-cl-gauge-center strong')?.textContent).toBe('100%')
     expect(host.textContent).toContain('配额使用率')
     expect(host.textContent).toContain('流量倾斜度')
-    expect(host.textContent).toContain('连接倾斜度')
+    expect(host.textContent).toContain('在线 IP 倾斜度')
     expect(host.textContent).toContain('主导维度')
-    // 四项 KPI 均来自真实字段。
+    // KPI 明确标注 IP 与设备双读数：集群按用户+IP、用户+设备分别去重。
     expect(host.textContent).toContain('实时带宽')
-    expect(host.textContent).toContain('在线连接')
-    expect(host.textContent).toContain('单节点连接')
+    expect(host.textContent).toContain('在线 IP')
+    expect(host.textContent).toContain('在线设备')
+    expect(host.textContent).toContain('单节点 IP')
     expect(host.textContent).toContain('配额使用率')
+    expect(host.textContent).toContain('跨节点按 用户+IP 去重')
+    expect(host.textContent).toContain('跨节点按 用户+设备 去重')
     expect(host.textContent).toContain('100')
     expect(host.textContent).toContain('均 25 / 峰 70')
     // 热点提示与节点行标记。
@@ -167,7 +172,8 @@ describe('ClusterLoadPanel', () => {
     expect(rows).toHaveLength(4)
     expect(rows[0].getAttribute('data-hotspot')).toBe('both')
     expect(rows[0].getAttribute('aria-label')).toContain('热点节点')
-    expect(rows[0].getAttribute('aria-label')).toContain('在线连接 70')
+    expect(rows[0].getAttribute('aria-label')).toContain('在线 IP 70')
+    expect(rows[0].getAttribute('aria-label')).toContain('在线设备 28')
     expect(rows[0].getAttribute('aria-label')).toContain('周期流量 700 B')
     expect(rows[0].textContent).toContain('70.0%')
     assertNoBadNumbers(host)
@@ -185,6 +191,7 @@ describe('ClusterLoadPanel', () => {
     expect(tip?.textContent).toContain('东京-超长名称-主入口-用于测试省略号与完整提示')
     expect(tip?.textContent).toContain('在线')
     expect(tip?.textContent).toContain('70 · 70.0%')
+    expect(tip?.textContent).toContain('28 · 70.0%')
     expect(tip?.textContent).toContain('156 KB/s')
     expect(tip?.textContent).toContain('700 B · 70.0%')
     expect(tip?.textContent).toContain('70% · 1000 B')

@@ -1311,6 +1311,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/user/online-detail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * @description 读取用户在线明细（管理员权限）：设备及其脱敏 IP/节点/最后活跃时间、未识别来源、
+         *     数据新鲜度与覆盖范围。来源 IP 仅在后端脱敏后返回，不返回明文；列表接口不返回来源明细。
+         */
+        get: operations["userOnlineDetail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/device/create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 为用户新增命名设备，返回专属订阅地址（独立令牌）与设备公开信息；不下发无设备凭据能力的旧 Agent。 */
+        post: operations["userDeviceCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/device/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 修改设备显示名（不改身份/凭据/订阅令牌）。 */
+        post: operations["userDeviceRename"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/device/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 撤销设备：摘除节点与共享端点上的设备凭据、清空专属订阅快照并立即使设备链接失效。 */
+        post: operations["userDeviceRevoke"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/user/device/regenerate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 重新发布设备专属订阅快照（生成失败后的重试入口）。 */
+        post: operations["userDeviceRegenerate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/subscription/categories": {
         parameters: {
             query?: never;
@@ -3957,6 +4045,93 @@ export interface operations {
             default: components["responses"]["ProtocolErrorResponse"];
         };
     };
+    userOnlineDetail: {
+        parameters: {
+            query: {
+                user_id: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["RPCResponse"];
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
+    userDeviceCreate: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound token returned by `/api/auth/login` and `/api/auth/me`. */
+                "X-CSRF-Token": components["parameters"]["CSRFToken"];
+                /** @description Client-generated key scoped to the authenticated operator and RPC route. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: components["requestBodies"]["RPCBody"];
+        responses: {
+            200: components["responses"]["RPCResponse"];
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
+    userDeviceRename: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound token returned by `/api/auth/login` and `/api/auth/me`. */
+                "X-CSRF-Token": components["parameters"]["CSRFToken"];
+                /** @description Client-generated key scoped to the authenticated operator and RPC route. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: components["requestBodies"]["RPCBody"];
+        responses: {
+            200: components["responses"]["RPCResponse"];
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
+    userDeviceRevoke: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound token returned by `/api/auth/login` and `/api/auth/me`. */
+                "X-CSRF-Token": components["parameters"]["CSRFToken"];
+                /** @description Client-generated key scoped to the authenticated operator and RPC route. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: components["requestBodies"]["RPCBody"];
+        responses: {
+            200: components["responses"]["RPCResponse"];
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
+    userDeviceRegenerate: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound token returned by `/api/auth/login` and `/api/auth/me`. */
+                "X-CSRF-Token": components["parameters"]["CSRFToken"];
+                /** @description Client-generated key scoped to the authenticated operator and RPC route. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: components["requestBodies"]["RPCBody"];
+        responses: {
+            200: components["responses"]["RPCResponse"];
+            default: components["responses"]["ProtocolErrorResponse"];
+        };
+    };
     subscriptionCategoryList: {
         parameters: {
             query?: never;
@@ -4807,6 +4982,11 @@ export const rpcOperations = {
   userResetSubscriptionToken: { method: 'POST', path: '/api/user/reset-subscription-token' },
   userResetTraffic: { method: 'POST', path: '/api/user/reset-traffic' },
   userSubscriptionPreview: { method: 'GET', path: '/api/user/subscription-preview' },
+  userOnlineDetail: { method: 'GET', path: '/api/user/online-detail' },
+  userDeviceCreate: { method: 'POST', path: '/api/user/device/create' },
+  userDeviceRename: { method: 'POST', path: '/api/user/device/rename' },
+  userDeviceRevoke: { method: 'POST', path: '/api/user/device/revoke' },
+  userDeviceRegenerate: { method: 'POST', path: '/api/user/device/regenerate' },
   subscriptionCategoryList: { method: 'GET', path: '/api/subscription/categories' },
   subscriptionTemplateList: { method: 'GET', path: '/api/subscription/templates' },
   subscriptionTemplateSave: { method: 'POST', path: '/api/subscription/template/save' },

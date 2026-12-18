@@ -36,6 +36,7 @@ import { useAppDialog } from '@/lib/app-dialog'
 import { useOperationProgress } from '@/lib/operation-progress-context'
 import { humanizeBytes } from '@/lib/format'
 import { buildLinkOptions } from '@/lib/links'
+import { isUserOnline } from '@/lib/online'
 import { chainStatusStyle } from '@/lib/status'
 import { useTimezone } from '@/lib/timezone'
 import { useContentList } from '@/lib/use-content-state'
@@ -55,6 +56,7 @@ import { CreateUserDialog } from './users/CreateUserDialog'
 import { UserCard, type UserCardActions } from './users/UserCard'
 import { EXTERNAL_MODE_LABELS } from './users/external-mode'
 import { ReactivateUserDialog } from './users/ReactivateUserDialog'
+import { OnlineDetailDialog } from './users/OnlineDetailDialog'
 import { useCreateUserForm } from './users/use-create-user-form'
 import { useReactivateUser } from './users/use-reactivate-user'
 import { useUserSubSettings } from './users/use-user-sub-settings'
@@ -83,6 +85,7 @@ export default function Users() {
   const [toggling, setToggling] = useState<number | null>(null)
 
   const [contentTarget, setContentTarget] = useState<SubUser | null>(null)
+  const [onlineDetailTarget, setOnlineDetailTarget] = useState<SubUser | null>(null)
   const [qrText, setQrText] = useState('')
   const loadRequest = useRef(0)
 
@@ -158,7 +161,7 @@ export default function Users() {
     return linkOptions.filter((link) => effectiveIds.includes(link.chainId))
   }, [contentTarget, linkOptions])
 
-  const onlineUsers = users.filter((user) => user.online_connections > 0).length
+  const onlineUsers = users.filter((user) => isUserOnline(user)).length
   const trialUsers = users.filter((user) => user.is_trial).length
   const issueUsers = users.filter(
     (user) =>
@@ -176,7 +179,7 @@ export default function Users() {
         user.expired ||
         user.quota_exhausted ||
         user.subscription_snapshot.status !== 'ready'
-      if (userFilter === 'online' && user.online_connections <= 0) return false
+      if (userFilter === 'online' && !isUserOnline(user)) return false
       if (userFilter === 'trial' && !user.is_trial) return false
       if (userFilter === 'issue' && !hasIssue) return false
       return `${user.name} ${user.sub_url}`.toLowerCase().includes(q)
@@ -353,6 +356,7 @@ export default function Users() {
   }
 
   const cardActions: UserCardActions = {
+    onOpenOnlineDetail: setOnlineDetailTarget,
     onOpenContent: setContentTarget,
     onRegenerate: (user) => void onRegenerate(user),
     onReactivate: reactivate.open,
@@ -428,7 +432,7 @@ export default function Users() {
             <span className="cg-users-tab">USERS</span>
             <span className="cg-users-board-title">用户读数</span>
             <span className="cg-users-board-meta">
-              {loading ? '同步中…' : `${users.length} 用户 · 在线 ${onlineUsers}`}
+              {loading ? '同步中…' : `${users.length} 用户 · 在线用户 ${onlineUsers}`}
             </span>
           </header>
           {!loading && users.length > 0 ? (
@@ -508,6 +512,12 @@ export default function Users() {
         controller={createForm}
         ruleCategories={ruleCategories}
         templates={templates}
+      />
+      <OnlineDetailDialog
+        open={onlineDetailTarget !== null}
+        user={onlineDetailTarget}
+        onClose={() => setOnlineDetailTarget(null)}
+        onShowQr={setQrText}
       />
       <QRDialog text={qrText} open={qrText !== ''} onClose={() => setQrText('')} />
 

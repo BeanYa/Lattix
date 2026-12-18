@@ -197,8 +197,8 @@ export default function AgentsStatsTab() {
 
   // 集群连接负载与图形化 Top 服务器：全部基于同一轮 overview/servers/points 数据派生，
   // 仅在前端计算，不触发额外请求（servers 已并入 useTrafficStats 的 60s 轮询）。
-  // 后端 overview 在基础契约外附加了 online_connections / online_connections_by_server
-  // 只读字段，这里以扩展类型读取（字段可缺省，旧后端仍可正常渲染）。
+  // 后端 overview 在基础契约外附加了 online_connections / online_connections_by_server 与
+  // online_devices / online_devices_by_server 只读字段（字段可缺省，旧后端仍可正常渲染）。
   const loadOverview: ClusterLoadOverview | null = overview
   const clusterLoad = useMemo(
     () => buildClusterLoad({ overview: loadOverview, points, granularity, servers }),
@@ -210,6 +210,7 @@ export default function AgentsStatsTab() {
         loadOverview?.top_servers,
         servers,
         loadOverview?.online_connections_by_server,
+        loadOverview?.online_devices_by_server,
       ),
     [loadOverview, servers],
   )

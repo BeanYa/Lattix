@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
+import { isUserOnline } from './online'
 
 import { api, errorMessage } from '@/lib/api'
 import { reconcileArray } from '@/lib/equality'
@@ -437,7 +438,7 @@ export function useBoardQueue(options?: BoardQueueOptions): {
     const userList = users ?? []
     let usersOnline = 0
     for (const u of userList) {
-      if (u.online_connections > 0) usersOnline += 1
+      if (isUserOnline(u)) usersOnline += 1
     }
     return {
       serversTotal: servers.length,

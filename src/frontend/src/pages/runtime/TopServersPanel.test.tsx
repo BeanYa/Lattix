@@ -82,6 +82,7 @@ function buildView(): TopServersView {
       makeServer(3, 'alias-ignored', { state: 'updating' }),
     ],
     { '1': 42, '2': 8 },
+    { '1': 17, '2': 3 },
   )
 }
 
@@ -120,7 +121,8 @@ describe('TopServersPanel', () => {
     const name = rows[0].querySelector('.rt-ts-name')
     expect(name?.getAttribute('title')).toBe(LONG_NAME)
     expect(rows[0].getAttribute('aria-label')).toContain(LONG_NAME)
-    expect(rows[0].getAttribute('aria-label')).toContain('在线连接 42')
+    expect(rows[0].getAttribute('aria-label')).toContain('在线 IP 42')
+    expect(rows[0].getAttribute('aria-label')).toContain('在线设备 17')
 
     // 环图：Top 5 单独成段 + 其余 2 台汇总段。
     expect(host.querySelectorAll('circle.rt-ts-donut-seg')).toHaveLength(6)
@@ -148,7 +150,8 @@ describe('TopServersPanel', () => {
     expect(tip?.textContent).toContain('↓ 6.8 KB')
     expect(tip?.textContent).toContain('9.8 KB')
     expect(tip?.textContent).toContain('46.1%')
-    expect(tip?.textContent).toContain('42 个')
+    expect(tip?.textContent).toContain('42 个（节点内去重）')
+    expect(tip?.textContent).toContain('17 台（节点内去重）')
     expect(tip?.textContent).toContain('在线')
     expect(tip?.textContent).toContain('156 KB/s')
 
@@ -169,7 +172,7 @@ describe('TopServersPanel', () => {
     const tip = document.body.querySelector('[role="tooltip"]')
     expect(tip?.textContent).toContain('新加坡-中转')
     expect(tip?.textContent).toContain('离线')
-    expect(tip?.textContent).toContain('8 个')
+    expect(tip?.textContent).toContain('8 个（节点内去重）')
     await act(async () => {
       rows[1].blur()
     })
@@ -187,6 +190,7 @@ describe('TopServersPanel', () => {
       down: 7000,
       total: 10000,
       connections: 42,
+      devices: 17,
     })
   })
 

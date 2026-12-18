@@ -35,7 +35,10 @@ export interface TopServerRow {
   barRatio: number
   /** 环形图色槽 0–4（Top 5），其余为 -1。 */
   colorSlot: number
+  /** 单节点在线 IP（节点内按 用户+IP 去重）；无数据为 null。 */
   connections: number | null
+  /** 单节点在线设备（节点内按 用户+设备 去重）；无数据为 null。 */
+  devices: number | null
   online: boolean | null
   connectionState: ServerConnectionState | null
   rateBps: number | null
@@ -90,6 +93,7 @@ export function buildTopServersView(
   items: TrafficStatTopItem[] | null | undefined,
   servers: Server[] | null | undefined,
   connectionsByServer?: Map<number, number> | Record<string, number> | null,
+  devicesByServer?: Map<number, number> | Record<string, number> | null,
 ): TopServersView {
   const empty: TopServersView = {
     rows: [],
@@ -117,6 +121,8 @@ export function buildTopServersView(
   }
   const connections = toConnectionsMap(connectionsByServer)
   const hasConnectionData = connections !== null
+  const devices = toConnectionsMap(devicesByServer)
+  const hasDeviceData = devices !== null
 
   const sanitized = (Array.isArray(items) ? items : [])
     .map((item, index) => {
@@ -152,6 +158,7 @@ export function buildTopServersView(
   const maxTotal = sanitized.reduce((max, item) => Math.max(max, item.total), 0)
   const rows: TopServerRow[] = sanitized.map((item, index) => {
     const connectionValue = connections?.get(item.serverId) ?? 0
+    const deviceValue = devices?.get(item.serverId) ?? 0
     return {
       serverId: item.serverId,
       rank: index + 1,
@@ -165,6 +172,7 @@ export function buildTopServersView(
       barRatio: safeRatio(item.total, maxTotal),
       colorSlot: index < TOP_SERVER_SLICE_LIMIT ? index : -1,
       connections: hasConnectionData ? connectionValue : null,
+      devices: hasDeviceData ? deviceValue : null,
       online: item.server ? isServerOnline(item.server) : null,
       connectionState: item.server?.connection_state ?? null,
       rateBps: rowRateBps(item.server),

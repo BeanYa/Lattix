@@ -71,6 +71,8 @@ import type {
   ExchangeRateSettings,
   SubUser,
   UpdateSettingsRequest,
+  UserDeviceDetail,
+  UserOnlineDetail,
   XrayNode,
 } from './types'
 
@@ -421,6 +423,18 @@ export const api = {
       '/api/user/reset-subscription-token',
       { user_id: userId },
     ),
+  userOnlineDetail: (userId: number, options?: RequestOptions) =>
+    requester.get<UserOnlineDetail>('/api/user/online-detail', { user_id: userId }, options),
+  createUserDevice: (userId: number, name: string) =>
+    requester.post<UserDeviceDetail>('/api/user/device/create', { user_id: userId, name }),
+  renameUserDevice: (deviceId: number, name: string) =>
+    requester.post<UserDeviceDetail>('/api/user/device/rename', { device_id: deviceId, name }),
+  revokeUserDevice: (deviceId: number) =>
+    requester.post<{ device_id: number; revoked: boolean }>('/api/user/device/revoke', {
+      device_id: deviceId,
+    }),
+  regenerateUserDevice: (deviceId: number) =>
+    requester.post<UserDeviceDetail>('/api/user/device/regenerate', { device_id: deviceId }),
   userSubscriptionPreview: (
     userId: number,
     format: SubscriptionPreviewFormat,
