@@ -24,21 +24,32 @@ type OnlineDeviceIdentity struct {
 	Revoked  bool
 }
 
+// onlineSourceState 是单个来源（设备公开 ID 或空串=旧订阅未识别来源）在一台服务器
+// 快照内的状态。IPs 仅保存可见客户端 IP（中继源地址已剔除）；RelayOnly 表示确有
+// 有效连接但原始来源地址全部是可信中继：此时保留在线证据（设备仍算在线）但不把
+// 中继地址当作客户端 IP。
+type onlineSourceState struct {
+	IPs       map[string]int64 // 归一化可见客户端 IP → Xray LastSeen（Unix 秒，0=未上报）
+	RelayOnly bool             // 有原始在线来源但全部被可信中继过滤
+	LastSeen  int64            // 该来源原始在线条目的最大 LastSeen（含中继地址）
+}
+
 // OnlineUsersTracker 聚合各服务器上报的在线用户快照（telemetry 帧全量覆盖）。
 //
-// 数据按 服务器 → 用户 → 来源（设备公开 ID；空串=未识别来源）→ 归一化 IP →
-// Xray LastSeen（Unix 秒，0=旧 Agent 未上报）分层存储。这样既能跨服务器按
-// 用户+IP、用户+设备分别去重，又能保留单机内去重口径与设备/IP 对应关系。
+// 数据按 服务器 → 用户 → 来源（设备公开 ID；空串=未识别来源）→ 来源状态
+// （可见 IP 集 + 中继-only 证据 + LastSeen）分层存储。这样既能跨服务器按
+// 用户+IP、用户+设备分别去重，又能保留单机内去重口径、设备/IP 对应关系与
+// 仅中继可见时的独立设备在线证据。
 type OnlineUsersTracker struct {
 	mu             sync.Mutex
-	servers        map[int64]map[string]map[string]map[string]int64 // serverID → userUUID → source → ip → lastSeen
-	updatedAt      map[int64]time.Time                              // 最近一次快照时间（空快照也保留，用于区分“真实 0”与“无样本”）
-	lastSnapshots  map[int64]time.Time                              // 最近一次快照时间（过期后保留供新鲜度说明）
-	resolve        IdentityResolver                                 // 将 access:<assignment_id> 身份换算为用户 UUID（nil = 不换算）
-	resolveBatch   func([]int64) map[int64]string                   // 批量解析 access 分配（nil = 退回逐个 resolve）
-	resolveDevices func([]string) map[string]OnlineDeviceIdentity   // 批量解析设备公开 ID 归属；nil = 丢弃设备身份
-	isRelay        func(ip string) bool                             // 兼容旧测试的全局中继过滤（nil = 不过滤）
-	isRelayServer  func(serverID int64, ip string) bool             // 按可信拓扑的逐服务器中继过滤
+	servers        map[int64]map[string]map[string]*onlineSourceState // serverID → userUUID → source → state
+	updatedAt      map[int64]time.Time                                // 最近一次快照时间（空快照也保留，用于区分“真实 0”与“无样本”）
+	lastSnapshots  map[int64]time.Time                                // 最近一次快照时间（过期后保留供新鲜度说明）
+	resolve        IdentityResolver                                   // 将 access:<assignment_id> 身份换算为用户 UUID（nil = 不换算）
+	resolveBatch   func([]int64) map[int64]string                     // 批量解析 access 分配（nil = 退回逐个 resolve）
+	resolveDevices func([]string) map[string]OnlineDeviceIdentity     // 批量解析设备公开 ID 归属；nil = 丢弃设备身份
+	isRelay        func(ip string) bool                               // 兼容旧测试的全局中继过滤（nil = 不过滤）
+	isRelayServer  func(serverID int64, ip string) bool               // 按可信拓扑的逐服务器中继过滤
 }
 
 // FreshnessWindow 是服务器快照的新鲜度窗口：窗口内无更新的服务器记录不计入。
@@ -53,7 +64,7 @@ func (t *OnlineUsersTracker) ApplySnapshot(serverID int64, users []shared.Online
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.servers == nil {
-		t.servers = make(map[int64]map[string]map[string]map[string]int64)
+		t.servers = make(map[int64]map[string]map[string]*onlineSourceState)
 		t.updatedAt = make(map[int64]time.Time)
 	}
 	if t.lastSnapshots == nil {
@@ -67,7 +78,7 @@ func (t *OnlineUsersTracker) ApplySnapshot(serverID int64, users []shared.Online
 	}
 	// 锁内只做纯内存 map 替换；身份解析（含数据库批量查询）与 IP 归一化均在锁外完成。
 	if len(byUser) == 0 {
-		byUser = map[string]map[string]map[string]int64{}
+		byUser = map[string]map[string]*onlineSourceState{}
 	}
 	t.servers[serverID] = byUser
 	t.updatedAt[serverID] = now
@@ -75,7 +86,7 @@ func (t *OnlineUsersTracker) ApplySnapshot(serverID int64, users []shared.Online
 }
 
 // buildSnapshotUsers 在锁外完成身份解析、IP 归一化与中继过滤，避免持锁访问数据库。
-func (t *OnlineUsersTracker) buildSnapshotUsers(serverID int64, users []shared.OnlineUserStat) map[string]map[string]map[string]int64 {
+func (t *OnlineUsersTracker) buildSnapshotUsers(serverID int64, users []shared.OnlineUserStat) map[string]map[string]*onlineSourceState {
 	if len(users) == 0 {
 		return nil
 	}
@@ -117,7 +128,7 @@ func (t *OnlineUsersTracker) buildSnapshotUsers(serverID int64, users []shared.O
 			deviceMap = t.resolveDevices(publicIDs)
 		}
 	}
-	byUser := make(map[string]map[string]map[string]int64, len(users))
+	byUser := make(map[string]map[string]*onlineSourceState, len(users))
 	for _, u := range users {
 		key := u.User
 		source := ""
@@ -175,20 +186,34 @@ func (t *OnlineUsersTracker) buildSnapshotUsers(serverID int64, users []shared.O
 				normalizedLastSeen[norm] = lastSeen
 			}
 		}
-		ips := make(map[string]int64, len(u.IPs))
-		for _, ip := range u.IPs {
-			ip = shared.NormalizeIP(ip)
-			if ip == "" {
-				continue
+		// 空 IP 列表不构成在线证据（避免仅拉订阅/空快照/心跳被误算在线）。
+		rawIPs := make(map[string]struct{}, len(u.IPs))
+		for _, rawIP := range u.IPs {
+			if norm := shared.NormalizeIP(rawIP); norm != "" {
+				rawIPs[norm] = struct{}{}
 			}
+		}
+		if len(rawIPs) == 0 {
+			continue
+		}
+		maxRawLastSeen := int64(0)
+		for ip := range rawIPs {
+			if seen := normalizedLastSeen[ip]; seen > maxRawLastSeen {
+				maxRawLastSeen = seen
+			}
+		}
+		ips := make(map[string]int64, len(rawIPs))
+		for ip := range rawIPs {
 			// 直连多跳链路：客户端握手经 dokodemo 透传直达出口业务 inbound，出口侧
 			// xray 记录的源地址是上一跳服务器的公网地址（中继 IP）而非客户端地址。
 			// 优先按可信拓扑逐服务器过滤，避免按所有面板地址过滤误伤同网用户。
+			relayed := false
 			if t.isRelayServer != nil {
-				if t.isRelayServer(serverID, ip) {
-					continue
-				}
-			} else if t.isRelay != nil && t.isRelay(ip) {
+				relayed = t.isRelayServer(serverID, ip)
+			} else if t.isRelay != nil {
+				relayed = t.isRelay(ip)
+			}
+			if relayed {
 				continue
 			}
 			seen := normalizedLastSeen[ip]
@@ -196,25 +221,37 @@ func (t *OnlineUsersTracker) buildSnapshotUsers(serverID int64, users []shared.O
 				ips[ip] = seen
 			}
 		}
-		if len(ips) == 0 {
+		// 设备身份独立于 IP：真实连接但唯一来源是可信中继时，保留在线设备证据
+		// （RelayOnly），不把中继地址当客户端 IP；旧订阅来源没有独立设备身份，
+		// 全部地址被过滤后不产生未识别在线来源。
+		relayOnly := len(ips) == 0
+		if relayOnly && source == "" {
 			continue
 		}
 		// 同一用户在同一帧可能有多个身份（access:/group:/device: 或旧 UUID）：
 		// 按来源合并 IP 集合并集，绝不互相覆盖（修复旧版少计并可能跳动的缺陷）。
 		userSources := byUser[key]
 		if userSources == nil {
-			userSources = make(map[string]map[string]int64)
+			userSources = make(map[string]*onlineSourceState)
 			byUser[key] = userSources
 		}
-		sourceIPs := userSources[source]
-		if sourceIPs == nil {
-			sourceIPs = make(map[string]int64)
-			userSources[source] = sourceIPs
+		state := userSources[source]
+		if state == nil {
+			state = &onlineSourceState{IPs: make(map[string]int64)}
+			userSources[source] = state
 		}
 		for ip, lastSeen := range ips {
-			if prev, ok := sourceIPs[ip]; !ok || lastSeen > prev {
-				sourceIPs[ip] = lastSeen
+			if prev, ok := state.IPs[ip]; !ok || lastSeen > prev {
+				state.IPs[ip] = lastSeen
 			}
+		}
+		if maxRawLastSeen > state.LastSeen {
+			state.LastSeen = maxRawLastSeen
+		}
+		if len(ips) > 0 {
+			state.RelayOnly = false
+		} else if len(state.IPs) == 0 {
+			state.RelayOnly = true
 		}
 	}
 	return byUser
@@ -275,46 +312,12 @@ func onlineDeviceBatchResolver(st *store.Store) func([]string) map[string]Online
 	}
 }
 
-// serverRelayFilter 构造"面板自身服务器地址"过滤器（旧版全局集合，保留供兼容测试）：
-// 集合 = 每台服务器的地址列表 ∪ 默认地址 ∪ 学习地址 ∪ agent 上报 NIC 地址 ∪ 回环地址，
-// 全部经 shared.NormalizeIP 归一化后比较（xray 上报的 IPv6 带方括号）。
-func serverRelayFilter(st *store.Store) func(string) bool {
-	var mu sync.Mutex
-	nextRefresh := time.Time{}
-	set := map[string]struct{}{}
-	return func(ip string) bool {
-		ip = shared.NormalizeIP(ip)
-		mu.Lock()
-		defer mu.Unlock()
-		if time.Now().After(nextRefresh) {
-			next := map[string]struct{}{"127.0.0.1": {}, "::1": {}}
-			if servers, err := st.ListServers(context.Background()); err == nil {
-				for i := range servers {
-					for addr := range store.ServerAddressSet(&servers[i]) {
-						if n := shared.NormalizeIP(addr); n != "" {
-							next[n] = struct{}{}
-						}
-					}
-					for _, addr := range store.ParseServerAddresses(servers[i].NICAddresses) {
-						if n := shared.NormalizeIP(addr); n != "" {
-							next[n] = struct{}{}
-						}
-					}
-				}
-				set = next
-			}
-			nextRefresh = time.Now().Add(time.Minute)
-		}
-		_, ok := set[ip]
-		return ok
-	}
-}
-
 // relayHostResolver 解析域名型服务器地址（可信拓扑中的已知地址）；测试可替换。
-var relayHostResolver = func(host string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+// 使用调用方 ctx 控制总体时间界限，避免刷新卡死遥测。
+var relayHostResolver = func(ctx context.Context, host string) []string {
+	lookupCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
 	if err != nil {
 		return nil
 	}
@@ -327,54 +330,131 @@ var relayHostResolver = func(host string) []string {
 	return out
 }
 
+const (
+	relayRefreshIntervalDefault = time.Minute
+	relayRefreshTimeoutDefault  = 2 * time.Second
+	relayFailureBackoffBase     = 5 * time.Second
+	relayFailureBackoffMax      = time.Minute
+)
+
+// 可在测试中覆盖的时钟与构建函数（生产默认即真实实现）。
+var (
+	relayNow               = time.Now
+	buildServerRelaySetsFn = buildServerRelaySets
+)
+
+// relayFilterState 持有逐服务器中继地址集合的不可变快照。状态互斥锁只保护读写
+// 缓存指针，绝不跨越慢 DNS/数据库查询持有；refreshMu 串行化刷新（其他读取方在
+// 刷新期间直接使用旧缓存，不阻塞遥测）。
+type relayFilterState struct {
+	st *store.Store
+
+	mu          sync.RWMutex
+	sets        map[int64]map[string]struct{}
+	loaded      bool
+	nextRefresh time.Time
+	failures    int
+
+	refreshMu sync.Mutex
+}
+
+func newRelayFilterState(st *store.Store) *relayFilterState {
+	return &relayFilterState{st: st}
+}
+
+func (f *relayFilterState) needsRefresh(now time.Time) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return !f.loaded || !now.Before(f.nextRefresh)
+}
+
+func (f *relayFilterState) refresh(now time.Time) {
+	// refreshMu 在调用方 TryLock 成功后才进入；不在状态锁内执行任何慢操作。
+	ctx, cancel := context.WithTimeout(context.Background(), relayRefreshTimeoutDefault)
+	defer cancel()
+	next, ok := buildServerRelaySetsFn(ctx, f.st)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ok {
+		f.sets = next
+		f.loaded = true
+		f.failures = 0
+		f.nextRefresh = now.Add(relayRefreshIntervalDefault)
+		return
+	}
+	// 失败退避：保留上次可用集合（首次失败则仅回环），避免每个 IP 都重试慢查询。
+	f.failures++
+	backoff := relayFailureBackoffBase * time.Duration(1<<min(f.failures-1, 4))
+	if backoff > relayFailureBackoffMax {
+		backoff = relayFailureBackoffMax
+	}
+	f.nextRefresh = now.Add(backoff)
+}
+
+func (f *relayFilterState) maybeRefresh() {
+	now := relayNow()
+	if !f.needsRefresh(now) {
+		return
+	}
+	if !f.refreshMu.TryLock() {
+		return // 已有刷新在途：直接用现有缓存，绝不阻塞遥测
+	}
+	defer f.refreshMu.Unlock()
+	if !f.needsRefresh(now) {
+		return
+	}
+	f.refresh(now)
+}
+
+func (f *relayFilterState) contains(serverID int64, ip string) bool {
+	f.mu.RLock()
+	set := f.sets[serverID]
+	f.mu.RUnlock()
+	if set == nil {
+		return false
+	}
+	_, ok := set[ip]
+	return ok
+}
+
 // serverRelayFilterForServer 构造按可信拓扑的逐服务器中继过滤器：
 //   - 只有链路上游服务器的已知地址才会在该下游服务器上被过滤（避免把所有面板
 //     服务器地址全局过滤而误伤与某服务器同网段的真实客户端）；
 //   - 上游地址集合取服务器地址列表/默认地址/学习地址/上报 NIC 地址，并解析域名
-//     型地址（已知出口，不做网段猜测）；
-//   - 拓扑来自已发布链修订：hop[i] 会从 hop[i-1] 收到转发连接，故 hop[i-1] 的
-//     地址对 hop[i] 是中继；
-//   - ListServers/ListChains 失败时沿用旧集合（首次失败则仅过滤回环），不缓存空集
-//     覆盖既有过滤结果。
+//     型地址（已知出口，不做网段猜测）；域名解析并行且受总体 ctx 超时约束；
+//   - 拓扑来自已发布链修订的 hop[i-1] → hop[i] 关系（一次查询读取全部已发布快照）；
+//   - 刷新不持状态锁做慢查询、单飞串行，失败按指数退避并沿用上次可用缓存，
+//     首次失败仅过滤回环（不缓存空集覆盖既有过滤结果）；并发读取方永不等待慢刷新。
 func serverRelayFilterForServer(st *store.Store) func(int64, string) bool {
-	var mu sync.Mutex
-	nextRefresh := time.Time{}
-	loaded := false
-	sets := map[int64]map[string]struct{}{}
+	state := newRelayFilterState(st)
 	return func(serverID int64, ip string) bool {
 		ip = shared.NormalizeIP(ip)
-		mu.Lock()
-		defer mu.Unlock()
-		if !loaded || time.Now().After(nextRefresh) {
-			next, ok := buildServerRelaySets(st)
-			if ok {
-				sets = next
-				loaded = true
-			}
-			nextRefresh = time.Now().Add(time.Minute)
+		if _, loopback := loopbackRelayIPs[ip]; loopback {
+			return true
 		}
-		set := sets[serverID]
-		if set == nil {
-			_, ok := loopbackRelayIPs[ip]
-			return ok
-		}
-		_, ok := set[ip]
-		return ok
+		state.maybeRefresh()
+		return state.contains(serverID, ip)
 	}
 }
 
 var loopbackRelayIPs = map[string]struct{}{"127.0.0.1": {}, "::1": {}}
 
 // buildServerRelaySets 从服务器地址与已发布链修订构建逐服务器中继地址集合。
-func buildServerRelaySets(st *store.Store) (map[int64]map[string]struct{}, bool) {
-	ctx := context.Background()
+// 全过程受 ctx 总体超时约束；数据库只做两次查询（服务器列表 + 已发布链边），
+// 域名解析并行执行，不做按链 N+1 查询。
+func buildServerRelaySets(ctx context.Context, st *store.Store) (map[int64]map[string]struct{}, bool) {
 	servers, err := st.ListServers(ctx)
 	if err != nil {
 		return nil, false
 	}
+	edges, err := st.PublishedChainServerEdges(ctx)
+	if err != nil {
+		return nil, false
+	}
 	serverAddrs := make(map[int64]map[string]struct{}, len(servers))
+	pendingHosts := map[string]struct{}{}
+	rawByServer := make(map[int64]map[string]struct{}, len(servers))
 	for i := range servers {
-		addrs := map[string]struct{}{"127.0.0.1": {}, "::1": {}}
 		raw := map[string]struct{}{}
 		for addr := range store.ServerAddressSet(&servers[i]) {
 			if n := shared.NormalizeIP(addr); n != "" {
@@ -386,49 +466,61 @@ func buildServerRelaySets(st *store.Store) (map[int64]map[string]struct{}, bool)
 				raw[n] = struct{}{}
 			}
 		}
+		rawByServer[servers[i].ID] = raw
+		for addr := range raw {
+			if net.ParseIP(addr) == nil {
+				pendingHosts[addr] = struct{}{}
+			}
+		}
+	}
+	resolved := map[string][]string{}
+	if len(pendingHosts) > 0 {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for host := range pendingHosts {
+			host := host
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ips := relayHostResolver(ctx, host)
+				if len(ips) == 0 {
+					return
+				}
+				mu.Lock()
+				resolved[host] = ips
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+	}
+	for id, raw := range rawByServer {
+		addrs := map[string]struct{}{"127.0.0.1": {}, "::1": {}}
 		for addr := range raw {
 			addrs[addr] = struct{}{}
-			if net.ParseIP(addr) == nil {
-				for _, resolved := range relayHostResolver(addr) {
-					if n := shared.NormalizeIP(resolved); n != "" {
-						addrs[n] = struct{}{}
-					}
+			for _, ip := range resolved[addr] {
+				if n := shared.NormalizeIP(ip); n != "" {
+					addrs[n] = struct{}{}
 				}
 			}
 		}
-		serverAddrs[servers[i].ID] = addrs
-	}
-	// 读取已发布链修订构建“上游 → 下游”中继关系；读取失败视为冲突，保留旧集合。
-	chains, err := st.ListChains(ctx)
-	if err != nil {
-		return nil, false
+		serverAddrs[id] = addrs
 	}
 	sets := make(map[int64]map[string]struct{}, len(servers))
 	for id := range serverAddrs {
 		sets[id] = map[string]struct{}{"127.0.0.1": {}, "::1": {}}
 	}
-	for _, chain := range chains {
-		if chain.PublishedRevisionID == 0 {
+	for _, edge := range edges {
+		upstreamID, downstreamID := edge.UpstreamServerID, edge.DownstreamServerID
+		if upstreamID <= 0 || downstreamID <= 0 || upstreamID == downstreamID {
 			continue
 		}
-		revision, err := st.PublishedChainRevision(ctx, chain.ID)
-		if err != nil || len(revision.Snapshot.Hops) < 2 {
-			continue
+		set := sets[downstreamID]
+		if set == nil {
+			set = map[string]struct{}{"127.0.0.1": {}, "::1": {}}
+			sets[downstreamID] = set
 		}
-		for i := 1; i < len(revision.Snapshot.Hops); i++ {
-			upstreamID := revision.Snapshot.Hops[i-1].ServerID
-			downstreamID := revision.Snapshot.Hops[i].ServerID
-			if upstreamID <= 0 || downstreamID <= 0 || upstreamID == downstreamID {
-				continue
-			}
-			set := sets[downstreamID]
-			if set == nil {
-				set = map[string]struct{}{"127.0.0.1": {}, "::1": {}}
-				sets[downstreamID] = set
-			}
-			for addr := range serverAddrs[upstreamID] {
-				set[addr] = struct{}{}
-			}
+		for addr := range serverAddrs[upstreamID] {
+			set[addr] = struct{}{}
 		}
 	}
 	return sets, true
@@ -472,29 +564,34 @@ func (t *OnlineUsersTracker) ConnectionSummary(now time.Time) OnlineConnectionSu
 		serverIPs := 0
 		serverDevices := 0
 		for userUUID, sources := range byUser {
-			ipSet := seenIPs[userUUID]
-			if ipSet == nil {
-				ipSet = map[string]struct{}{}
-				seenIPs[userUUID] = ipSet
+			// 节点内按 用户+IP 做并集，不把同一用户多个来源的 IP 直接相加。
+			serverIPSet := make(map[string]struct{})
+			serverDevSet := make(map[string]struct{})
+			globalIPs := seenIPs[userUUID]
+			if globalIPs == nil {
+				globalIPs = make(map[string]struct{})
+				seenIPs[userUUID] = globalIPs
 			}
-			devSet := seenDevices[userUUID]
-			if devSet == nil {
-				devSet = map[string]struct{}{}
-				seenDevices[userUUID] = devSet
+			globalDevices := seenDevices[userUUID]
+			if globalDevices == nil {
+				globalDevices = make(map[string]struct{})
+				seenDevices[userUUID] = globalDevices
 			}
-			for source, ips := range sources {
-				if len(ips) == 0 {
+			for source, state := range sources {
+				if state == nil || (len(state.IPs) == 0 && !state.RelayOnly) {
 					continue
 				}
-				serverIPs += len(ips)
-				for ip := range ips {
-					ipSet[ip] = struct{}{}
+				for ip := range state.IPs {
+					serverIPSet[ip] = struct{}{}
+					globalIPs[ip] = struct{}{}
 				}
 				if source != "" {
-					serverDevices++
-					devSet[source] = struct{}{}
+					serverDevSet[source] = struct{}{}
+					globalDevices[source] = struct{}{}
 				}
 			}
+			serverIPs += len(serverIPSet)
+			serverDevices += len(serverDevSet)
 		}
 		if serverIPs > 0 {
 			summary.ByServer[serverID] = serverIPs
@@ -575,8 +672,11 @@ func (t *OnlineUsersTracker) StatsByUsers(userUUIDs []string, now time.Time) map
 				unidentified = map[string]struct{}{}
 				unidentifiedSets[userUUID] = unidentified
 			}
-			for source, sourceIPs := range sources {
-				for ip := range sourceIPs {
+			for source, state := range sources {
+				if state == nil || (len(state.IPs) == 0 && !state.RelayOnly) {
+					continue
+				}
+				for ip := range state.IPs {
 					ips[ip] = struct{}{}
 					if source == "" {
 						unidentified[ip] = struct{}{}
@@ -611,8 +711,10 @@ type OnlineIPObservation struct {
 // OnlineSourceObservations 是一个来源（设备或未识别）的观测聚合。
 type OnlineSourceObservations struct {
 	IPs            []OnlineIPObservation
-	LastSeen       int64
-	LastReportedAt time.Time
+	Servers        []int64   // 看到该来源的服务器（含仅中继可见的服务器）
+	RelayOnly      bool      // 有在线证据但原始来源全部是可信中继（可见客户端 IP 为空）
+	LastSeen       int64     // Xray LastSeen（含被过滤的中继地址上报值）
+	LastReportedAt time.Time // 最新快照上报时间
 }
 
 // UserOnlineObservations 是单用户在线明细聚合：按设备公开 ID 分组 + 未识别来源。
@@ -644,6 +746,7 @@ func (t *OnlineUsersTracker) DropDevice(userUUID, publicID string) bool {
 }
 
 // SnapshotForUser 聚合某用户当前新鲜快照中的设备/未识别来源与 IP 对应关系。
+// 仅中继可见的设备来源仍保留在线证据、所见服务器与上报时间（IPs 为空、RelayOnly=true）。
 func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) UserOnlineObservations {
 	out := UserOnlineObservations{Devices: map[string]OnlineSourceObservations{}}
 	if t == nil || userUUID == "" {
@@ -654,7 +757,14 @@ func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) Use
 		lastSeen       int64
 		lastReportedAt time.Time
 	}
-	bySource := map[string]map[string]*ipAgg{}
+	type sourceAgg struct {
+		ips            map[string]*ipAgg
+		servers        map[int64]struct{}
+		relayOnly      bool
+		lastSeen       int64
+		lastReportedAt time.Time
+	}
+	bySource := map[string]*sourceAgg{}
 	t.mu.Lock()
 	for serverID, byUser := range t.servers {
 		updatedAt, ok := t.updatedAt[serverID]
@@ -662,17 +772,33 @@ func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) Use
 			continue
 		}
 		sources := byUser[userUUID]
-		for source, ips := range sources {
-			dest := bySource[source]
-			if dest == nil {
-				dest = map[string]*ipAgg{}
-				bySource[source] = dest
+		for source, state := range sources {
+			if state == nil || (len(state.IPs) == 0 && !state.RelayOnly) {
+				continue
 			}
-			for ip, lastSeen := range ips {
-				entry := dest[ip]
+			if state.RelayOnly && len(state.IPs) == 0 && source == "" {
+				continue
+			}
+			agg := bySource[source]
+			if agg == nil {
+				agg = &sourceAgg{ips: map[string]*ipAgg{}, servers: map[int64]struct{}{}}
+				bySource[source] = agg
+			}
+			agg.servers[serverID] = struct{}{}
+			if state.RelayOnly && len(state.IPs) == 0 {
+				agg.relayOnly = true
+			}
+			if state.LastSeen > agg.lastSeen {
+				agg.lastSeen = state.LastSeen
+			}
+			if updatedAt.After(agg.lastReportedAt) {
+				agg.lastReportedAt = updatedAt
+			}
+			for ip, lastSeen := range state.IPs {
+				entry := agg.ips[ip]
 				if entry == nil {
 					entry = &ipAgg{servers: map[int64]struct{}{}, lastReportedAt: updatedAt}
-					dest[ip] = entry
+					agg.ips[ip] = entry
 				}
 				entry.servers[serverID] = struct{}{}
 				if lastSeen > entry.lastSeen {
@@ -685,9 +811,16 @@ func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) Use
 		}
 	}
 	t.mu.Unlock()
-	for source, ips := range bySource {
+	for source, agg := range bySource {
 		obs := OnlineSourceObservations{}
-		for ip, entry := range ips {
+		serverIDs := make([]int64, 0, len(agg.servers))
+		for id := range agg.servers {
+			serverIDs = append(serverIDs, id)
+		}
+		sort.Slice(serverIDs, func(i, j int) bool { return serverIDs[i] < serverIDs[j] })
+		obs.Servers = serverIDs
+		obs.LastReportedAt = agg.lastReportedAt
+		for ip, entry := range agg.ips {
 			servers := make([]int64, 0, len(entry.servers))
 			for id := range entry.servers {
 				servers = append(servers, id)
@@ -703,7 +836,11 @@ func (t *OnlineUsersTracker) SnapshotForUser(userUUID string, now time.Time) Use
 				obs.LastReportedAt = entry.lastReportedAt
 			}
 		}
+		if agg.lastSeen > obs.LastSeen {
+			obs.LastSeen = agg.lastSeen
+		}
 		sort.Slice(obs.IPs, func(i, j int) bool { return obs.IPs[i].IP < obs.IPs[j].IP })
+		obs.RelayOnly = len(obs.IPs) == 0 && agg.relayOnly
 		if source == "" {
 			out.Unidentified = obs
 		} else {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,7 +151,7 @@ func TestServerRelayFilterForServerUsesTrustedTopology(t *testing.T) {
 	}
 	defer st.Close()
 	prevResolver := relayHostResolver
-	relayHostResolver = func(host string) []string { return nil }
+	relayHostResolver = func(context.Context, string) []string { return nil }
 	defer func() { relayHostResolver = prevResolver }()
 	entryID, err := st.CreateServer(ctx, store.ServerDraft{Alias: "entry", Address: "203.0.113.10", BootstrapToken: "relay-tok-e", MachineType: store.MachineTypeDirect, CountryCode: "US"})
 	if err != nil {
@@ -421,5 +422,444 @@ func TestHandleListUsersReturnsDualCountsWithoutSourceDetail(t *testing.T) {
 		!row.OnlineUnidentified || row.OnlineUnidentifiedIPs != 1 || !row.OnlineHasSample ||
 		row.OnlineUpdatedAt == nil {
 		t.Fatalf("online list fields = %+v", row)
+	}
+}
+
+func TestConnectionSummaryUnionsPerUserIPWithinServer(t *testing.T) {
+	user1 := "00000000-0000-0000-0000-000000000101"
+	user2 := "00000000-0000-0000-0000-000000000102"
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if id == "d1" || id == "d2" {
+				out[id] = OnlineDeviceIdentity{UserUUID: user1}
+			}
+		}
+		return out
+	}
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "device:d1", IPs: []string{"192.0.2.1"}},
+		{User: "device:d2", IPs: []string{"192.0.2.1"}},
+		{User: user1, IPs: []string{"192.0.2.1"}}, // 旧订阅与两设备共享同一 NAT IP
+		{User: user2, IPs: []string{"192.0.2.1"}}, // 另一用户复用同一 IP
+	}, now)
+	summary := tracker.ConnectionSummary(now)
+	if summary.ByServer[1] != 2 || summary.Total != 2 {
+		t.Fatalf("IP summary = %+v, want ByServer=2 Total=2 (user+IP union, multi-user same IP)", summary)
+	}
+	if summary.DevicesByServer[1] != 2 || summary.DevicesTotal != 2 {
+		t.Fatalf("device summary = %+v, want ByServer=2 Total=2", summary)
+	}
+	if _, ok := summary.ByServer[9]; ok {
+		t.Fatal("empty server must be omitted")
+	}
+	stats := tracker.StatsByUsers([]string{user1, user2}, now)
+	if stats[user1].IPs != 1 || stats[user1].Devices != 2 || !stats[user1].HasUnidentified || stats[user1].UnidentifiedIPs != 1 {
+		t.Fatalf("user1 stats = %+v", stats[user1])
+	}
+	if stats[user2].IPs != 1 || stats[user2].Devices != 0 || !stats[user2].HasUnidentified {
+		t.Fatalf("user2 stats = %+v", stats[user2])
+	}
+}
+
+func TestConnectionSummarySameFrameMultiIdentityUnion(t *testing.T) {
+	userUUID := "00000000-0000-0000-0000-000000000103"
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if id == "d1" || id == "d2" {
+				out[id] = OnlineDeviceIdentity{UserUUID: userUUID}
+			}
+		}
+		return out
+	}
+	tracker.resolveBatch = func(ids []int64) map[int64]string {
+		out := map[int64]string{}
+		for _, id := range ids {
+			if id == 7 {
+				out[id] = userUUID
+			}
+		}
+		return out
+	}
+	tracker.resolve = func(identity string) string {
+		if strings.HasPrefix(identity, "group:"+userUUID+":") {
+			return userUUID
+		}
+		return ""
+	}
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "device:d1", IPs: []string{"198.51.100.1"}},
+		{User: "device:d2", IPs: []string{"198.51.100.1"}},
+		{User: "access:7", IPs: []string{"198.51.100.1"}},
+		{User: "group:" + userUUID + ":5", IPs: []string{"198.51.100.2"}},
+		{User: userUUID, IPs: []string{"198.51.100.3"}},
+	}, now)
+	summary := tracker.ConnectionSummary(now)
+	if summary.ByServer[1] != 3 || summary.Total != 3 {
+		t.Fatalf("multi-identity IP summary = %+v, want 3/3 union", summary)
+	}
+	if summary.DevicesByServer[1] != 2 || summary.DevicesTotal != 2 {
+		t.Fatalf("multi-identity device summary = %+v, want 2/2", summary)
+	}
+	stats := tracker.StatsByUsers([]string{userUUID}, now)[userUUID]
+	if stats.IPs != 3 || stats.Devices != 2 || stats.UnidentifiedIPs != 3 || !stats.HasUnidentified {
+		t.Fatalf("multi-identity stats = %+v", stats)
+	}
+}
+
+func TestConnectionSummaryCrossNodeDedup(t *testing.T) {
+	userUUID := "00000000-0000-0000-0000-000000000104"
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if id == "d1" || id == "d2" {
+				out[id] = OnlineDeviceIdentity{UserUUID: userUUID}
+			}
+		}
+		return out
+	}
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{{User: "device:d1", IPs: []string{"203.0.113.1"}}}, now)
+	tracker.ApplySnapshot(2, []shared.OnlineUserStat{
+		{User: "device:d1", IPs: []string{"203.0.113.1", "203.0.113.2"}},
+		{User: "device:d2", IPs: []string{"203.0.113.2"}},
+	}, now)
+	summary := tracker.ConnectionSummary(now)
+	if summary.ByServer[1] != 1 || summary.DevicesByServer[1] != 1 {
+		t.Fatalf("server1 summary = %+v", summary)
+	}
+	if summary.ByServer[2] != 2 || summary.DevicesByServer[2] != 2 {
+		t.Fatalf("server2 summary = %+v", summary)
+	}
+	if summary.Total != 2 || summary.DevicesTotal != 2 {
+		t.Fatalf("global summary = %+v, want IP(same .1 dedup + .2)=2 devices=2", summary)
+	}
+}
+
+func TestConnectionSummaryFourDevicesFiveIPsWithoutLegacy(t *testing.T) {
+	userUUID := "00000000-0000-0000-0000-000000000105"
+	devices := map[string]OnlineDeviceIdentity{}
+	for _, id := range []string{"d1", "d2", "d3", "d4"} {
+		devices[id] = OnlineDeviceIdentity{UserUUID: userUUID}
+	}
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if v, ok := devices[id]; ok {
+				out[id] = v
+			}
+		}
+		return out
+	}
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "device:d1", IPs: []string{"192.0.2.11", "2001:db8::11"}},
+		{User: "device:d2", IPs: []string{"192.0.2.12"}},
+		{User: "device:d3", IPs: []string{"192.0.2.13"}},
+		{User: "device:d4", IPs: []string{"192.0.2.14"}},
+	}, now)
+	stats := tracker.StatsByUsers([]string{userUUID}, now)[userUUID]
+	if stats.IPs != 5 || stats.Devices != 4 || stats.HasUnidentified || !stats.HasSample {
+		t.Fatalf("4 devices 5 IPs stats = %+v", stats)
+	}
+	summary := tracker.ConnectionSummary(now)
+	if summary.Total != 5 || summary.DevicesTotal != 4 || summary.ByServer[1] != 5 || summary.DevicesByServer[1] != 4 {
+		t.Fatalf("4 devices 5 IPs summary = %+v", summary)
+	}
+}
+
+func TestOnlineUsersTrackerRelayOnlyDeviceEvidence(t *testing.T) {
+	userUUID := "00000000-0000-0000-0000-000000000106"
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if id == "relay-device" {
+				out[id] = OnlineDeviceIdentity{UserUUID: userUUID}
+			}
+		}
+		return out
+	}
+	tracker.isRelayServer = func(serverID int64, ip string) bool { return serverID == 1 && ip == "203.0.113.50" }
+	now := testOnlineNow()
+	lastSeen := now.Add(-45 * time.Second).Unix()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "device:relay-device", IPs: []string{"203.0.113.50"}, LastSeen: map[string]int64{"203.0.113.50": lastSeen}},
+	}, now)
+	stats := tracker.StatsByUsers([]string{userUUID}, now)[userUUID]
+	if !stats.HasSample || stats.IPs != 0 || stats.Devices != 1 || stats.HasUnidentified {
+		t.Fatalf("relay-only stats = %+v, want IPs=0 Devices=1 HasSample=true", stats)
+	}
+	summary := tracker.ConnectionSummary(now)
+	if summary.Total != 0 || summary.DevicesTotal != 1 || summary.DevicesByServer[1] != 1 {
+		t.Fatalf("relay-only summary = %+v", summary)
+	}
+	if _, ok := summary.ByServer[1]; ok {
+		t.Fatalf("relay-only server must not report visible IP count: %+v", summary)
+	}
+	obs := tracker.SnapshotForUser(userUUID, now)
+	deviceObs, ok := obs.Devices["relay-device"]
+	if !ok || !deviceObs.RelayOnly || len(deviceObs.IPs) != 0 || len(deviceObs.Servers) != 1 || deviceObs.Servers[0] != 1 {
+		t.Fatalf("relay-only observations = %+v", obs)
+	}
+	if deviceObs.LastSeen != lastSeen || deviceObs.LastReportedAt.IsZero() {
+		t.Fatalf("relay-only evidence timestamps = %+v", deviceObs)
+	}
+	// 仅中继证据同样受新鲜度与空快照约束。
+	if stale := tracker.StatsByUsers([]string{userUUID}, now.Add(2*FreshnessWindow))[userUUID]; stale.HasSample || stale.Devices != 0 {
+		t.Fatalf("stale relay-only stats = %+v", stale)
+	}
+	tracker.ApplySnapshot(1, nil, now)
+	if cleared := tracker.StatsByUsers([]string{userUUID}, now)[userUUID]; !cleared.HasSample || cleared.Devices != 0 || cleared.IPs != 0 {
+		t.Fatalf("empty snapshot relay-only stats = %+v", cleared)
+	}
+}
+
+func TestOnlineUsersTrackerRelayOnlyNotFabricatedFromEmptyRevokedOrLegacy(t *testing.T) {
+	userUUID := "00000000-0000-0000-0000-000000000107"
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			switch id {
+			case "live":
+				out[id] = OnlineDeviceIdentity{UserUUID: userUUID}
+			case "revoked":
+				out[id] = OnlineDeviceIdentity{UserUUID: userUUID, Revoked: true}
+			}
+		}
+		return out
+	}
+	tracker.isRelayServer = func(int64, string) bool { return true }
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{
+		{User: "device:live", IPs: []string{}},             // 空列表：无有效连接证据
+		{User: "device:revoked", IPs: []string{"1.1.1.1"}}, // 已撤销身份
+		{User: userUUID, IPs: []string{"1.1.1.1"}},         // 旧订阅仅中继：无独立设备证据
+	}, now)
+	stats := tracker.StatsByUsers([]string{userUUID}, now)[userUUID]
+	if !stats.HasSample || stats.Devices != 0 || stats.IPs != 0 || stats.HasUnidentified {
+		t.Fatalf("empty/revoked/legacy should not be online: %+v", stats)
+	}
+	summary := tracker.ConnectionSummary(now)
+	if summary.Total != 0 || summary.DevicesTotal != 0 || len(summary.ByServer) != 0 || len(summary.DevicesByServer) != 0 {
+		t.Fatalf("summary should be zero: %+v", summary)
+	}
+}
+
+func TestOnlineUsersTrackerRelayOnlyAndVisibleCrossNode(t *testing.T) {
+	userUUID := "00000000-0000-0000-0000-000000000108"
+	var tracker OnlineUsersTracker
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if id == "d1" {
+				out[id] = OnlineDeviceIdentity{UserUUID: userUUID}
+			}
+		}
+		return out
+	}
+	tracker.isRelayServer = func(serverID int64, ip string) bool { return serverID == 1 && ip == "203.0.113.60" }
+	now := testOnlineNow()
+	tracker.ApplySnapshot(1, []shared.OnlineUserStat{{User: "device:d1", IPs: []string{"203.0.113.60"}}}, now)
+	tracker.ApplySnapshot(2, []shared.OnlineUserStat{{User: "device:d1", IPs: []string{"198.51.100.10"}}}, now)
+	stats := tracker.StatsByUsers([]string{userUUID}, now)[userUUID]
+	if stats.IPs != 1 || stats.Devices != 1 {
+		t.Fatalf("cross-node visible+relay stats = %+v", stats)
+	}
+	obs := tracker.SnapshotForUser(userUUID, now).Devices["d1"]
+	if obs.RelayOnly || len(obs.IPs) != 1 || obs.IPs[0].IP != "198.51.100.10" {
+		t.Fatalf("visible IP should win over relay-only: %+v", obs)
+	}
+	if len(obs.Servers) != 2 || obs.Servers[0] != 1 || obs.Servers[1] != 2 {
+		t.Fatalf("seen servers should retain relay-only server: %+v", obs.Servers)
+	}
+}
+
+func TestHandleUserOnlineDetailRelayOnlyDevice(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID, err := st.CreateServer(ctx, store.ServerDraft{Alias: "中继节点", Address: "203.0.113.10", BootstrapToken: "relay-only-tok", MachineType: store.MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := st.InsertUser(ctx, "alice", "alice-relay-only-uuid", "alice-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, err := st.CreateUserDevice(ctx, userID, "手机")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tracker := &OnlineUsersTracker{}
+	tracker.resolveDevices = func(ids []string) map[string]OnlineDeviceIdentity {
+		out := map[string]OnlineDeviceIdentity{}
+		for _, id := range ids {
+			if id == device.PublicID {
+				out[id] = OnlineDeviceIdentity{UserUUID: "alice-relay-only-uuid"}
+			}
+		}
+		return out
+	}
+	tracker.isRelayServer = func(_ int64, ip string) bool { return ip == "203.0.113.10" }
+	lastSeen := now.Add(-time.Minute).Unix()
+	tracker.ApplySnapshot(serverID, []shared.OnlineUserStat{
+		{User: "device:" + device.PublicID, IPs: []string{"203.0.113.10"}, LastSeen: map[string]int64{"203.0.113.10": lastSeen}},
+	}, now)
+	server := &Server{st: st, onlineUsers: tracker}
+	rec := httptest.NewRecorder()
+	server.handleUserOnlineDetail(rec, httptest.NewRequest(http.MethodGet, "/api/user/online-detail?user_id="+itoa64(userID), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "203.0.113.10") {
+		t.Fatalf("detail leaked relay IP: %s", body)
+	}
+	var resp struct {
+		Code string              `json:"code"`
+		Data userOnlineDetailDTO `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	d := resp.Data
+	if !d.OnlineHasSample || d.OnlineIPCount == nil || *d.OnlineIPCount != 0 || d.OnlineDeviceCount == nil || *d.OnlineDeviceCount != 1 {
+		t.Fatalf("relay-only detail counts = %+v", d)
+	}
+	if len(d.Devices) != 1 || d.Devices[0].Online == nil || !*d.Devices[0].Online ||
+		!d.Devices[0].AddressHidden || d.Devices[0].IPCount != 0 || len(d.Devices[0].IPs) != 0 {
+		t.Fatalf("relay-only device detail = %+v", d.Devices)
+	}
+	if len(d.Devices[0].Servers) != 1 || d.Devices[0].Servers[0] != "中继节点" {
+		t.Fatalf("relay-only seen servers = %+v", d.Devices[0].Servers)
+	}
+	if d.Devices[0].LastActiveKind != "active" || d.Devices[0].LastActiveAt == nil {
+		t.Fatalf("relay-only last active = %+v", d.Devices[0])
+	}
+}
+
+func TestServerRelayFilterFailureBackoffAndCacheReuse(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	prevNow, prevBuild := relayNow, buildServerRelaySetsFn
+	defer func() { relayNow, buildServerRelaySetsFn = prevNow, prevBuild }()
+	current := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	relayNow = func() time.Time { return current }
+	calls := 0
+	fail := false
+	buildServerRelaySetsFn = func(context.Context, *store.Store) (map[int64]map[string]struct{}, bool) {
+		calls++
+		if fail {
+			return nil, false
+		}
+		return map[int64]map[string]struct{}{
+			2: {"203.0.113.10": {}, "127.0.0.1": {}},
+		}, true
+	}
+	filter := serverRelayFilterForServer(st)
+	if !filter(2, "203.0.113.10") || filter(2, "198.51.100.1") {
+		t.Fatal("initial topology filter mismatch")
+	}
+	if calls != 1 {
+		t.Fatalf("initial refresh calls = %d, want 1", calls)
+	}
+	// 未到刷新周期：不重新构建。
+	current = current.Add(30 * time.Second)
+	_ = filter(2, "203.0.113.10")
+	if calls != 1 {
+		t.Fatalf("refresh before interval: calls=%d", calls)
+	}
+	// 到期刷新失败：沿用上次可用缓存，并按退避不重复重试。
+	current = current.Add(45 * time.Second)
+	fail = true
+	if !filter(2, "203.0.113.10") {
+		t.Fatal("failed refresh must keep previous usable cache")
+	}
+	if calls != 2 {
+		t.Fatalf("failed refresh calls = %d, want 2", calls)
+	}
+	current = current.Add(2 * time.Second) // 仍在 5s 失败退避内
+	_ = filter(2, "203.0.113.10")
+	if calls != 2 {
+		t.Fatalf("backoff should suppress refresh: calls=%d", calls)
+	}
+	// 退避结束恢复成功：更新缓存。
+	current = current.Add(10 * time.Second)
+	fail = false
+	buildServerRelaySetsFn = func(context.Context, *store.Store) (map[int64]map[string]struct{}, bool) {
+		calls++
+		return map[int64]map[string]struct{}{2: {"198.51.100.20": {}, "127.0.0.1": {}}}, true
+	}
+	if filter(2, "203.0.113.10") {
+		t.Fatal("old upstream address should be replaced after successful refresh")
+	}
+	if !filter(2, "198.51.100.20") {
+		t.Fatal("new upstream address missing after refresh")
+	}
+}
+
+func TestServerRelayFilterSlowRefreshDoesNotBlockConcurrentReads(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	prevNow, prevBuild := relayNow, buildServerRelaySetsFn
+	defer func() { relayNow, buildServerRelaySetsFn = prevNow, prevBuild }()
+	current := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	relayNow = func() time.Time { return current }
+	started := make(chan struct{})
+	release := make(chan struct{})
+	calls := int32(0)
+	buildServerRelaySetsFn = func(context.Context, *store.Store) (map[int64]map[string]struct{}, bool) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		return map[int64]map[string]struct{}{2: {"203.0.113.10": {}, "127.0.0.1": {}}}, true
+	}
+	filter := serverRelayFilterForServer(st)
+	done := make(chan bool, 1)
+	go func() {
+		done <- filter(2, "203.0.113.10")
+	}()
+	<-started
+	// 刷新在途时其他读取方不得等待：立即返回（首次无缓存，故仅回环过滤、不误伤）。
+	readDone := make(chan bool, 1)
+	go func() { readDone <- filter(2, "198.51.100.1") }()
+	select {
+	case got := <-readDone:
+		if got {
+			t.Fatal("unrelated IP must not be filtered before topology cache ready")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("concurrent filter read blocked on slow refresh")
+	}
+	close(release)
+	if got := <-done; !got {
+		t.Fatal("initiating refresh should return new topology result")
+	}
+	if !filter(2, "203.0.113.10") {
+		t.Fatal("refreshed topology not visible")
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("concurrent refresh should be singleflight, calls=%d", calls)
 	}
 }

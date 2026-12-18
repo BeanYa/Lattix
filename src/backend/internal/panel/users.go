@@ -579,7 +579,8 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		b.externalSources, b.externalModes, b.externalOK = sources, modes, true
 	}
 	now := time.Now().UTC()
-	b.online = s.OnlineUsers().ConnectionsByUsers(userUUIDs, now)
+	// 一次批量聚合同时产出 IP/设备/未识别读数（避免再调用 ConnectionsByUsers
+	// 触发第二次全量扫描）。
 	b.onlineStats = s.OnlineUsers().StatsByUsers(userUUIDs, now)
 	b.onlineUpdatedAt = latestFreshOnlineSnapshot(s, now)
 	out := make([]userDTO, 0, len(users))
@@ -1264,16 +1265,19 @@ func (s *Server) fanoutUserDiff(ctx context.Context, uuid string, nodes []store.
 	for srvID, params := range nodeParamsByServer(addNodes) {
 		if _, err := s.disp.Enqueue(ctx, srvID, shared.TypeAddUser,
 			shared.AddUserPayload{UUID: uuid, Nodes: params}); err != nil {
-			log.Printf("panel: fanout add_user user=%s server=%d: %v", uuid, srvID, err)
+			log.Printf("panel: fanout add_user user_present=%t server=%d: %v", uuid != "", srvID, err)
 		}
 	}
 	for srvID, params := range nodeParamsByServer(removeNodes) {
 		if _, err := s.disp.Enqueue(ctx, srvID, shared.TypeRemoveUser,
 			shared.RemoveUserPayload{UUID: uuid, Nodes: params}); err != nil {
-			log.Printf("panel: fanout remove_user user=%s server=%d: %v", uuid, srvID, err)
+			log.Printf("panel: fanout remove_user user_present=%t server=%d: %v", uuid != "", srvID, err)
 		}
 	}
-	s.fanoutDeviceDiff(ctx, uuid, nodes, added, removed)
+	if err := s.fanoutDeviceDiff(ctx, uuid, nodes, added, removed); err != nil {
+		// 设备凭据扇出失败由 Agent 重连时的权威 SyncDevices 与共享端点全量 reconcile 补偿。
+		log.Printf("panel: fanout device diff user_present=%t: %v", uuid != "", err)
+	}
 }
 
 // handleDeleteUser 处理 DELETE /api/users/{id}：扇出 remove_user 后删除（§8）。
@@ -1338,13 +1342,13 @@ func nodeParamsByServer(nodes []store.Node) map[int64]map[string]shared.UserNode
 func (s *Server) fanoutRemoveUser(r *http.Request, uuid string) {
 	nodes, err := s.st.ListNodes(r.Context())
 	if err != nil {
-		log.Printf("panel: fanout remove_user user=%s: list nodes: %v", uuid, err)
+		log.Printf("panel: fanout remove_user user_present=%t: list nodes: %v", uuid != "", err)
 		return
 	}
 	byServer := nodeParamsByServer(nodes)
 	servers, err := s.st.ListServers(r.Context())
 	if err != nil {
-		log.Printf("panel: fanout remove_user user=%s: list servers: %v", uuid, err)
+		log.Printf("panel: fanout remove_user user_present=%t: list servers: %v", uuid != "", err)
 		return
 	}
 	// 设备凭据：删除用户前摘除其全部设备（含已撤销）在节点上的身份。
@@ -1386,7 +1390,7 @@ func (s *Server) fanoutRemoveUser(r *http.Request, uuid string) {
 		}
 		payload := shared.RemoveUserPayload{UUID: uuid, Nodes: params, Clients: clients}
 		if _, err := s.disp.Enqueue(r.Context(), srv.ID, shared.TypeRemoveUser, payload); err != nil {
-			log.Printf("panel: fanout remove_user user=%s server=%d: %v", uuid, srv.ID, err)
+			log.Printf("panel: fanout remove_user user_present=%t server=%d: %v", uuid != "", srv.ID, err)
 		}
 	}
 }

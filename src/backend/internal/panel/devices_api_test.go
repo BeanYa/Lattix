@@ -10,10 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"lattix/backend/internal/dispatch"
 	"lattix/backend/internal/store"
 	"lattix/backend/internal/sub"
 	"lattix/shared"
 )
+
+type deviceTestRequester struct{}
+
+func (deviceTestRequester) Send(context.Context, int64, shared.Envelope) error { return nil }
+func (deviceTestRequester) IsOnline(int64) bool                                { return false }
 
 func TestUserDeviceAPICreateRenameRevokeAndIsolation(t *testing.T) {
 	ctx := context.Background()
@@ -42,7 +48,10 @@ func TestUserDeviceAPICreateRenameRevokeAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	subSrv := sub.New(st, nil, nil)
-	server := &Server{st: st, subscriptions: subSrv, onlineUsers: &OnlineUsersTracker{}}
+	server := &Server{
+		st: st, subscriptions: subSrv, onlineUsers: &OnlineUsersTracker{},
+		disp: dispatch.New(st, deviceTestRequester{}, dispatch.Options{}, dispatch.Events{}),
+	}
 	post := func(handler http.HandlerFunc, path, body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -121,8 +130,121 @@ func TestUserDeviceAPICreateRenameRevokeAndIsolation(t *testing.T) {
 	if drec.Code != http.StatusNotFound {
 		t.Fatalf("revoked link status=%d body=%s", drec.Code, drec.Body.String())
 	}
-	if again := post(server.handleRevokeUserDevice, "/api/user/device/revoke", fmt.Sprintf(`{"device_id":%d}`, device.ID)); again.Code != http.StatusOK {
-		t.Fatalf("idempotent revoke status=%d", again.Code)
+	removeCount := func() int {
+		commands, err := st.CommandsByType(ctx, shared.TypeRemoveUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(commands)
+	}
+	beforeRepeat := removeCount()
+	again := post(server.handleRevokeUserDevice, "/api/user/device/revoke", fmt.Sprintf(`{"device_id":%d}`, device.ID))
+	var againResp struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(again.Body.Bytes(), &againResp); err != nil || againResp.Code != shared.CodeOK {
+		t.Fatalf("idempotent revoke body=%s err=%v", again.Body.String(), err)
+	}
+	if removeCount() <= beforeRepeat {
+		t.Fatal("repeated revoke must retry device credential removal fanout")
+	}
+}
+
+func TestRevokeUserDeviceFailureNotReportedSuccessAndRetries(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	serverID, err := st.CreateServer(ctx, store.ServerDraft{Alias: "srv", Address: "203.0.113.10", BootstrapToken: "tok-revoke-fail", MachineType: store.MachineTypeDirect, CountryCode: "US"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetServerCapabilities(ctx, serverID, shared.CapabilityDeviceCredentialsV1); err != nil {
+		t.Fatal(err)
+	}
+	vc, _ := json.Marshal(shared.VirtualConfig{Protocol: shared.ProtocolVLESS, Template: json.RawMessage(`{}`)})
+	nodeID, err := st.InsertNode(ctx, "node", serverID, shared.ProtocolVLESS, nil, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := st.InsertUser(ctx, "alice", "alice-uuid-revoke", "alice-token-revoke", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetUserNodes(ctx, userID, []int64{nodeID}); err != nil {
+		t.Fatal(err)
+	}
+	device, err := st.CreateUserDevice(ctx, userID, "手机")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := badStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{
+		st: st, onlineUsers: &OnlineUsersTracker{}, subscriptions: sub.New(st, nil, nil),
+		disp: dispatch.New(badStore, deviceTestRequester{}, dispatch.Options{}, dispatch.Events{}),
+	}
+	rec := httptest.NewRecorder()
+	server.handleRevokeUserDevice(rec, httptest.NewRequest(http.MethodPost, "/api/user/device/revoke",
+		strings.NewReader(fmt.Sprintf(`{"device_id":%d}`, device.ID))))
+	var failed struct {
+		Code string `json:"code"`
+		Data any    `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed.Code == shared.CodeOK || failed.Data != nil {
+		t.Fatalf("failed revoke must not report success: %s", rec.Body.String())
+	}
+	revoked, err := st.UserDeviceByID(ctx, device.ID)
+	if err != nil || !revoked.Revoked() {
+		t.Fatalf("device should remain revoked for retry: %+v err=%v", revoked, err)
+	}
+	// 恢复可用 dispatcher 后重复撤销必须重试扇出并成功。
+	server.disp = dispatch.New(st, deviceTestRequester{}, dispatch.Options{}, dispatch.Events{})
+	retry := httptest.NewRecorder()
+	server.handleRevokeUserDevice(retry, httptest.NewRequest(http.MethodPost, "/api/user/device/revoke",
+		strings.NewReader(fmt.Sprintf(`{"device_id":%d}`, device.ID))))
+	var okResp struct {
+		Code string `json:"code"`
+		Data struct {
+			Revoked bool `json:"revoked"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(retry.Body.Bytes(), &okResp); err != nil {
+		t.Fatal(err)
+	}
+	if okResp.Code != shared.CodeOK || !okResp.Data.Revoked {
+		t.Fatalf("retry revoke failed: %s", retry.Body.String())
+	}
+	commands, err := st.CommandsByType(ctx, shared.TypeRemoveUser)
+	if err != nil || len(commands) == 0 {
+		t.Fatalf("retry did not enqueue remove_user: commands=%d err=%v", len(commands), err)
+	}
+	foundIdentity := false
+	for _, cmd := range commands {
+		var payload shared.RemoveUserPayload
+		if err := json.Unmarshal(cmd.Data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		for _, creds := range payload.Clients {
+			for _, cred := range creds {
+				if cred.Email == store.NodeDeviceEmail(*device) {
+					foundIdentity = true
+				}
+			}
+		}
+	}
+	if !foundIdentity {
+		t.Fatalf("remove_user commands missing device identity %s", store.NodeDeviceEmail(*device))
 	}
 }
 

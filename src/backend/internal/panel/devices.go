@@ -23,24 +23,23 @@ import (
 //   - removed 节点：移除该用户全部设备身份（含已撤销设备，幂等）。
 //
 // 与旧用户 UUID 的 add_user/remove_user 并行；旧 Agent 不接收设备字段。
-func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []store.Node, added, removed []int64) {
-	if s.disp == nil {
-		return
-	}
+func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []store.Node, added, removed []int64) error {
 	if len(added) == 0 && len(removed) == 0 {
-		return
+		return nil
+	}
+	if s.disp == nil {
+		return errors.New("dispatcher unavailable")
 	}
 	user, err := s.st.UserByUUID(ctx, userUUID)
 	if err != nil {
-		return
+		return err
 	}
 	devices, err := s.st.ListUserDevices(ctx, user.ID, true)
 	if err != nil {
-		log.Printf("panel: fanout device list user=%s: %v", userUUID, err)
-		return
+		return fmt.Errorf("list devices for user %s: %w", userUUID, err)
 	}
 	if len(devices) == 0 {
-		return
+		return nil
 	}
 	active := make([]store.UserDevice, 0, len(devices))
 	for _, device := range devices {
@@ -50,8 +49,7 @@ func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []
 	}
 	servers, err := s.st.ListServers(ctx)
 	if err != nil {
-		log.Printf("panel: fanout device servers: %v", err)
-		return
+		return fmt.Errorf("list servers for device fanout: %w", err)
 	}
 	support := make(map[int64]bool, len(servers))
 	for i := range servers {
@@ -116,37 +114,37 @@ func (s *Server) fanoutDeviceDiff(ctx context.Context, userUUID string, nodes []
 			entry.clients[tag] = creds
 		}
 	}
+	var problems []error
 	for serverID, entry := range addByServer {
 		if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeAddUser, shared.AddUserPayload{
 			Nodes: entry.params, Clients: entry.clients,
 		}); err != nil {
-			log.Printf("panel: fanout device add server=%d: %v", serverID, err)
+			problems = append(problems, fmt.Errorf("fanout device add server %d: %w", serverID, err))
 		}
 	}
 	for serverID, entry := range removeByServer {
 		if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeRemoveUser, shared.RemoveUserPayload{
 			Nodes: entry.params, Clients: entry.clients,
 		}); err != nil {
-			log.Printf("panel: fanout device remove server=%d: %v", serverID, err)
+			problems = append(problems, fmt.Errorf("fanout device remove server %d: %w", serverID, err))
 		}
 	}
+	return errors.Join(problems...)
 }
 
 // fanoutDeviceCredential 为单台设备在所有已授权节点上下发或移除凭据，并重算全部
 // 共享端点（端点路由/客户端为全量期望状态，设备变更会影响所有端点）。
-func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, device store.UserDevice, add bool) {
+func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, device store.UserDevice, add bool) error {
 	if s.disp == nil {
-		return
+		return errors.New("dispatcher unavailable")
 	}
 	nodes, err := s.st.ListNodes(ctx)
 	if err != nil {
-		log.Printf("panel: device fanout list nodes: %v", err)
-		return
+		return fmt.Errorf("list nodes for device fanout: %w", err)
 	}
 	assigned, err := s.st.CatalogUserNodeIDs(ctx, userID)
 	if err != nil {
-		log.Printf("panel: device fanout assigned nodes user=%d: %v", userID, err)
-		return
+		return fmt.Errorf("list assigned nodes for user %d: %w", userID, err)
 	}
 	assignedSet := make(map[int64]bool, len(assigned))
 	for _, id := range assigned {
@@ -154,8 +152,7 @@ func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, devic
 	}
 	servers, err := s.st.ListServers(ctx)
 	if err != nil {
-		log.Printf("panel: device fanout list servers: %v", err)
-		return
+		return fmt.Errorf("list servers for device fanout: %w", err)
 	}
 	support := make(map[int64]bool, len(servers))
 	for i := range servers {
@@ -189,34 +186,37 @@ func (s *Server) fanoutDeviceCredential(ctx context.Context, userID int64, devic
 			entry.clients[tag] = []shared.ClientCredential{{Email: store.NodeDeviceEmail(device)}}
 		}
 	}
+	var problems []error
 	for serverID, entry := range byServer {
 		if add {
 			if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeAddUser, shared.AddUserPayload{
 				Nodes: entry.params, Clients: entry.clients,
 			}); err != nil {
-				log.Printf("panel: device add fanout server=%d: %v", serverID, err)
+				problems = append(problems, fmt.Errorf("device add fanout server %d: %w", serverID, err))
 			}
 		} else {
 			if _, err := s.disp.Enqueue(ctx, serverID, shared.TypeRemoveUser, shared.RemoveUserPayload{
 				Nodes: entry.params, Clients: entry.clients,
 			}); err != nil {
-				log.Printf("panel: device remove fanout server=%d: %v", serverID, err)
+				problems = append(problems, fmt.Errorf("device remove fanout server %d: %w", serverID, err))
 			}
 		}
 	}
-	s.reconcileAllSharedEndpoints(ctx)
+	if err := s.reconcileAllSharedEndpoints(ctx); err != nil {
+		problems = append(problems, err)
+	}
+	return errors.Join(problems...)
 }
 
 // reconcileAllSharedEndpoints 重算当前全部已发布链引用的共享端点（设备凭据变更
 // 会影响所有端点路由的全量期望状态）。
-func (s *Server) reconcileAllSharedEndpoints(ctx context.Context) {
+func (s *Server) reconcileAllSharedEndpoints(ctx context.Context) error {
 	if s.disp == nil {
-		return
+		return errors.New("dispatcher unavailable")
 	}
 	chains, err := s.st.ListChains(ctx)
 	if err != nil {
-		log.Printf("panel: reconcile all endpoints list chains: %v", err)
-		return
+		return fmt.Errorf("list chains for endpoint reconcile: %w", err)
 	}
 	ids := map[int64]bool{}
 	for _, chain := range chains {
@@ -237,11 +237,13 @@ func (s *Server) reconcileAllSharedEndpoints(ctx context.Context) {
 			}
 		}
 	}
+	var problems []error
 	for id := range ids {
 		if err := s.disp.ReconcileSharedEndpoint(ctx, id); err != nil {
-			log.Printf("panel: reconcile shared endpoint %d: %v", id, err)
+			problems = append(problems, fmt.Errorf("reconcile shared endpoint %d: %w", id, err))
 		}
 	}
+	return errors.Join(problems...)
 }
 
 // deviceDTO 是管理员视图中的设备信息（不含设备密钥/节点派生凭据；订阅令牌仅用于
@@ -317,6 +319,8 @@ type deviceOnlineDetail struct {
 	GenerationError  string              `json:"generation_error"`
 	Online           *bool               `json:"online"`
 	IPCount          int                 `json:"ip_count"`
+	AddressHidden    bool                `json:"address_hidden"` // 仅可信中继可见：在线但客户端地址不可见
+	Servers          []string            `json:"servers"`        // 看到该设备的服务器（含仅中继可见）
 	LastActiveAt     *time.Time          `json:"last_active_at,omitempty"`
 	LastActiveKind   string              `json:"last_active_kind,omitempty"`
 	IPs              []onlineIPDetailDTO `json:"ips"`
@@ -453,11 +457,18 @@ func (s *Server) handleUserOnlineDetail(w http.ResponseWriter, r *http.Request) 
 			ID: device.ID, PublicID: device.PublicID, Name: device.Name,
 			SubURL: base + "/d/" + device.SubToken, SubLinksURL: base + "/d/" + device.SubToken + "?format=links",
 			GenerationStatus: device.GenerationStatus, GenerationError: device.GenerationError,
-			IPs: buildIPs(obs), CreatedAt: device.CreatedAt,
+			IPs: buildIPs(obs), Servers: []string{}, CreatedAt: device.CreatedAt,
 		}
 		detail.IPCount = len(detail.IPs)
+		for _, id := range obs.Servers {
+			detail.Servers = append(detail.Servers, aliasOf(id))
+		}
+		detail.AddressHidden = ok && obs.RelayOnly
+		// 设备在线独立于客户端 IP：仅可信中继可见的真实连接仍计为在线设备，
+		// 但中继地址不作为客户端 IP 展示。
+		onlineEvidence := ok && (len(obs.IPs) > 0 || obs.RelayOnly)
 		if hasSample {
-			online := ok && detail.IPCount > 0
+			online := onlineEvidence
 			detail.Online = &online
 			if online {
 				onlineDevices++
@@ -630,7 +641,11 @@ func (s *Server) handleCreateUserDevice(w http.ResponseWriter, r *http.Request) 
 	}
 	now := time.Now()
 	if userIsActive(user, now) {
-		s.fanoutDeviceCredential(r.Context(), user.ID, *device, true)
+		if err := s.fanoutDeviceCredential(r.Context(), user.ID, *device, true); err != nil {
+			// 设备已落库；凭据下发失败由下次 Agent 重连的权威 SyncDevices 补偿，
+			// 失败只记日志不假报已完成全部下发。
+			log.Printf("panel: create device %d fanout: %v", device.ID, err)
+		}
 	}
 	base := s.panelBase(r)
 	if s.subscriptions != nil {
@@ -702,8 +717,7 @@ func (s *Server) handleRevokeUserDevice(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
-	before, err := s.st.UserDeviceByID(r.Context(), req.DeviceID)
-	if err != nil {
+	if _, err := s.st.UserDeviceByID(r.Context(), req.DeviceID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "设备不存在")
 			return
@@ -711,23 +725,32 @@ func (s *Server) handleRevokeUserDevice(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	wasActive := !before.Revoked()
 	device, err := s.st.RevokeUserDevice(r.Context(), req.DeviceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var problems []error
 	if err := s.st.DeleteDeviceSubscriptionSnapshots(r.Context(), device.ID); err != nil {
-		log.Printf("panel: revoke device %d delete snapshots: %v", device.ID, err)
+		problems = append(problems, fmt.Errorf("delete device snapshots: %w", err))
 	}
 	if s.subscriptions != nil {
 		s.subscriptions.InvalidateDeviceFiles(device.ID)
 	}
-	if wasActive {
-		s.fanoutDeviceCredential(r.Context(), device.UserID, *device, false)
+	// 每次撤销请求都重试凭据移除（含已撤销设备的重复撤销）：只有凭据清理与共享
+	// 端点 reconcile 全部成功才返回撤销完成；失败由客户端重试或 Agent 重连时
+	// 权威 SyncDevices/端点全量 reconcile 补偿，绝不假报成功。
+	if err := s.fanoutDeviceCredential(r.Context(), device.UserID, *device, false); err != nil {
+		problems = append(problems, err)
 	}
 	// 撤销后立即使设备从在线读数中消失，不等下一帧遥测（残留连接仍按原账户计费）。
 	s.OnlineUsers().DropDevice(device.UserUUID, device.PublicID)
+	if len(problems) > 0 {
+		joined := errors.Join(problems...)
+		log.Printf("panel: revoke device %d incomplete: %v", device.ID, joined)
+		writeError(w, http.StatusInternalServerError, "撤销凭据清理未完成，请重试："+joined.Error())
+		return
+	}
 	s.audit(r, "user.device.revoke", nil, nil, map[string]any{
 		"user_id": device.UserID, "device_id": device.ID, "name": device.Name,
 	})

@@ -398,3 +398,27 @@ func TestDeleteUserRemovesDevicesAndSnapshots(t *testing.T) {
 		t.Fatal("device token survived user deletion")
 	}
 }
+
+func TestPublishedChainServerEdges(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	chainID, _ := newTestEndpointChain(t, st, "edges")
+	edges, err := st.PublishedChainServerEdges(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, edge := range edges {
+		if edge.ChainID == chainID && edge.UpstreamServerID > 0 && edge.DownstreamServerID > 0 &&
+			edge.UpstreamServerID != edge.DownstreamServerID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("published chain edge missing: %+v", edges)
+	}
+}

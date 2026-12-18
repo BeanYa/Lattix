@@ -396,7 +396,7 @@ func TestOnlineUsersTrackerConnectionSummaryEmptyAndNil(t *testing.T) {
 	}
 }
 
-func TestServerRelayFilterMatchesServerAddresses(t *testing.T) {
+func TestServerRelayFilterOnlyLoopbackWithoutTrustedUpstream(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -421,13 +421,17 @@ func TestServerRelayFilterMatchesServerAddresses(t *testing.T) {
 	if err := st.RefreshServerAddresses(ctx, srv, "5.6.7.8", []string{"2001:db8::10", "1.2.3.4"}); err != nil {
 		t.Fatal(err)
 	}
-	filter := serverRelayFilter(st)
-	for _, relay := range []string{"1.2.3.4", "5.6.7.8", "2001:db8::10", "[2001:db8::10]", "127.0.0.1", "::1"} {
-		if !filter(relay) {
-			t.Errorf("serverRelayFilter(%q) = false, want true (server-owned/loopback)", relay)
+	filter := serverRelayFilterForServer(st)
+	for _, relay := range []string{"127.0.0.1", "::1"} {
+		if !filter(serverID, relay) {
+			t.Errorf("relay filter(%q) = false, want true (loopback)", relay)
 		}
 	}
-	if filter("9.9.9.9") {
-		t.Errorf("serverRelayFilter(9.9.9.9) = true, want false (real client IP)")
+	// 没有可信链上游拓扑时，不把服务器自身地址/其他面板服务器地址全局当成中继，
+	// 避免误伤与服务器同网的真实客户端（同机 LAN 源地址在测试中必须可见）。
+	for _, client := range []string{"1.2.3.4", "5.6.7.8", "2001:db8::10", "[2001:db8::10]", "9.9.9.9"} {
+		if filter(serverID, client) {
+			t.Errorf("relay filter(%q) = true, want false without trusted chain upstream", client)
+		}
 	}
 }
