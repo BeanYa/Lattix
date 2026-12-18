@@ -128,21 +128,35 @@ done
     || { echo "FAIL: node=$NODE_STATUS|$NODE_ERROR"; exit 1; }
 
 echo ">> sent 未终态命令重连重置重发（§2）"
-python3 - "$WORK/lattix.db" <<'PY'
+# 使用不会被能力重连权威快照取代、且不依赖本机 xray 的合法命令（node.remove 不存在节点
+# 是幂等 no-op，Agent 会回 OK）；精确跟踪本夹具自己的 request_id，避免无关同步 user.add 误报。
+RESEND_REQUEST="$(python3 - "$WORK/lattix.db" <<'PY'
 import json, sqlite3, secrets, sys
 con = sqlite3.connect(sys.argv[1])
-payload = {"uuid":"u9","nodes":{"node_1":{"protocol":"vless"}}}
-con.execute("INSERT INTO commands (request_id, trace_id, server_id, type, data, status) VALUES (?, ?, 1, 'user.add', ?, 'sent')",
-    (secrets.token_hex(16), secrets.token_hex(16), json.dumps(payload)))
+request_id = secrets.token_hex(16)
+payload = {"node_id": 999999}
+con.execute("INSERT INTO commands (request_id, trace_id, server_id, type, data, status) VALUES (?, ?, 1, 'node.remove', ?, 'sent')",
+    (request_id, secrets.token_hex(16), json.dumps(payload)))
 con.commit()
+print(request_id)
 PY
+)"
 kill $APID; wait $APID 2>/dev/null || true
 "$WORK/agent" -panel "ws://$ADDR/api/agent/ws" -state "$WORK/agent.state.json" \
     -settings "$WORK/agent.settings.json" >>"$WORK/agent.log" 2>&1 &
 APID=$!
-sleep 2
-grep -q "user.add" "$WORK/agent.log" \
-    && echo "OK: sent 命令已重置重发" \
-    || { echo "FAIL: sent 命令未重发"; cat "$WORK/agent.log"; exit 1; }
+RESEND_STATUS=""
+RESEND_ERROR=""
+RESEND_ATTEMPTS=""
+for _ in $(seq 1 50); do
+    IFS='|' read -r RESEND_STATUS RESEND_ERROR RESEND_ATTEMPTS <<< "$(sql "SELECT status || '|' || COALESCE(error, '') || '|' || attempts FROM commands WHERE request_id = '$RESEND_REQUEST'")"
+    if [[ "$RESEND_STATUS" == "acked" || "$RESEND_STATUS" == "failed" ]]; then break; fi
+    sleep 0.2
+done
+grep -Fq "node.remove request_id=$RESEND_REQUEST node=999999" "$WORK/agent.log" \
+    || { echo "FAIL: sent 命令未按指定 request_id 重发（request=${RESEND_REQUEST}）"; cat "$WORK/agent.log"; exit 1; }
+[[ "$RESEND_STATUS" == "acked" && -z "$RESEND_ERROR" && "${RESEND_ATTEMPTS:-0}" -ge 1 ]] \
+    && echo "OK: sent 未终态命令已重置重发并收到对应终态（request=$RESEND_REQUEST status=acked attempts=${RESEND_ATTEMPTS}）" \
+    || { echo "FAIL: sent 命令终态异常 status=$RESEND_STATUS attempts=$RESEND_ATTEMPTS error=$RESEND_ERROR"; cat "$WORK/agent.log" "$WORK/backend.log"; exit 1; }
 
 echo "E2E PASS"

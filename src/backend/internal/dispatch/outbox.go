@@ -10,6 +10,7 @@ import (
 
 	"lattix/backend/internal/logging"
 	"lattix/backend/internal/store"
+	"lattix/shared"
 )
 
 // errOutboxDeferPendingApply 表示 outbox 端点条目在等待在途 apply_shared_endpoint
@@ -248,7 +249,16 @@ func (d *Dispatcher) dispatchPublishOutboxEntry(ctx context.Context, entry store
 			if marshalErr != nil {
 				return marshalErr
 			}
-			if !sameJSONPayload(desiredRaw, pendingCmd.Data) {
+			// 代际字段每次 reconcile 自增，属于命令元数据；比较期望状态时忽略。
+			pendingRaw := pendingCmd.Data
+			var pendingPayload shared.ApplySharedEndpointPayload
+			if json.Unmarshal(pendingCmd.Data, &pendingPayload) == nil {
+				pendingPayload.SyncGeneration = 0
+				if normalized, normalizeErr := json.Marshal(pendingPayload); normalizeErr == nil {
+					pendingRaw = normalized
+				}
+			}
+			if !sameJSONPayload(desiredRaw, pendingRaw) {
 				return fmt.Errorf("%w: endpoint %d pending apply command %d payload differs from desired state",
 					errOutboxDeferPendingApply, ep.ID, pendingCmd.ID)
 			}

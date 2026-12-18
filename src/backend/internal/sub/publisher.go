@@ -84,6 +84,8 @@ func (s *Server) publishUserLockedModeWithCatalog(ctx context.Context, userID in
 	if allowSkip && bundle.profile.GenerationStatus == store.SubscriptionGenerationReady && !store.SubscriptionPublicationActive(ctx, userID) {
 		meta, ok, metaErr := s.st.PublishedSubscriptionMeta(ctx, userID)
 		if metaErr == nil && ok && meta.SourceSHA256 == bundle.sourceSHA {
+			// 用户快照未变时设备快照仍可能首次生成/因能力变化需更新：按同一 allowSkip 规则补发。
+			s.publishDevicesForUserLocked(ctx, userID, baseURL, allowSkip, catalog)
 			status := store.SubscriptionSnapshotStatus{
 				Status: bundle.profile.GenerationStatus, Error: bundle.profile.GenerationError,
 				Revision: meta.Revision, SourceLabel: meta.SourceLabel, GeneratedAt: meta.GeneratedAt,
@@ -107,6 +109,8 @@ func (s *Server) publishUserLockedModeWithCatalog(ctx context.Context, userID in
 	// 订阅文件快照更新：发布缓存与链路状态缓存随之失效。
 	s.invalidatePublishedFiles(userID)
 	s.invalidateLinkStatus()
+	// 设备专属订阅随用户快照一并更新（同一原子发布锁；设备间内容隔离）。
+	s.publishDevicesForUserLocked(ctx, userID, baseURL, allowSkip, catalog)
 	return PublishResult{SubscriptionSnapshotStatus: status, Files: visible, Warnings: bundle.warnings}, nil
 }
 
@@ -1043,7 +1047,11 @@ func renderLinksPre(items []proxyItem, uuid string) linksPre {
 		if credential == "" {
 			credential = uuid
 		}
-		if link, ok := buildShareLink(item.node, item.rc, credential); ok {
+		identity := item.credentialEmail
+		if identity == "" {
+			identity = credential
+		}
+		if link, ok := buildShareLinkWithIdentity(item.node, item.rc, credential, identity); ok {
 			pre.panelLinks = append(pre.panelLinks, link)
 		}
 	}

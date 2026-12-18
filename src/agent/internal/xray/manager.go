@@ -310,6 +310,12 @@ func (m *Manager) StatsInstanceID() string {
 // ApplyNode 落地一个节点（§6 流水线），成功返回实际生效值（§7）。
 // portCandidates 为受限直连 NAT 机的段内候选（§21，模板端口为 0 时按序挑选）。
 func (m *Manager) ApplyNode(nodeID int64, vc shared.VirtualConfig, userUUIDs, destCandidates []string, portCandidates []int) (*shared.RealizedConfig, error) {
+	return m.ApplyNodeWithClients(nodeID, vc, userUUIDs, nil, destCandidates, portCandidates)
+}
+
+// ApplyNodeWithClients 同 ApplyNode，并安装设备专属凭据（ID 认证与 email 统计
+// 身份分离；需 Agent 已声明 device_credentials_v1 能力，旧面板不传该字段）。
+func (m *Manager) ApplyNodeWithClients(nodeID int64, vc shared.VirtualConfig, userUUIDs []string, clients []shared.ClientCredential, destCandidates []string, portCandidates []int) (*shared.RealizedConfig, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -328,7 +334,7 @@ func (m *Manager) ApplyNode(nodeID int64, vc shared.VirtualConfig, userUUIDs, de
 	if err != nil {
 		return nil, err
 	}
-	inbound, realized, err := m.fillTemplate(port, tag, vc, userUUIDs, destCandidates, portCandidates)
+	inbound, realized, err := m.fillTemplateWithClients(port, tag, vc, userUUIDs, clients, destCandidates, portCandidates)
 	if err != nil {
 		return nil, err
 	}
@@ -398,10 +404,15 @@ func (m *Manager) RemoveUser(uuid string, params map[string]shared.UserNodeParam
 }
 
 // UserMutation describes one pure user add/remove change inside a coalesced batch.
+// UUID 是旧版共用用户身份（ID=email）；Clients 是按 node tag 分组的设备专属凭据
+// （ID 认证 + email 统计身份，两者可同时出现于同一载荷）。
 type UserMutation struct {
-	UUID   string
-	Add    bool
-	Params map[string]shared.UserNodeParams
+	UUID        string
+	Clients     map[string][]shared.ClientCredential
+	Users       map[string][]string
+	SyncClients bool
+	Add         bool
+	Params      map[string]shared.UserNodeParams
 }
 
 // ApplyUserMutations merges a batch of pure user add/remove changes into one
@@ -423,23 +434,82 @@ func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
 		}
 		return errs
 	}
-	type pendingUserOp struct {
-		index  int
-		uuid   string
+	type pendingClientOp struct {
+		legacy bool
 		add    bool
-		params map[string]shared.UserNodeParams
-		tags   []string
+		uuid   string
+		cred   shared.ClientCredential
 	}
-	var pending []pendingUserOp
+	type pendingHotOp struct {
+		index  int
+		tag    string
+		params shared.UserNodeParams
+		ops    []pendingClientOp
+	}
+	var pending []pendingHotOp
 	for i, op := range mutations {
-		cand, tags := cur.mutateClients(op.UUID, op.Add, op.Params)
-		if len(tags) == 0 {
-			continue // 无节点或用户已处于目标状态
+		if op.SyncClients {
+			// 权威全量期望状态：只走 syncNodeClients 的真实差异计算，绝不再叠加
+			// 增量 mutateClients/mutateCredentialClients（避免整批凭据被重复热加，
+			// 或每条变化触发整表多次反序列化）。
+			cand, delta, tags := cur.syncNodeClients(op.Params, op.Users, op.Clients)
+			if len(tags) > 0 {
+				cur = cand
+				for _, tag := range tags {
+					var ops []pendingClientOp
+					for _, userUUID := range delta.RemoveUsers[tag] {
+						ops = append(ops, pendingClientOp{legacy: true, add: false, uuid: userUUID})
+					}
+					for _, userUUID := range delta.AddUsers[tag] {
+						ops = append(ops, pendingClientOp{legacy: true, add: true, uuid: userUUID})
+					}
+					for _, cred := range delta.Removals[tag] {
+						ops = append(ops, pendingClientOp{add: false, cred: cred})
+					}
+					for _, cred := range delta.Additions[tag] {
+						ops = append(ops, pendingClientOp{add: true, cred: cred})
+					}
+					if len(ops) == 0 {
+						continue
+					}
+					pending = append(pending, pendingHotOp{
+						index: i, tag: tag, params: op.Params[tag], ops: ops,
+					})
+				}
+			}
+			continue
 		}
-		cur = cand
-		pending = append(pending, pendingUserOp{
-			index: i, uuid: op.UUID, add: op.Add, params: op.Params, tags: tags,
-		})
+		if op.UUID != "" {
+			cand, tags := cur.mutateClients(op.UUID, op.Add, op.Params)
+			if len(tags) > 0 {
+				cur = cand
+				for _, tag := range tags {
+					pending = append(pending, pendingHotOp{
+						index: i, tag: tag, params: op.Params[tag],
+						ops: []pendingClientOp{{legacy: true, add: op.Add, uuid: op.UUID}},
+					})
+				}
+			}
+		}
+		if len(op.Clients) > 0 {
+			cand, tags := cur.mutateCredentialClients(op.Add, op.Params, op.Clients)
+			if len(tags) > 0 {
+				cur = cand
+				for _, tag := range tags {
+					creds := op.Clients[tag]
+					if len(creds) == 0 {
+						continue
+					}
+					ops := make([]pendingClientOp, 0, len(creds))
+					for _, cred := range creds {
+						ops = append(ops, pendingClientOp{add: op.Add, cred: cred})
+					}
+					pending = append(pending, pendingHotOp{
+						index: i, tag: tag, params: op.Params[tag], ops: ops,
+					})
+				}
+			}
+		}
 	}
 	if len(pending) == 0 {
 		return errs
@@ -455,33 +525,43 @@ func (m *Manager) ApplyUserMutations(mutations []UserMutation) []error {
 		if restarted {
 			break
 		}
-		verb := "add"
-		if !op.add {
-			verb = "remove"
-		}
-		for _, tag := range op.tags {
-			opCopy, tagCopy := op, tag
-			hotOK, err := m.withRestartFallback(func() error {
-				if opCopy.add {
-					return m.hot.AddUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
-				}
-				return m.hot.RemoveUser(tagCopy, opCopy.params[tagCopy], opCopy.uuid)
-			}, "%s user on %s", "热"+verb+"用户", verb, tagCopy)
-			if err != nil {
-				// Restart fallback failed and rolled the config back to the
-				// pre-batch snapshot: every changed mutation in this batch failed.
-				for _, changed := range pending {
-					if errs[changed.index] == nil {
-						errs[changed.index] = err
+		opCopy := op
+		hotOK, err := m.withRestartFallback(func() error {
+			for _, clientOp := range opCopy.ops {
+				if clientOp.legacy {
+					if clientOp.add {
+						if err := m.hot.AddUser(opCopy.tag, opCopy.params, clientOp.uuid); err != nil {
+							return err
+						}
+					} else if err := m.hot.RemoveUser(opCopy.tag, opCopy.params, clientOp.uuid); err != nil {
+						return err
 					}
+					continue
 				}
-				return errs
+				if clientOp.add {
+					if err := m.hot.AddUserCredential(opCopy.tag, opCopy.params, clientOp.cred); err != nil {
+						return err
+					}
+				} else if err := m.hot.RemoveUserCredential(opCopy.tag, opCopy.params, clientOp.cred); err != nil {
+					return err
+				}
 			}
-			if !hotOK {
-				// Restart loaded the full committed config for all users at once.
-				restarted = true
-				break
+			return nil
+		}, "%s user on %s", "热同步用户", opCopy.tag)
+		if err != nil {
+			// Restart fallback failed and rolled the config back to the
+			// pre-batch snapshot: every changed mutation in this batch failed.
+			for _, changed := range pending {
+				if errs[changed.index] == nil {
+					errs[changed.index] = err
+				}
 			}
+			return errs
+		}
+		if !hotOK {
+			// Restart loaded the full committed config for all users at once.
+			restarted = true
+			break
 		}
 	}
 	return errs

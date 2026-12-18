@@ -497,6 +497,8 @@ func run() error {
 	ps.StartBackgroundTasks(runCtx)
 	mux.Handle("GET /sub/{token}", subSrv)
 	mux.HandleFunc("GET /sub/{token}/rules/{version}/{format}/{name}", subSrv.ServeRuleHTTP)
+	mux.HandleFunc("GET /d/{token}", subSrv.ServeDeviceHTTP)
+	mux.HandleFunc("GET /d/{token}/rules/{version}/{format}/{name}", subSrv.ServeDeviceRuleHTTP)
 
 	// 订阅公开 API（仅凭 token 鉴权，无需管理员登录）。
 	mux.HandleFunc("GET /api/sub/{token}/info", subSrv.HandleSubInfo)

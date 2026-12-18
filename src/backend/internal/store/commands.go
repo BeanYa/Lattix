@@ -191,6 +191,19 @@ func (s *Store) MarkCommandFailedWithError(ctx context.Context, id int64, errMsg
 	return n > 0, err
 }
 
+// RewriteQueuedCommandData 仅在命令仍为 queued 时替换其 payload（用于 Agent 能力
+// 降级后剥离旧排队命令中的设备凭据字段；sent 命令须先 ResetSentCommands）。
+func (s *Store) RewriteQueuedCommandData(ctx context.Context, id int64, data json.RawMessage) (bool, error) {
+	res, err := s.conn.ExecContext(ctx,
+		`UPDATE commands SET data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?`,
+		string(data), id, CommandStatusQueued)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // RecentCommands 取一台服务器最近 limit 条命令（操作日志，§4）。
 // 不返回 payload（可能含 token 等敏感字段）；按 id 降序（最新在前）。
 func (s *Store) RecentCommands(ctx context.Context, serverID int64, limit int) ([]Command, error) {

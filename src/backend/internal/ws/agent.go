@@ -75,9 +75,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 连接发来的合法 frame.chunk 仍会被安全重组（受 16MiB/并发/超时缓冲护栏保护），
 	// 避免单向剥离造成断连重连死循环。
 	agentCapabilities := shared.ParseCapabilities(r.Header.Get(shared.CapabilitiesHeader))
+	auth.Capabilities = agentCapabilities
 	responseHeaders := http.Header{}
 	responseHeaders.Set(protocolHeader, protocolVersion)
-	responseHeaders.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(shared.CapabilityFrameChunkV1))
+	responseHeaders.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(
+		shared.CapabilityFrameChunkV1, shared.CapabilityDeviceCredentialsV1))
 	conn, err := upgrader.Upgrade(w, r, responseHeaders)
 	if err != nil {
 		log.Printf("ws upgrade: %v", err)

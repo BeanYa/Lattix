@@ -40,6 +40,7 @@ type userBundle struct {
 	quanxPolicy   portablePolicy
 	overrides     []nativeTemplateOverride
 	sourceSHA     string
+	linkFallback  string // links 渲染的兜底凭据（用户订阅=用户 UUID；设备订阅不允许回退，置空）
 }
 
 func isSubscriptionFormat(format string) bool {
@@ -139,7 +140,7 @@ func (s *Server) buildUserBundle(ctx context.Context, userID int64, baseURL stri
 		user: user, profile: profile, policy: policy, sourceLabel: sourceLabel, template: template,
 		items: items, nodes: nodes, warnings: warnings, panelShort: panelShort, baseURL: baseURL,
 		cachedRules: cachedRules, mihomoPolicy: mihomoPolicy, singboxPolicy: singboxPolicy,
-		quanxPolicy: quanxPolicy, overrides: overrides, sourceSHA: sourceSHA,
+		quanxPolicy: quanxPolicy, overrides: overrides, sourceSHA: sourceSHA, linkFallback: user.UUID,
 	}, nil
 }
 
@@ -229,12 +230,16 @@ func (s *Server) compileNodesWithCatalog(ctx context.Context, items []proxyItem,
 		if credential == "" {
 			credential = uuid
 		}
-		clash, err := buildProxy(item.node, item.rc, credential)
+		identity := item.credentialEmail
+		if identity == "" {
+			identity = credential
+		}
+		clash, err := buildProxyWithIdentity(item.node, item.rc, credential, identity)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("节点「%s」构造 clash 代理失败：%v", item.node.Name, err))
 			continue
 		}
-		singbox, err := buildSbOutbound(item.node, item.rc, credential)
+		singbox, err := buildSbOutboundWithIdentity(item.node, item.rc, credential, identity)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("节点「%s」构造 sing-box 出站失败：%v", item.node.Name, err))
 			continue
@@ -287,7 +292,7 @@ func (b *userBundle) renderFinalFiles() (map[string]store.SubscriptionFile, map[
 	if err := add("quanx-config", "text/plain; charset=utf-8", renderQuanXConfigPre(b.quanxPolicy).expand(b.nodes), nil); err != nil {
 		return nil, nil, err
 	}
-	if err := add("links", "text/plain; charset=utf-8", renderLinksPre(b.items, b.user.UUID).expand(), nil); err != nil {
+	if err := add("links", "text/plain; charset=utf-8", renderLinksPre(b.items, b.linkFallback).expand(), nil); err != nil {
 		return nil, nil, err
 	}
 	// Native templates replace only their matching renderer. Other formats keep

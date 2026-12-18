@@ -172,7 +172,7 @@ func New(st *store.Store, req ws.AgentRequester, cfg Config) (*Server, error) {
 	s := &Server{
 		st: st, req: req, cfg: cfg, alerter: cfg.Alerter, lifecycle: cfg.Lifecycle,
 		opLog: cfg.OperationLog, reqLog: cfg.RequestLog,
-		onlineUsers:     &OnlineUsersTracker{resolve: onlineUserResolver(st), resolveBatch: onlineUserBatchResolver(st), isRelay: serverRelayFilter(st)},
+		onlineUsers:     &OnlineUsersTracker{resolve: onlineUserResolver(st), resolveBatch: onlineUserBatchResolver(st), resolveDevices: onlineDeviceBatchResolver(st), isRelayServer: serverRelayFilterForServer(st)},
 		events:          newEventBroker(),
 		observes:        progress.NewRegistry(),
 		startedAt:       time.Now(),
@@ -206,6 +206,16 @@ func New(st *store.Store, req ws.AgentRequester, cfg Config) (*Server, error) {
 		OnOnlineUsers: func(serverID int64, users []shared.OnlineUserStat, now time.Time) {
 			s.onlineUsers.ApplySnapshot(serverID, users, now)
 			s.publishResourceChange(EventTopicUsers)
+		},
+		OnAgentCapabilitiesChanged: func(ctx context.Context, serverID int64) {
+			// Agent 能力变化（旧 Agent 升级/降级）：全量重发布订阅，使设备专属订阅
+			// 覆盖范围与节点/端点设备凭据同步更新。
+			s.publishResourceChange(EventTopicServers, EventTopicUsers)
+			if s.subscriptions != nil {
+				if err := s.subscriptions.EnqueueCatalogUsers(ctx, ""); err != nil {
+					log.Printf("panel: enqueue subscriptions after capability change server %d: %v", serverID, err)
+				}
+			}
 		},
 		OnServerTestCompleted: func(ctx context.Context, serverID int64, taskID string) {
 			s.onServerTestCompleted(ctx, serverID, taskID)
@@ -288,7 +298,7 @@ func (s *Server) ObserverRegistry() *progress.Registry {
 // 未显式构造时惰性初始化，避免零值 Server 上误用解引用。
 func (s *Server) OnlineUsers() *OnlineUsersTracker {
 	if s.onlineUsers == nil {
-		s.onlineUsers = &OnlineUsersTracker{resolve: onlineUserResolver(s.st), resolveBatch: onlineUserBatchResolver(s.st), isRelay: serverRelayFilter(s.st)}
+		s.onlineUsers = &OnlineUsersTracker{resolve: onlineUserResolver(s.st), resolveBatch: onlineUserBatchResolver(s.st), resolveDevices: onlineDeviceBatchResolver(s.st), isRelayServer: serverRelayFilterForServer(s.st)}
 	}
 	return s.onlineUsers
 }
@@ -573,6 +583,21 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerRPC(mux, http.MethodGet, "/api/user/subscription-preview",
 		rpcRouteOptions{Auth: true, AllowedQuery: []string{"user_id", "format", "stage"}},
 		s.handleUserSubscriptionPreview)
+	s.registerRPC(mux, http.MethodGet, "/api/user/online-detail",
+		rpcRouteOptions{Auth: true, AllowedQuery: []string{"user_id"}},
+		s.handleUserOnlineDetail)
+	s.registerRPC(mux, http.MethodPost, "/api/user/device/create",
+		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"user_id", "name"}},
+		s.handleCreateUserDevice)
+	s.registerRPC(mux, http.MethodPost, "/api/user/device/rename",
+		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"device_id", "name"}},
+		s.handleRenameUserDevice)
+	s.registerRPC(mux, http.MethodPost, "/api/user/device/revoke",
+		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"device_id"}},
+		s.handleRevokeUserDevice)
+	s.registerRPC(mux, http.MethodPost, "/api/user/device/regenerate",
+		rpcRouteOptions{Auth: true, CSRF: true, Idempotent: true, SafeBodyFields: []string{"device_id"}},
+		s.handleRegenerateUserDevice)
 
 	s.registerRPC(mux, http.MethodGet, "/api/subscription/categories", rpcRouteOptions{Auth: true, ETag: true}, s.handleSubscriptionCategories)
 	s.registerRPC(mux, http.MethodGet, "/api/subscription/templates", rpcRouteOptions{Auth: true, ETag: true}, s.handleSubscriptionTemplates)

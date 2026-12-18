@@ -858,7 +858,16 @@ export interface SubUser {
   id: number
   name: string
   uuid: string
+  /** 兼容字段：跨节点去重后的在线 IP 数。 */
   online_connections: number
+  /** 跨节点去重在线 IP 数；无可信样本时为 null。 */
+  online_ip_count?: number | null
+  /** 跨节点去重在线设备数（仅已识别设备）；无可信样本时为 null。 */
+  online_device_count?: number | null
+  online_unidentified?: boolean
+  online_unidentified_ip_count?: number
+  online_has_sample?: boolean
+  online_updated_at?: string | null
   sub_token: string
   sub_url: string
   sub_links_url: string
@@ -1474,6 +1483,69 @@ export interface TrafficStatsOverview {
   top_servers: TrafficStatTopItem[]
   top_users: TrafficStatTopItem[]
   traffic_quota: TrafficQuotaSummary
+  online_connections?: number | null
+  online_connections_by_server?: Record<string, number> | null
+  online_devices?: number | null
+  online_devices_by_server?: Record<string, number> | null
+  online_has_sample?: boolean
+}
+
+export interface UserDeviceIPDetail {
+  index: number
+  address: string
+  nodes: string[]
+  last_active_at?: string | null
+  last_active_kind?: 'active' | 'reported' | ''
+}
+
+export interface UserDeviceDetail {
+  id: number
+  public_id: string
+  name: string
+  sub_url: string
+  sub_links_url: string
+  generation_status: 'pending' | 'ready' | 'error' | string
+  generation_error?: string
+  sync_error?: string
+  online: boolean | null
+  ip_count: number
+  address_hidden?: boolean
+  servers?: string[]
+  last_active_at?: string | null
+  last_active_kind?: 'active' | 'reported' | ''
+  ips: UserDeviceIPDetail[]
+  created_at: string
+}
+
+export interface UserOnlineServerFreshness {
+  server_id: number
+  alias: string
+  updated_at?: string | null
+  fresh: boolean
+}
+
+export interface UserOnlineCoverage {
+  device_identifiable: boolean
+  supported_servers: number
+  unsupported_servers: Array<{ server_id: number; alias: string; reason: string }>
+  external_sources: boolean
+  notes: string[]
+}
+
+export interface UserOnlineDetail {
+  user_id: number
+  generated_at: string
+  freshness_seconds: number
+  online_has_sample: boolean
+  updated_at?: string | null
+  online_ip_count: number | null
+  online_device_count: number | null
+  online_unidentified: boolean
+  online_unidentified_ip_count: number
+  devices: UserDeviceDetail[]
+  unidentified_ips: UserDeviceIPDetail[]
+  servers: UserOnlineServerFreshness[]
+  coverage: UserOnlineCoverage
 }
 
 export interface TrafficStatBreakdownRow {

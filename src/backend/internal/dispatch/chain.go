@@ -273,11 +273,17 @@ func (d *Dispatcher) advanceChain(ctx context.Context, chainID int64) {
 				log.Printf("dispatch: chain %d node %d users: %v", chainID, node.ID, err)
 				return
 			}
+			clients, clientErr := d.nodeDeviceClients(ctx, exit.ServerID, node.ID)
+			if clientErr != nil {
+				log.Printf("dispatch: chain %d node %d device clients: %v", chainID, node.ID, clientErr)
+				return
+			}
 			payload := shared.ApplyNodePayload{
 				RevisionID:     revisionID,
 				NodeID:         node.ID,
 				Config:         vc,
 				UserUUIDs:      uuids,
+				Clients:        clients,
 				DestCandidates: d.opts.DestCandidates,
 			}
 			// NAT 受限直连机总是携带监听侧候选（自动挑选 + 手动端口段内校验，§21）。

@@ -182,6 +182,42 @@ func (s *Server) loadPublishedSubscriptionFile(ctx context.Context, userID int64
 	return file, `"` + hex.EncodeToString(sum[:]) + `"`, nil
 }
 
+func (s *Server) invalidateDeviceFiles(deviceID int64) {
+	// 设备文件缓存使用负 userID 作为隔离命名空间：与用户缓存互不覆盖/失效。
+	s.publishedDeviceFiles.invalidateUser(-deviceID)
+}
+
+// InvalidateDeviceFiles 供面板撤销设备时清除其文件缓存。
+func (s *Server) InvalidateDeviceFiles(deviceID int64) {
+	s.invalidateDeviceFiles(deviceID)
+}
+
+func (s *Server) loadDeviceSubscriptionFile(ctx context.Context, deviceID int64, format string) (store.SubscriptionFile, string, error) {
+	key := publishedFileKey{userID: -deviceID, format: format}
+	for attempt := 0; attempt < 4; attempt++ {
+		if file, etag, ok := s.publishedDeviceFiles.get(key); ok {
+			return file, etag, nil
+		}
+		gen := s.publishedDeviceFiles.generationFor(-deviceID)
+		file, err := s.st.PublishedDeviceSubscriptionFile(ctx, deviceID, format)
+		if err != nil {
+			return store.SubscriptionFile{}, "", err
+		}
+		sum := sha256.Sum256(file.Content)
+		etag := `"` + hex.EncodeToString(sum[:]) + `"`
+		current, _ := s.publishedDeviceFiles.putIfGeneration(key, file, etag, gen)
+		if current {
+			return file, etag, nil
+		}
+	}
+	file, err := s.st.PublishedDeviceSubscriptionFile(ctx, deviceID, format)
+	if err != nil {
+		return store.SubscriptionFile{}, "", err
+	}
+	sum := sha256.Sum256(file.Content)
+	return file, `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
 type ruleArtifactsCacheEntry struct {
 	key     string
 	mihomo  []byte

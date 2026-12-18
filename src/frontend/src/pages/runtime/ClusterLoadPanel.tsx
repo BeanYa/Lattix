@@ -6,6 +6,7 @@ import {
   CheckCircle2Icon,
   GaugeIcon,
   InfoIcon,
+  UsersRoundIcon,
   WaypointsIcon,
 } from 'lucide-react'
 
@@ -92,10 +93,13 @@ function NodeDistribution({
               : '暂无节点'}
           </span>
         </div>
-        <div className="rt-cl-legend" aria-label="图例">
+        <div
+          className="rt-cl-legend"
+          aria-label={view.onlineSample === false ? '图例（在线读数为暂无样本）' : '图例'}
+        >
           <span>
             <i className="is-conn" aria-hidden="true" />
-            连接占比
+            在线 IP 占比
           </span>
           <span>
             <i className="is-traffic" aria-hidden="true" />
@@ -113,14 +117,15 @@ function NodeDistribution({
         <>
           <div className="rt-cl-nodes-cols" aria-hidden="true">
             <span>节点</span>
-            <span>连接 / {label}占比</span>
-            <span>连接</span>
+            <span>在线 IP / {label}占比</span>
+            <span>在线 IP</span>
             <span>{label}</span>
           </div>
           <div className="rt-cl-nodes-list">
             {visibleNodes.map((node) => {
               const status = nodeStatusLabel(node)
               const connectionsText = view.hasConnectionData ? formatCount(node.connections) : '—'
+              const devicesText = view.hasDeviceData ? formatCount(node.devices) : '—'
               const trafficText =
                 view.trafficBasis !== 'none' ? humanizeBytes(node.trafficBytes) : '—'
               return (
@@ -137,7 +142,7 @@ function NodeDistribution({
                     setTip({ node, anchor: anchorFromElement(event.currentTarget) })
                   }
                   onBlur={() => setTip(null)}
-                  aria-label={`${node.label}，${status}，在线连接 ${connectionsText}，${label} ${trafficText}${node.hotspot ? '，热点节点' : ''}。点击查看该节点流量下钻`}
+                  aria-label={`${node.label}，${status}，在线 IP ${connectionsText}，在线设备 ${devicesText}，${label} ${trafficText}${node.hotspot ? '，热点节点' : ''}。点击查看该节点流量下钻`}
                 >
                   <span className="rt-cl-node-name">
                     <i
@@ -250,11 +255,23 @@ function NodeDistribution({
           </div>
           <dl className="rt-tip-grid">
             <div>
-              <dt>在线连接</dt>
+              <dt>在线 IP</dt>
               <dd>
                 {view.hasConnectionData
                   ? `${formatCount(tip.node.connections)} · ${formatSharePercent(tip.node.connectionShare)}`
-                  : '暂无连接数据'}
+                  : view.onlineSample === false
+                    ? '暂无在线样本'
+                    : '暂无 IP 数据'}
+              </dd>
+            </div>
+            <div>
+              <dt>在线设备</dt>
+              <dd>
+                {view.hasDeviceData
+                  ? `${formatCount(tip.node.devices)} · ${formatSharePercent(tip.node.deviceShare)}`
+                  : view.onlineSample === false
+                    ? '暂无在线样本'
+                    : '暂无设备数据'}
               </dd>
             </div>
             <div>
@@ -305,7 +322,7 @@ function HotspotBanner({ view }: { view: ClusterLoadView }) {
       shares.push(`${label} ${formatSharePercent(hotspot.trafficShare)}`)
     }
     if (hotspot.connectionShare > CLUSTER_HOTSPOT_THRESHOLD) {
-      shares.push(`连接 ${formatSharePercent(hotspot.connectionShare)}`)
+      shares.push(`在线 IP ${formatSharePercent(hotspot.connectionShare)}`)
     }
     return (
       <div className="rt-cl-hotspot" data-tone="warn" role="status">
@@ -333,12 +350,23 @@ function HotspotBanner({ view }: { view: ClusterLoadView }) {
     )
   }
   if (view.totals.trafficBytes <= 0 && view.totals.connections <= 0) {
+    if (view.onlineSample === false) {
+      return (
+        <div className="rt-cl-hotspot" data-tone="muted" role="status">
+          <InfoIcon aria-hidden="true" />
+          <p>
+            <strong>暂无在线样本</strong>
+            <span>尚未收到可信在线遥测样本；产生流量或收到遥测后自动评估热点倾斜</span>
+          </p>
+        </div>
+      )
+    }
     return (
       <div className="rt-cl-hotspot" data-tone="muted" role="status">
         <InfoIcon aria-hidden="true" />
         <p>
           <strong>暂无流量与连接数据</strong>
-          <span>产生流量或在线连接后自动评估热点倾斜</span>
+          <span>产生流量或在线 IP/设备后自动评估热点倾斜</span>
         </p>
       </div>
     )
@@ -348,7 +376,7 @@ function HotspotBanner({ view }: { view: ClusterLoadView }) {
     parts.push(`最大节点流量占比 ${formatSharePercent(view.totals.peakTrafficShare)}`)
   }
   if (view.hasConnectionData && view.totals.nodeConnections > 0) {
-    parts.push(`连接占比 ${formatSharePercent(view.totals.peakConnectionShare)}`)
+    parts.push(`在线 IP 占比 ${formatSharePercent(view.totals.peakConnectionShare)}`)
   }
   return (
     <div className="rt-cl-hotspot" data-tone="ok" role="status">
@@ -381,8 +409,15 @@ export function ClusterLoadPanel({
     ? `近窗峰值 ${formatByteRate(view.totals.bandwidthPeakBps)}`
     : '暂无趋势采样'
   const connectionsDetail = view.hasConnectionData
-    ? `节点实例 ${formatCount(view.totals.nodeConnections)} · 跨节点去重`
-    : '暂无连接遥测'
+    ? `跨节点按 用户+IP 去重 · 节点内合计 ${formatCount(view.totals.nodeConnections)}`
+    : view.onlineSample === false
+      ? '暂无在线样本'
+      : '暂无在线 IP 遥测'
+  const devicesDetail = view.hasDeviceData
+    ? `跨节点按 用户+设备 去重 · 节点内合计 ${formatCount(view.totals.nodeDevices)}`
+    : view.onlineSample === false
+      ? '暂无在线样本'
+      : '暂无在线设备遥测'
   const nodeDetail =
     view.totals.peakConnectionNode && view.totals.peakConnections > 0
       ? `峰值 ${view.totals.peakConnectionNode.label} · ${view.totals.activeNodes}/${view.totals.nodesTotal} 节点在线`
@@ -490,15 +525,23 @@ export function ClusterLoadPanel({
             <div className="rt-cl-kpi">
               <dt>
                 <WaypointsIcon aria-hidden="true" />
-                在线连接
+                在线 IP
               </dt>
               <dd>{view.hasConnectionData ? formatCount(view.totals.connections) : '—'}</dd>
               <small title={connectionsDetail}>{connectionsDetail}</small>
             </div>
             <div className="rt-cl-kpi">
               <dt>
+                <UsersRoundIcon aria-hidden="true" />
+                在线设备
+              </dt>
+              <dd>{view.hasDeviceData ? formatCount(view.totals.devices) : '—'}</dd>
+              <small title={devicesDetail}>{devicesDetail}</small>
+            </div>
+            <div className="rt-cl-kpi">
+              <dt>
                 <ArrowDownUpIcon aria-hidden="true" />
-                单节点连接
+                单节点 IP
               </dt>
               <dd>
                 {view.hasConnectionData
@@ -523,11 +566,12 @@ export function ClusterLoadPanel({
       </div>
 
       <p className="rt-note rt-cl-note">
-        综合负载取「配额使用率 / 流量倾斜度 /
-        连接倾斜度」中的最高压力值（木桶短板口径，缺失维度不参与；单节点集群倾斜度按 0 计）。
-        倾斜度按各节点相对均衡分布的偏离折算；任一节点流量或连接占比超过 60%
-        记为热点，状态至少为「偏高」。 实时带宽按所选趋势粒度折算为桶平均速率；在线连接跨节点按
-        用户+IP 去重，节点连接为节点内去重计数。
+        综合负载取「配额使用率 / 流量倾斜度 / 在线 IP
+        倾斜度」中的最高压力值（木桶短板口径，缺失维度不参与；单节点集群倾斜度按 0 计）。
+        倾斜度按各节点相对均衡分布的偏离折算；任一节点流量或在线 IP 占比超过 60%
+        记为热点，状态至少为「偏高」。 实时带宽按所选趋势粒度折算为桶平均速率；在线 IP 跨节点按
+        用户+IP 去重、在线设备跨节点按 用户+设备 去重，单节点读数为节点内去重计数，
+        不将各节点数相加作为全局数；尚无新鲜在线样本时在线读数显示 —（暂无样本），不会当成真实 0。
       </p>
     </section>
   )

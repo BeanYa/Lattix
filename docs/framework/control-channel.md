@@ -43,6 +43,19 @@ Panel 生命周期为 `startup|active|updating|faulted`；每个 Agent 的连接
 
 读模型：每连接读循环只负责读取、续期与投递，业务信封由独立的 handlerPump goroutine 顺序消费（连接内保序，连接之间并发），回执落库等慢处理不阻塞读取与续期；上行处理队列 256 缓冲，写满按慢连接断开，未处理消息由 Agent 重连后补发。下行由每连接 writePump 串行写出：发送队列满时按背压返回可重试错误，Dispatcher 暂停本轮投递并在收到回执或短退避后继续，不再因瞬态背压踢断连接。业务命令门控在 dispatch 层统一下发入口执行（`src/backend/internal/dispatch` 的 `isBusinessCommand`）：面板处于 startup/faulted 时拒投 14 类业务命令，命令滞留 queued，待面板就绪后补发；握手、回执、上报等非业务信封不受影响。
 
+### 能力协商（frame_chunk_v1 / device_credentials_v1）
+
+除分片外，握手能力头还声明 `device_credentials_v1`：表示 Agent 支持按 node tag 分组的设备专属凭据字段（`node.apply.clients` / `user.add.clients` / `user.remove.clients`，协议凭据 ID 与 Xray 统计 email 分离）、`user.add.sync_clients=true` 的节点业务客户端权威同步（`users` 旧用户 UUID + `clients` 设备凭据，保留 `tunnel:*` 技术身份并清除未列出/已停用/已删除/已解除分配/已撤销的条目）并上报在线源 `last_seen`。Panel 记录各服务器最近一次握手能力（`servers.agent_capabilities`），仅向声明该能力的 Agent 下发设备凭据；旧 Agent 明确降级：设备专属订阅跳过其节点并在快照 warnings/明细覆盖范围说明，旧用户凭据与旧订阅继续工作。能力变化（升级/降级）时 Panel 重算相关共享端点并重发布订阅快照；新 Agent 每次重连都会下发节点 `sync_clients` 权威期望状态并重算全部已引用共享端点（配置未变时 Agent 幂等复用进程），覆盖离线/派发失败/命令丢失后的设备与旧用户凭据漏删。设备撤销接口在凭据移除与共享端点 reconcile 全部成功后才返回完成，失败返回错误并保留可重试状态（重复撤销会继续扇出/重算，绝不假报成功）。
+
+### 能力协商（sync_chunks_v1 / 权威同步代际）
+
+在 `device_credentials_v1` 基础上，新 Agent 另声明 `sync_chunks_v1`，用于单节点或单共享端点自身期望状态超过 16MiB 协议硬上限时的应用层分段同步：
+
+- Panel 在 `Dispatcher.send` 按**实际序列化信封字节量**判定；超过 16MiB 时，若服务器最近握手声明 `sync_chunks_v1`，把单条逻辑命令的完整 `Data` 按 240KiB 原始分片（base64 后序列化信封约 328KiB，仍低于 frame_chunk 512KiB 阈值）拆成独立控制的 `sync.chunk` 信封（`transfer_id=原 request_id`、`original_type/request_id/trace_id`、目标 `target_kind/id`、`generation`、分片序号/总数/总字节/sha256 摘要）。原逻辑命令在 `commands` 表仍为单行，状态机/重试/回执匹配语义不变；分片信封不入库。
+- Agent 侧 `sync.chunk` 为瞬态队列项（不写盘）；协调器归属整个 Agent 生命周期（出队值拷贝共享同一指针），已应用目标的代际/摘要/回执缓存持久化到 state 同目录 `sync-state.json`（有界 4096 目标），即使进程重启后执行持久化旧队列命令仍拒绝旧代际；分段写入临时目录并按单传输 512MiB、4096 片、活跃传输 16 个、总暂存 576MiB、10 分钟过期等上限有界暂存；收齐后校验总字节与 sha256，再以原 `type/request_id` 原子执行正常命令并回传捕获的回执；校验/元数据/资源超限显式按原命令回执错误，绝不截断、把部分集合当全量或静默丢弃。旧 Agent 未声明能力时超大命令显式失败（frame too large），不会切分发送。
+- 每个节点 `user.add sync_clients=true` 与每个共享端点 `shared-endpoint.apply` 均携带由 `sync_generations(server_id, scope)` 原子自增的单调 `sync_generation`。节点快照在单个 SQLite 写事务内先自增代际再读取用户/设备清单（读取失败回滚、不下发空集合）；共享端点正常 reconcile 与 rollback cleanup 共用 `endpointApplyMu` 串行化（锁序 `rollbackMu → endpointApplyMu`，Flush/网络在锁外）。支持设备凭据的节点只使用权威 `sync_clients`（不再并排增量 `add_user/remove_user`），能力可用的 Agent 重连前会把队列中残留的旧 user 命令显式标记 superseded。Agent 以 `(target_kind,target_id)` 记住已应用代际与载荷摘要：低于已应用代际（含旧的无代际全量同步）返回 `CONFLICT` 拒绝；同代同摘要幂等重放缓存回执不重复应用；同代不同摘要返回 `CONFLICT`；成功应用后缓存回执支持回执丢失重试。节点/共享端点按目标独立成命令并各自带代际，孤儿节点或单端点超大不会阻塞其他目标。设备/用户生命周期变更（增删设备、撤销、停权/恢复、解除分配、删除）会为受影响节点生成新代际权威同步屏障，节点应用/共享端点/新增队列不再依赖易丢失的增量命令。
+- 能力降级（Agent 重连声明不含 `device_credentials_v1`）时，Panel 在 Flush 前处理排队命令：权威 `sync_clients`/纯设备命令显式失败并写入 `commands.error`；旧 `add/remove_user` 剥离 `clients/users/sync_clients/sync_generation` 后仅保留旧 UUID 作用；`apply_node` 剥离 `clients`；含设备身份或设备路由的 `shared-endpoint.apply` 取消并由能力变更分支以旧格式重建（不向旧 Agent 发送不可识别字段）。升级/新版重连先取消旧端点快照命令，再用新代际重算全部已引用端点。
+
 ### 大帧分片（frame_chunk_v1）
 
 WS 握手时双方通过 HTTP 头 `X-Lattix-Capabilities: frame_chunk_v1` 声明能力（Agent 在请求头声明，Panel 在响应头声明）；旧对端会自然忽略未知头，握手后仍按 1 MiB 单帧语义运行。协商成功时：

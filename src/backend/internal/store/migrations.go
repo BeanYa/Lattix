@@ -45,7 +45,11 @@ import (
 // base_url（按需渲染 -pre 预览时保持原发布地址语义）。
 // v42: 自动编排触发器改造——chain_hop_graph_nodes 新增 trigger_config（JSON，默认 '{}'）；
 // 一次性清理上一跳/下一跳超时触发器及其孤儿备选节点，并同步清理编排模板。
-const schemaVersion = 42
+// v43: 在线 IP 与在线设备（事项 26）——users 设备表 user_devices 与设备专属订阅
+// 快照表（随 Schema 建表）；servers.agent_capabilities 记录握手能力（旧 Agent 明确降级）。
+// v44: 权威同步代际表 sync_generations（随 Schema 幂等建表），用于节点/共享端点全量
+// 期望状态的旧版本保护；旧库启动时由 Schema 的 IF NOT EXISTS 自动补齐。
+const schemaVersion = 44
 
 type columnMigration struct {
 	name       string
@@ -100,6 +104,7 @@ func migrateSchema(tx sqlTx) error {
 	serversAdded, err := ensureColumns(tx, "servers", []columnMigration{
 		{"config_drift", "INTEGER NOT NULL DEFAULT 0"},
 		{"agent_version", "TEXT"},
+		{"agent_capabilities", "TEXT NOT NULL DEFAULT ''"},
 		{"address", "TEXT NOT NULL DEFAULT ''"},
 		{"learned_addr", "TEXT NOT NULL DEFAULT ''"},
 		{"nic_addresses", "TEXT NOT NULL DEFAULT ''"},
@@ -310,6 +315,11 @@ func migrateSchema(tx sqlTx) error {
 		return err
 	}
 	if err := migrateLegacyOrchestrationTriggers(tx); err != nil {
+		return err
+	}
+	if _, err := ensureColumns(tx, "user_devices", []columnMigration{
+		{"sync_error", "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
 		return err
 	}
 	return migratePerformanceIndexes(tx)

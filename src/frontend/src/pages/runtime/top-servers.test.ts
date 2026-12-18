@@ -250,3 +250,31 @@ describe('formatServerShare', () => {
     expect(formatServerShare(Number.NaN)).toBe('0.0%')
   })
 })
+
+describe('buildTopServersView online_has_sample', () => {
+  const servers = [server(1), server(2)]
+  const items = [item(1, 'node-1', 300, 700), item(2, 'node-2', 200, 300)]
+
+  it('online_has_sample=false 时在线列返回 null（暂无样本）而非 0', () => {
+    const view = buildTopServersView(items, servers, { '1': 0, '2': 0 }, { '1': 0, '2': 0 }, false)
+    expect(view.onlineSample).toBe(false)
+    expect(view.hasData).toBe(true)
+    expect(view.rows.every((row) => row.connections === null && row.devices === null)).toBe(true)
+  })
+
+  it('online_has_sample=true 且确为 0 时保留真实 0', () => {
+    const view = buildTopServersView(items, servers, { '1': 0, '2': 0 }, { '1': 0, '2': 0 }, true)
+    expect(view.onlineSample).toBe(true)
+    expect(view.rows[0].connections).toBe(0)
+    expect(view.rows[0].devices).toBe(0)
+  })
+
+  it('旧后端缺 online_has_sample：有 map 用 map，无 map 显示暂无数据', () => {
+    const withMaps = buildTopServersView(items, servers, { '1': 5 }, { '1': 2 })
+    expect(withMaps.onlineSample).toBeNull()
+    expect(withMaps.rows[0].connections).toBe(5)
+    expect(withMaps.rows[0].devices).toBe(2)
+    const noMaps = buildTopServersView(items, servers)
+    expect(noMaps.rows.every((row) => row.connections === null && row.devices === null)).toBe(true)
+  })
+})

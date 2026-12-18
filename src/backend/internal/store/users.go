@@ -162,6 +162,18 @@ func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
 	return u, nil
 }
 
+// UserByUUID 按 Xray 用户 UUID 查找用户。
+func (s *Store) UserByUUID(ctx context.Context, userUUID string) (*User, error) {
+	u, err := scanUser(s.conn.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE uuid = ?`, userUUID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query user by uuid: %w", err)
+	}
+	return u, nil
+}
+
 // UserBySubToken 按 sub_token 查找用户（订阅端点，§9）。
 func (s *Store) UserBySubToken(ctx context.Context, subToken string) (*User, error) {
 	u, err := scanUser(s.conn.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE sub_token = ?`, subToken))
@@ -181,6 +193,10 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	deviceCandidates, err := userDeviceBlobCandidatesTx(ctx, tx, id)
+	if err != nil {
+		return fmt.Errorf("delete user: %w", err)
+	}
 	for _, q := range []string{
 		`DELETE FROM user_chain_assignments WHERE user_id = ?`,
 		`DELETE FROM user_external_subscriptions WHERE user_id = ?`,
@@ -193,6 +209,13 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 		`DELETE FROM subscription_group_credentials WHERE user_id = ?`,
 		`DELETE FROM user_subscription_profiles WHERE user_id = ?`,
 		`DELETE FROM user_nodes WHERE user_id = ?`,
+		`DELETE FROM device_subscription_rule_files WHERE snapshot_id IN
+			(SELECT ds.id FROM device_subscription_snapshots ds JOIN user_devices d ON d.id = ds.device_id WHERE d.user_id = ?)`,
+		`DELETE FROM device_subscription_files WHERE snapshot_id IN
+			(SELECT ds.id FROM device_subscription_snapshots ds JOIN user_devices d ON d.id = ds.device_id WHERE d.user_id = ?)`,
+		`DELETE FROM published_device_subscription_snapshots WHERE device_id IN (SELECT id FROM user_devices WHERE user_id = ?)`,
+		`DELETE FROM device_subscription_snapshots WHERE device_id IN (SELECT id FROM user_devices WHERE user_id = ?)`,
+		`DELETE FROM user_devices WHERE user_id = ?`,
 		// SQLite 未开启 foreign_keys，手工级联分组成员（分组视图不再含已删用户）。
 		`DELETE FROM user_group_members WHERE user_id = ?`,
 		`DELETE FROM users WHERE id = ?`,
@@ -200,6 +223,9 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 		if _, err := tx.ExecContext(ctx, q, id); err != nil {
 			return fmt.Errorf("delete user: %w", err)
 		}
+	}
+	if err := pruneCandidateSubscriptionBlobsTx(ctx, tx, deviceCandidates); err != nil {
+		return fmt.Errorf("delete user: %w", err)
 	}
 	return tx.Commit()
 }

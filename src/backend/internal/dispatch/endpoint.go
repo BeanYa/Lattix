@@ -28,10 +28,22 @@ func (d *Dispatcher) reconcileSharedEndpoint(ctx context.Context, endpointID, re
 			d.Flush(ctx, flushServer)
 		}
 	}()
+	endpoint, err := d.st.SharedEndpointByID(ctx, endpointID)
+	if err != nil {
+		return err
+	}
+	generation, err := d.st.NextSyncGeneration(ctx, endpoint.ServerID, fmt.Sprintf("endpoint:%d", endpointID))
+	if err != nil {
+		return err
+	}
 	_, server, payload, skip, err := d.prepareSharedEndpointPayload(ctx, endpointID, revisionID, realizedPayload)
 	if err != nil || skip {
 		return err
 	}
+	if d.testEndpointSnapshotAfterRead != nil {
+		d.testEndpointSnapshotAfterRead("reconcile", endpointID)
+	}
+	payload.SyncGeneration = generation
 	if err := d.efsm.Transition(ctx, endpointID, store.EndpointStatusApplying, "下发端点部署命令", nil); err != nil {
 		return err
 	}
@@ -118,6 +130,18 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 		for _, uuid := range uuids {
 			payload.Clients = append(payload.Clients, shared.ClientCredential{ID: uuid, Email: uuid})
 		}
+		if server.SupportsDeviceCredentials() {
+			deviceChains, err := d.st.CatalogServiceEndpointDeviceChains(ctx, endpointID, time.Now())
+			if err != nil {
+				return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
+			}
+			for _, item := range deviceChains {
+				payload.Clients = append(payload.Clients, shared.ClientCredential{
+					ID:    store.DeviceCredential(item.Secret, fmt.Sprintf("chain:%d", item.ChainID)),
+					Email: shared.FormatDeviceIdentityForProtocol(endpoint.Protocol, item.PublicID, item.ChainID),
+				})
+			}
+		}
 		sort.Slice(payload.Clients, func(i, j int) bool { return payload.Clients[i].Email < payload.Clients[j].Email })
 		return endpoint, server, payload, false, nil
 	}
@@ -141,6 +165,13 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 	assignmentsByChain := map[int64][]store.UserChainAssignment{}
 	for _, assignment := range assignments {
 		assignmentsByChain[assignment.ChainID] = append(assignmentsByChain[assignment.ChainID], assignment)
+	}
+	var deviceRoutes map[int64][]store.DeviceChain
+	if server.SupportsDeviceCredentials() {
+		deviceRoutes, err = d.st.CatalogEndpointDeviceRoutes(ctx, endpointID, time.Now(), stagedIDs...)
+		if err != nil {
+			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
+		}
 	}
 	chains, err := d.st.ListChains(ctx)
 	if err != nil {
@@ -183,6 +214,14 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 			identity := assignment.Identity()
 			payload.Clients = append(payload.Clients, shared.ClientCredential{
 				ID: assignment.AccessUUID, Email: identity,
+			})
+			route.Users = append(route.Users, identity)
+		}
+		for _, item := range deviceRoutes[chain.ID] {
+			identity := shared.FormatDeviceIdentityForProtocol(endpoint.Protocol, item.PublicID, chain.ID)
+			payload.Clients = append(payload.Clients, shared.ClientCredential{
+				ID:    store.DeviceCredential(item.Secret, fmt.Sprintf("chain:%d", chain.ID)),
+				Email: identity,
 			})
 			route.Users = append(route.Users, identity)
 		}
@@ -243,7 +282,17 @@ func (d *Dispatcher) prepareSharedEndpointPayload(ctx context.Context, endpointI
 		if err != nil {
 			return nil, nil, shared.ApplySharedEndpointPayload{}, false, err
 		}
-		if bytes.Equal(current, realizedPayload) {
+		// 代际字段属于每次 reconcile 的运行时代际元数据，不参与“期望状态是否一致”
+		// 判定：确认于旧命令的 payload 带旧 generation，需归一化为 0 再比较。
+		normalized := realizedPayload
+		var confirmed shared.ApplySharedEndpointPayload
+		if json.Unmarshal(realizedPayload, &confirmed) == nil {
+			confirmed.SyncGeneration = 0
+			if raw, normalizeErr := json.Marshal(confirmed); normalizeErr == nil {
+				normalized = raw
+			}
+		}
+		if bytes.Equal(current, normalized) {
 			return endpoint, server, payload, true, nil
 		}
 	}

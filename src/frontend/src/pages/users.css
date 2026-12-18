@@ -218,7 +218,7 @@
 
 .cg-user-metrics {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 9px 10px;
   margin: 0;
   border-top: 1px solid var(--panel-rule);
@@ -239,9 +239,9 @@
 .cg-user-metric dt {
   color: var(--panel-ink-3);
   font-family: var(--font-display);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 620;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   line-height: 1.3;
 }
 
@@ -250,7 +250,7 @@
   min-width: 0;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  gap: 2px 6px;
   margin: 0;
   color: var(--panel-ink);
   font-family: var(--font-display);
@@ -258,6 +258,51 @@
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.cg-user-metric-online dd {
+  min-height: 18px;
+}
+
+.cg-user-online-extra {
+  color: var(--panel-ink-3);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.25;
+}
+
+.cg-user-online-detail {
+  display: inline-flex;
+  align-self: flex-end;
+  align-items: center;
+  gap: 2px;
+  min-height: 44px;
+  margin: -6px 0 -6px auto;
+  padding: 0 4px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm, 10px);
+  background: transparent;
+  color: var(--panel-signal);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+
+.cg-user-online-detail:hover {
+  background: var(--panel-signal-soft);
+}
+
+.cg-user-online-detail:focus-visible {
+  outline: 2px solid var(--panel-focus);
+  outline-offset: 1px;
+}
+
+.cg-user-online-detail svg {
+  width: 14px;
+  height: 14px;
 }
 
 .cg-user-traffic-pair {
@@ -617,5 +662,11 @@
 @media (max-width: 860px) {
   .cg-user-sub {
     max-width: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .cg-user-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

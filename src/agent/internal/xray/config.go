@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 
 	"lattix/shared"
@@ -146,7 +147,8 @@ func mutateInboundUsers(raw json.RawMessage, uuid string, add bool, p shared.Use
 		}
 	}
 	list, changed := mutateUserList(list, p, settings, uuid, add)
-	if !changed {
+	list, denyChanged := ensureDenyAccounts(protocol, list)
+	if !changed && !denyChanged {
 		return raw, false
 	}
 	c, err := json.Marshal(list)
@@ -169,13 +171,40 @@ func mutateInboundUsers(raw json.RawMessage, uuid string, add bool, p shared.Use
 // mutateUserList 增删用户列表中该 uuid 的条目（幂等）。
 // 匹配键：clients 条目按 email（与 RemoveUserOperation 一致），accounts 条目按 user。
 func mutateUserList(list []json.RawMessage, p shared.UserNodeParams, settings map[string]json.RawMessage, uuid string, add bool) ([]json.RawMessage, bool) {
+	return mutateCredentialList(list, p, settings, shared.ClientCredential{ID: uuid, Email: uuid}, add)
+}
+
+// mutateCredentialList 增删一条带独立凭据/统计身份的条目（幂等）。匹配按统计身份
+// （Email；socks/http accounts 以 user 字段承载身份）；add 使用 clientCredentialEntry
+// 使 ID 与 email 分离，remove 只需要 Email 匹配。
+func mutateCredentialList(list []json.RawMessage, p shared.UserNodeParams, settings map[string]json.RawMessage, credential shared.ClientCredential, add bool) ([]json.RawMessage, bool) {
+	key := credential.Email
+	if key == "" {
+		key = credential.ID
+	}
+	if key == "" {
+		return list, false
+	}
 	idx := -1
 	for i, c := range list {
 		var probe struct {
 			Email string `json:"email"`
 			User  string `json:"user"`
 		}
-		if json.Unmarshal(c, &probe) == nil && (probe.Email == uuid || probe.User == uuid) {
+		if json.Unmarshal(c, &probe) != nil {
+			continue
+		}
+		if probe.Email == key || probe.User == key {
+			idx = i
+			break
+		}
+		// SOCKS/HTTP 安全身份与标准冒号身份指向同一设备/链路范围时视为同一
+		// 逻辑身份（允许移除旧配置中另一种形式的残留条目）。
+		identity := probe.Email
+		if identity == "" {
+			identity = probe.User
+		}
+		if shared.SameDeviceIdentity(identity, key) {
 			idx = i
 			break
 		}
@@ -188,7 +217,7 @@ func mutateUserList(list []json.RawMessage, p shared.UserNodeParams, settings ma
 		if method == "" && p.Protocol == shared.ProtocolShadowsocks {
 			_ = json.Unmarshal(settings["method"], &method) // 兜底取 inbound 顶层 method
 		}
-		entry, err := json.Marshal(clientEntry(p.Protocol, p.Flow, method, uuid))
+		entry, err := json.Marshal(clientCredentialEntry(p.Protocol, p.Flow, method, credential))
 		if err != nil {
 			return list, false
 		}
@@ -198,4 +227,329 @@ func mutateUserList(list []json.RawMessage, p shared.UserNodeParams, settings ma
 		return list, false
 	}
 	return append(list[:idx], list[idx+1:]...), true
+}
+
+// mutateCredentialClients 为 params 各节点批量增删设备凭据（按 node tag 提供凭据
+// 列表）。返回实际变更的 tag 列表。
+func (fc fullConfig) mutateCredentialClients(add bool, params map[string]shared.UserNodeParams, clients map[string][]shared.ClientCredential) (fullConfig, []string) {
+	if len(params) == 0 || len(clients) == 0 {
+		return fc, nil
+	}
+	var changed []string
+	out := make([]json.RawMessage, 0, len(fc.inbounds()))
+	for _, raw := range fc.inbounds() {
+		tag := inboundTag(raw)
+		if !strings.HasPrefix(tag, "node_") {
+			out = append(out, raw)
+			continue
+		}
+		p, ok := params[tag]
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		creds := clients[tag]
+		if len(creds) == 0 {
+			out = append(out, raw)
+			continue
+		}
+		newRaw, changedOne := mutateInboundCredentialList(raw, creds, add, p)
+		if changedOne {
+			changed = append(changed, tag)
+			raw = newRaw
+		}
+		out = append(out, raw)
+	}
+	if len(changed) == 0 {
+		return fc, nil
+	}
+	nc := fc.clone()
+	nc.setInbounds(out)
+	return nc, changed
+}
+
+// mutateInboundCredentialList 修改单个 inbound 的用户列表（逐条凭据）。
+func mutateInboundCredentialList(raw json.RawMessage, creds []shared.ClientCredential, add bool, p shared.UserNodeParams) (json.RawMessage, bool) {
+	var ib map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &ib); err != nil {
+		return raw, false
+	}
+	var protocol string
+	_ = json.Unmarshal(ib["protocol"], &protocol)
+	if protocol == "" || protocol == shared.ProtocolDokodemo {
+		return raw, false
+	}
+	if p.Protocol == "" {
+		p.Protocol = protocol
+	}
+	key := "clients"
+	if protocol == shared.ProtocolSocks || protocol == shared.ProtocolHTTP {
+		key = "accounts"
+	}
+	settingsRaw, ok := ib["settings"]
+	if !ok {
+		return raw, false
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return raw, false
+	}
+	var list []json.RawMessage
+	if c, ok := settings[key]; ok {
+		if err := json.Unmarshal(c, &list); err != nil {
+			return raw, false
+		}
+	}
+	changedAny := false
+	for _, cred := range creds {
+		var changed bool
+		list, changed = mutateCredentialList(list, p, settings, cred, add)
+		changedAny = changedAny || changed
+	}
+	var denyChanged bool
+	list, denyChanged = ensureDenyAccounts(protocol, list)
+	if !changedAny && !denyChanged {
+		return raw, false
+	}
+	c, err := json.Marshal(list)
+	if err != nil {
+		return raw, false
+	}
+	settings[key] = c
+	s, err := json.Marshal(settings)
+	if err != nil {
+		return raw, false
+	}
+	ib["settings"] = s
+	out, err := json.Marshal(ib)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+// nodeClientDelta 是一次节点业务客户端权威同步相对当前配置的增删集合（按 node tag）。
+type nodeClientDelta struct {
+	AddUsers    map[string][]string
+	RemoveUsers map[string][]string
+	Removals    map[string][]shared.ClientCredential
+	Additions   map[string][]shared.ClientCredential
+}
+
+// syncNodeClients 以 usersByTag + clientsByTag 为各节点“业务客户端”的完整期望
+// 状态：保留 tunnel:* 技术身份（链路隧道），删除未列出的旧用户 UUID 与 device:*
+// 身份（覆盖撤销/停权/删除/解除分配后的漏删），并补齐缺失或凭据变化的条目。
+func (fc fullConfig) syncNodeClients(params map[string]shared.UserNodeParams, usersByTag map[string][]string, clientsByTag map[string][]shared.ClientCredential) (fullConfig, nodeClientDelta, []string) {
+	delta := nodeClientDelta{
+		AddUsers: map[string][]string{}, RemoveUsers: map[string][]string{},
+		Removals: map[string][]shared.ClientCredential{}, Additions: map[string][]shared.ClientCredential{},
+	}
+	if len(params) == 0 {
+		return fc, delta, nil
+	}
+	var changed []string
+	out := make([]json.RawMessage, 0, len(fc.inbounds()))
+	for _, raw := range fc.inbounds() {
+		tag := inboundTag(raw)
+		if !strings.HasPrefix(tag, "node_") {
+			out = append(out, raw)
+			continue
+		}
+		p, ok := params[tag]
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		newRaw, d, changedOne := syncInboundNodeClients(raw, p, usersByTag[tag], clientsByTag[tag])
+		if changedOne {
+			changed = append(changed, tag)
+			if len(d.RemoveUsers) > 0 {
+				delta.RemoveUsers[tag] = d.RemoveUsers
+			}
+			if len(d.AddUsers) > 0 {
+				delta.AddUsers[tag] = d.AddUsers
+			}
+			if len(d.Removals) > 0 {
+				delta.Removals[tag] = d.Removals
+			}
+			if len(d.Additions) > 0 {
+				delta.Additions[tag] = d.Additions
+			}
+			raw = newRaw
+		}
+		out = append(out, raw)
+	}
+	if len(changed) == 0 {
+		return fc, delta, nil
+	}
+	nc := fc.clone()
+	nc.setInbounds(out)
+	return nc, delta, changed
+}
+
+type inboundClientDelta struct {
+	AddUsers    []string
+	RemoveUsers []string
+	Removals    []shared.ClientCredential
+	Additions   []shared.ClientCredential
+}
+
+// syncInboundNodeClients 把单个 inbound 的业务条目调整为期望集合；tunnel:* 保留。
+func syncInboundNodeClients(raw json.RawMessage, p shared.UserNodeParams, userUUIDs []string, clients []shared.ClientCredential) (json.RawMessage, inboundClientDelta, bool) {
+	var d inboundClientDelta
+	var ib map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &ib); err != nil {
+		return raw, d, false
+	}
+	var protocol string
+	_ = json.Unmarshal(ib["protocol"], &protocol)
+	if protocol == "" || protocol == shared.ProtocolDokodemo {
+		return raw, d, false
+	}
+	if p.Protocol == "" {
+		p.Protocol = protocol
+	}
+	key := "clients"
+	if protocol == shared.ProtocolSocks || protocol == shared.ProtocolHTTP {
+		key = "accounts"
+	}
+	settingsRaw, ok := ib["settings"]
+	if !ok {
+		return raw, d, false
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
+		return raw, d, false
+	}
+	var list []json.RawMessage
+	if c, ok := settings[key]; ok {
+		if err := json.Unmarshal(c, &list); err != nil {
+			return raw, d, false
+		}
+	}
+	method := p.Method
+	if method == "" && p.Protocol == shared.ProtocolShadowsocks {
+		_ = json.Unmarshal(settings["method"], &method) // 兜底取 inbound 顶层 method
+	}
+	type desiredEntry struct {
+		entry []byte
+		cred  shared.ClientCredential
+	}
+	desiredByIdentity := make(map[string]desiredEntry, len(userUUIDs)+len(clients))
+	order := make([]string, 0, len(userUUIDs)+len(clients))
+	for _, userUUID := range userUUIDs {
+		if userUUID == "" || strings.HasPrefix(userUUID, "tunnel:") || shared.IsDeviceIdentity(userUUID) {
+			continue
+		}
+		if _, seen := desiredByIdentity[userUUID]; seen {
+			continue
+		}
+		entry, err := json.Marshal(clientEntry(p.Protocol, p.Flow, method, userUUID))
+		if err != nil {
+			continue
+		}
+		desiredByIdentity[userUUID] = desiredEntry{entry: entry}
+		order = append(order, userUUID)
+	}
+	for _, cred := range clients {
+		identity := cred.Email
+		if identity == "" {
+			identity = cred.ID
+		}
+		if identity == "" || cred.ID == "" || !shared.IsDeviceIdentity(identity) {
+			continue
+		}
+		entry, err := json.Marshal(clientCredentialEntry(p.Protocol, p.Flow, method, shared.ClientCredential{ID: cred.ID, Email: identity}))
+		if err != nil {
+			continue
+		}
+		if _, seen := desiredByIdentity[identity]; !seen {
+			order = append(order, identity)
+		}
+		desiredByIdentity[identity] = desiredEntry{
+			entry: entry,
+			cred:  shared.ClientCredential{ID: cred.ID, Email: identity},
+		}
+	}
+	kept := make([]json.RawMessage, 0, len(list)+len(order))
+	present := map[string]bool{}
+	for _, current := range list {
+		var probe struct {
+			Email string `json:"email"`
+			User  string `json:"user"`
+		}
+		_ = json.Unmarshal(current, &probe)
+		identity := probe.Email
+		if identity == "" {
+			identity = probe.User
+		}
+		if strings.HasPrefix(identity, "tunnel:") || strings.HasPrefix(identity, denyAccountUserPrefix) {
+			kept = append(kept, current)
+			continue
+		}
+		want, ok := desiredByIdentity[identity]
+		if !ok {
+			if shared.IsDeviceIdentity(identity) {
+				d.Removals = append(d.Removals, shared.ClientCredential{Email: identity})
+			} else {
+				d.RemoveUsers = append(d.RemoveUsers, identity)
+			}
+			continue
+		}
+		if jsonValuesEqual(current, want.entry) {
+			kept = append(kept, current)
+			present[identity] = true
+		} else {
+			if shared.IsDeviceIdentity(identity) {
+				d.Removals = append(d.Removals, shared.ClientCredential{Email: identity})
+			} else {
+				d.RemoveUsers = append(d.RemoveUsers, identity)
+			}
+		}
+	}
+	for _, identity := range order {
+		if present[identity] {
+			continue
+		}
+		want := desiredByIdentity[identity]
+		kept = append(kept, want.entry)
+		if shared.IsDeviceIdentity(identity) {
+			// 构造期望集合时已按 identity 建立索引，直接取原始凭据 ID；避免每个
+			// 新增设备逐项回扫整个 clients 列表（O(N²)）。
+			if want.cred.ID != "" {
+				d.Additions = append(d.Additions, want.cred)
+			}
+		} else {
+			d.AddUsers = append(d.AddUsers, identity)
+		}
+	}
+	var denyChanged bool
+	kept, denyChanged = ensureDenyAccounts(protocol, kept)
+	if len(d.AddUsers) == 0 && len(d.RemoveUsers) == 0 && len(d.Removals) == 0 && len(d.Additions) == 0 && !denyChanged {
+		return raw, d, false
+	}
+	c, err := json.Marshal(kept)
+	if err != nil {
+		return raw, d, false
+	}
+	settings[key] = c
+	s, err := json.Marshal(settings)
+	if err != nil {
+		return raw, d, false
+	}
+	ib["settings"] = s
+	out, err := json.Marshal(ib)
+	if err != nil {
+		return raw, d, false
+	}
+	return out, d, true
+}
+
+// jsonValuesEqual 对比两段 JSON 的结构化值（忽略键顺序/空白）。
+func jsonValuesEqual(left, right []byte) bool {
+	var a, b any
+	if json.Unmarshal(left, &a) != nil || json.Unmarshal(right, &b) != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
 }

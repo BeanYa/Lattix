@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 阶段 2 apply 流水线端到端验收（实施计划 2.6，设计文档 §6/§7）：
 #   apply_node（含热操作失败的重启兜底）→ 节点 active + realized_config →
-#   add_user/remove_user 零重启热操作（xray PID 不变）→ remove_node 端口释放 →
-#   非法模板 → 节点 failed + 错误详情。
+#   真实面板 API 创建/分配/解除分配用户与节点 → 权威 SyncClients 零重启热操作
+#   （其他有效身份保留、xray PID 不变）→ 真实 API 热删除节点/端口释放 →
+#   非法模板 → 节点 failed + 错误详情 → 修复重试 → dest fallback。
 # 管理 API 均为 RPC 信封：写操作需 Idempotency-Key 与 X-CSRF-Token。
 # 依赖：python3、curl、openssl、本机 xray 二进制（默认 ~/.cache/lattix-dev/xray-core/xray，XRAY_BIN 可覆盖）。
 set -euo pipefail
@@ -131,71 +132,156 @@ U1="$(python3 -c 'import uuid;print(uuid.uuid4())')"
 U2="$(python3 -c 'import uuid;print(uuid.uuid4())')"
 U3="$(python3 -c 'import uuid;print(uuid.uuid4())')"
 
-echo ">> start backend & seed"
+echo ">> start backend & seed (real panel APIs)"
 "$WORK/backend" -addr "$ADDR" -db "$WORK/lattix.db" >"$WORK/backend.log" 2>&1 &
 BPID=$!
 for _ in $(seq 1 30); do curl -fsS "http://$ADDR/readyz" >/dev/null 2>&1 && break; sleep 0.2; done
 
-# 通过 RPC 建服务器（取代 DB INSERT）
 LOGIN="$(rpc_data POST /api/auth/login '{"username":"admin","password":"lattix-admin"}')"
 CSRF="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["csrf_token"])' "$LOGIN")"
 SRV="$(rpc_data POST /api/server/create '{"country_code":"US","location":"Test","alias":"dev01","address":"127.0.0.1"}')"
 BOOTSTRAP="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["bootstrap_token"])' "$SRV")"
 
-python3 - "$WORK/lattix.db" "$TMPL" <<'PY'
-import json, sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-con.execute("INSERT INTO nodes (id, server_id, config_template, status) VALUES (1, 1, ?, 'applying')", (sys.argv[2],))
-con.commit()
-PY
+max_cmd_id() { db "SELECT COALESCE(MAX(id),0) FROM commands"; }
 
-echo ">> apply_node（agent 未启动时入队，走重连补发；含热操作失败的重启兜底）"
-CID1="$(python3 - "$WORK/lattix.db" "$TMPL" "$U1" "$U2" <<'PY'
-import json, sqlite3, sys, secrets
-payload = {"node_id": 1, "config": {"protocol": "vless", "port": 0, "template": json.loads(sys.argv[2])},
-           "user_uuids": [sys.argv[3], sys.argv[4]]}
-con = sqlite3.connect(sys.argv[1])
-cur = con.execute("INSERT INTO commands (request_id, trace_id, server_id, type, data) VALUES (?, ?, 1, 'node.apply', ?)",
-    (secrets.token_hex(16), secrets.token_hex(16), json.dumps(payload)))
-con.commit(); print(cur.lastrowid)
+json_field() { python3 -c 'import json,sys;print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"; }
+
+wait_node_apply_acked() { # node_id [tries]
+    local node_id="$1" tries="${2:-80}" row id status err
+    for _ in $(seq 1 "$tries"); do
+        row="$(db "SELECT id || '|' || status || '|' || COALESCE(error,'') FROM commands
+            WHERE type='node.apply' AND json_extract(data,'$.node_id')=$node_id ORDER BY id DESC LIMIT 1")"
+        if [[ -n "$row" ]]; then
+            IFS='|' read -r id status err <<< "$row"
+            if [[ "$status" == "acked" ]]; then echo "$id"; return 0; fi
+            if [[ "$status" == "failed" ]]; then echo "node.apply $node_id failed: $err" >&2; return 1; fi
+        fi
+        sleep 0.25
+    done
+    echo "TIMEOUT waiting node.apply $node_id acked" >&2; return 1
+}
+
+wait_sync_acked_since() { # last_cmd_id [tries]
+    local last="$1" tries="${2:-80}" row id status err
+    for _ in $(seq 1 "$tries"); do
+        row="$(db "SELECT id || '|' || status || '|' || COALESCE(error,'') FROM commands
+            WHERE id > $last AND type='user.add' AND json_extract(data,'$.sync_clients')=1
+            ORDER BY id DESC LIMIT 1")"
+        if [[ -n "$row" ]]; then
+            IFS='|' read -r id status err <<< "$row"
+            if [[ "$status" == "acked" ]]; then echo "$id"; return 0; fi
+            if [[ "$status" == "failed" ]]; then echo "authoritative sync $id failed: $err" >&2; return 1; fi
+        fi
+        sleep 0.25
+    done
+    echo "TIMEOUT waiting authoritative sync acked since $last" >&2; return 1
+}
+
+wait_type_cmd_acked_since() { # last_cmd_id type [tries]
+    local last="$1" typ="$2" tries="${3:-80}" row id status err
+    for _ in $(seq 1 "$tries"); do
+        row="$(db "SELECT id || '|' || status || '|' || COALESCE(error,'') FROM commands
+            WHERE id > $last AND type='$typ' ORDER BY id DESC LIMIT 1")"
+        if [[ -n "$row" ]]; then
+            IFS='|' read -r id status err <<< "$row"
+            if [[ "$status" == "acked" ]]; then echo "$id"; return 0; fi
+            if [[ "$status" == "failed" ]]; then echo "$typ $id failed: $err" >&2; return 1; fi
+        fi
+        sleep 0.25
+    done
+    echo "TIMEOUT waiting $typ acked since $last" >&2; return 1
+}
+
+config_client_emails() { # node_id -> one email per line
+    python3 - "$XRAY_CONFIG" "$1" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") == f"node_{sys.argv[2]}":
+        for client in ib.get("settings", {}).get("clients", []) or []:
+            email = client.get("email") or client.get("id") or ""
+            if email:
+                print(email)
 PY
-)"
+}
+
+wait_config_user() { # node_id uuid present|absent [tries]
+    local node_id="$1" uuid="$2" want="$3" tries="${4:-60}" found
+    for _ in $(seq 1 "$tries"); do
+        found=false
+        while IFS= read -r email; do [[ "$email" == "$uuid" ]] && found=true; done < <(config_client_emails "$node_id")
+        [[ "$want" == "present" && "$found" == "true" ]] && return 0
+        [[ "$want" == "absent" && "$found" == "false" ]] && return 0
+        sleep 0.25
+    done
+    echo "FAIL: node $node_id user $uuid not $want (config emails=$(config_client_emails "$node_id" | tr '\n' ','))" >&2
+    return 1
+}
+
+assert_pid_unchanged() { # label
+    local now
+    now="$(xray_pid || true)"
+    [[ -n "$XPID" && "$now" == "$XPID" ]] || { echo "FAIL: xray PID changed after $1 (${XPID:-none} → ${now:-none})"; tail -80 "$WORK/agent.log"; exit 1; }
+}
+
+# 真实节点创建：Agent 尚未启动，apply_node 先入队，随后启动 Agent 走重连补发；
+# 再通过真实用户创建/授权 API 让面板生成权威 SyncClients（不直接写入 user.add/remove）。
+PRE_NODE_CMD="$(max_cmd_id)"
+NODE_JSON="$(rpc_data POST /api/node/create '{"server_id":1,"name":"xray-vless","protocol":"vless"}')"
+NODE_ID="$(json_field "$NODE_JSON" id)"
+U1_JSON="$(rpc_data POST /api/user/create '{"name":"xray-u1"}')"
+U2_JSON="$(rpc_data POST /api/user/create '{"name":"xray-u2"}')"
+UID1="$(json_field "$U1_JSON" id)"; UUID1="$(json_field "$U1_JSON" uuid)"
+UID2="$(json_field "$U2_JSON" id)"; UUID2="$(json_field "$U2_JSON" uuid)"
+rpc_data POST /api/user/set-nodes "{\"user_id\":$UID1,\"node_ids\":[$NODE_ID]}" >/dev/null
+rpc_data POST /api/user/set-nodes "{\"user_id\":$UID2,\"node_ids\":[$NODE_ID]}" >/dev/null
+
+echo ">> apply_node（agent 未启动时入队，走重连补发；权威 SyncClients 补齐授权用户）"
 start_agent
-[[ "$(wait_cmd "$CID1")" == "acked" ]] || { echo "FAIL: apply_node 未成功"; cat "$WORK/agent.log"; exit 1; }
-
-wait_node 1 active || true
-REALIZED="$(db "SELECT status || '|' || COALESCE(realized_config, '') FROM nodes WHERE id=1")"
-[[ "$REALIZED" == active\|* ]] || { echo "FAIL: 节点未 active: $REALIZED"; cat "$WORK/agent.log"; exit 1; }
+wait_node "$NODE_ID" active 80 || { echo "FAIL: 节点未 active"; cat "$WORK/agent.log"; exit 1; }
+wait_node_apply_acked "$NODE_ID" >/dev/null || { echo "FAIL: apply_node 未成功"; cat "$WORK/agent.log"; exit 1; }
+wait_sync_acked_since "$PRE_NODE_CMD" >/dev/null || { echo "FAIL: 初始权威同步未成功"; cat "$WORK/agent.log"; exit 1; }
+wait_config_user "$NODE_ID" "$UUID1" present || exit 1
+wait_config_user "$NODE_ID" "$UUID2" present || exit 1
+NODE_ROW="$(db "SELECT status || '|' || COALESCE(realized_config, '') FROM nodes WHERE id=$NODE_ID")"
+[[ "$NODE_ROW" == active\|* ]] || { echo "FAIL: 节点未 active: $NODE_ROW"; cat "$WORK/agent.log"; exit 1; }
+REALIZED="$NODE_ROW"
 PORT="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1].split("|",1)[1])["port"])' "$REALIZED")"
 PUBKEY="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1].split("|",1)[1])["public_key"])' "$REALIZED")"
 [[ "$PORT" -gt 0 && -n "$PUBKEY" ]] || { echo "FAIL: realized_config 不完整: $REALIZED"; exit 1; }
-port_open "$PORT" && echo "OK: 节点 active，端口 $PORT 监听中，public_key 已上报" || { echo "FAIL: 端口 $PORT 未监听"; exit 1; }
+port_open "$PORT" && echo "OK: 节点 active，端口 $PORT 监听中，public_key 已上报，初始授权用户已下发" || { echo "FAIL: 端口 $PORT 未监听"; exit 1; }
 XPID="$(xray_pid)"; [[ -n "$XPID" ]] || { echo "FAIL: xray 未运行"; exit 1; }
 
-echo ">> add_user（零重启热操作，nodes 显式携带目标节点）"
-CID2="$(enqueue user.add "{\"uuid\":\"$U3\",\"nodes\":{\"node_1\":{\"protocol\":\"vless\"}}}")"
-bounce_agent
-[[ "$(wait_cmd "$CID2")" == "acked" ]] || { echo "FAIL: add_user 未成功"; cat "$WORK/agent.log"; exit 1; }
-ADD_PID="$(xray_pid || true)"
-grep -q "$U3" "$XRAY_CONFIG" && [[ "$ADD_PID" == "$XPID" ]] \
-    && echo "OK: 用户热加入，xray 未重启（PID ${XPID}）" \
-    || { echo "FAIL: add_user 校验（config 匹配行数=$(grep -c "$U3" "$XRAY_CONFIG" || true)，PID ${XPID} → ${ADD_PID:-无}）"; exit 1; }
+echo ">> 分配新用户（真实 API → 权威 SyncClients 零重启热加；保留既有 U1/U2）"
+LAST_CMD="$(max_cmd_id)"
+U3_JSON="$(rpc_data POST /api/user/create '{"name":"xray-u3"}')"
+UID3="$(json_field "$U3_JSON" id)"; UUID3="$(json_field "$U3_JSON" uuid)"
+rpc_data POST /api/user/set-nodes "{\"user_id\":$UID3,\"node_ids\":[$NODE_ID]}" >/dev/null
+SYNC3="$(wait_sync_acked_since "$LAST_CMD")" || { echo "FAIL: add_user 权威同步未成功"; cat "$WORK/agent.log"; exit 1; }
+wait_config_user "$NODE_ID" "$UUID3" present || { echo "FAIL: 新用户未写入目标节点配置"; exit 1; }
+wait_config_user "$NODE_ID" "$UUID1" present || exit 1
+wait_config_user "$NODE_ID" "$UUID2" present || exit 1
+assert_pid_unchanged "add user"
+echo "OK: 用户经真实授权/权威同步热加入（sync cmd ${SYNC3}），其他身份保留，xray 未重启（PID ${XPID}）"
 
-echo ">> remove_user（零重启热操作）"
-CID3="$(enqueue user.remove "{\"uuid\":\"$U3\",\"nodes\":{\"node_1\":{\"protocol\":\"vless\"}}}")"
-bounce_agent
-[[ "$(wait_cmd "$CID3")" == "acked" ]] || { echo "FAIL: remove_user 未成功"; cat "$WORK/agent.log"; exit 1; }
-! grep -q "$U3" "$XRAY_CONFIG" && [[ "$(xray_pid)" == "$XPID" ]] \
-    && echo "OK: 用户热移除，xray 未重启" \
-    || { echo "FAIL: remove_user 校验"; exit 1; }
+echo ">> 解除分配新用户（真实 API → 权威 SyncClients 零重启热移除；保留既有 U1/U2）"
+LAST_CMD="$(max_cmd_id)"
+rpc_data POST /api/user/set-nodes "{\"user_id\":$UID3,\"node_ids\":[]}" >/dev/null
+SYNC4="$(wait_sync_acked_since "$LAST_CMD")" || { echo "FAIL: remove_user 权威同步未成功"; cat "$WORK/agent.log"; exit 1; }
+wait_config_user "$NODE_ID" "$UUID3" absent || { echo "FAIL: 解除分配用户仍在目标节点配置"; exit 1; }
+wait_config_user "$NODE_ID" "$UUID1" present || exit 1
+wait_config_user "$NODE_ID" "$UUID2" present || exit 1
+assert_pid_unchanged "remove user"
+echo "OK: 用户经真实解除分配/权威同步热移除（sync cmd ${SYNC4}），其他身份保留，xray 未重启"
 
-echo ">> remove_node（热删除，端口释放）"
-CID4="$(enqueue node.remove '{"node_id":1}')"
-bounce_agent
-[[ "$(wait_cmd "$CID4")" == "acked" ]] || { echo "FAIL: remove_node 未成功"; cat "$WORK/agent.log"; exit 1; }
-if grep -q 'node_1' "$XRAY_CONFIG"; then echo "FAIL: config 中仍有 node_1"; exit 1; fi
+echo ">> 热删除节点（真实 API → node.remove 热摘除 inbound，端口释放、PID 不变）"
+LAST_CMD="$(max_cmd_id)"
+rpc_data POST /api/node/delete "{\"node_id\":$NODE_ID}" >/dev/null
+REMOVE_CMD="$(wait_type_cmd_acked_since "$LAST_CMD" "node.remove")" || { echo "FAIL: remove_node 未成功"; cat "$WORK/agent.log"; exit 1; }
+if grep -q "node_${NODE_ID}" "$XRAY_CONFIG"; then echo "FAIL: config 中仍有 node_${NODE_ID}"; exit 1; fi
 if port_open "$PORT"; then echo "FAIL: 端口 $PORT 仍监听"; echo "--- agent.log"; cat "$WORK/agent.log"; echo "--- xray 进程"; pgrep -af xray | head -5; exit 1; fi
-echo "OK: 节点热删除，端口 $PORT 已释放"
+assert_pid_unchanged "node hot delete"
+echo "OK: 节点热删除（remove cmd ${REMOVE_CMD}），端口 $PORT 已释放，xray 未重启"
 
 echo ">> 非法模板 → failed + 错误详情"
 BADTMPL='{"tag":"{{TAG}}","protocol":"bogus3","port":"{{PORT}}","settings":{"clients":"{{CLIENTS}}"}}'

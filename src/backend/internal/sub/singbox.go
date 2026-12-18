@@ -38,24 +38,24 @@ type sbTransport struct {
 }
 
 type sbOutbound struct {
-	Type       string       `json:"type"`
-	Tag        string       `json:"tag"`
-	Server     string       `json:"server,omitempty"`
-	ServerPort int          `json:"server_port,omitempty"`
-	UUID       string       `json:"uuid,omitempty"`
-	Flow       string       `json:"flow,omitempty"`
-	Encryption string       `json:"encryption,omitempty"`
-	Security   string       `json:"security,omitempty"`   // vmess 客户端 cipher
-	Username   string       `json:"username,omitempty"`   // socks / http
-	Password   string       `json:"password,omitempty"`
-	Method     string       `json:"method,omitempty"` // shadowsocks
-	Obfs       *sbHy2Obfs   `json:"obfs,omitempty"`        // hysteria2 salamander
-	ServerPorts []string    `json:"server_ports,omitempty"` // hysteria2 端口段
-	UpMbps     int          `json:"up_mbps,omitempty"`      // hysteria2
-	DownMbps   int          `json:"down_mbps,omitempty"`    // hysteria2
-	TLS        *sbTLS       `json:"tls,omitempty"`
-	Transport  *sbTransport `json:"transport,omitempty"`
-	Outbounds  []string     `json:"outbounds,omitempty"` // selector
+	Type        string       `json:"type"`
+	Tag         string       `json:"tag"`
+	Server      string       `json:"server,omitempty"`
+	ServerPort  int          `json:"server_port,omitempty"`
+	UUID        string       `json:"uuid,omitempty"`
+	Flow        string       `json:"flow,omitempty"`
+	Encryption  string       `json:"encryption,omitempty"`
+	Security    string       `json:"security,omitempty"` // vmess 客户端 cipher
+	Username    string       `json:"username,omitempty"` // socks / http
+	Password    string       `json:"password,omitempty"`
+	Method      string       `json:"method,omitempty"`       // shadowsocks
+	Obfs        *sbHy2Obfs   `json:"obfs,omitempty"`         // hysteria2 salamander
+	ServerPorts []string     `json:"server_ports,omitempty"` // hysteria2 端口段
+	UpMbps      int          `json:"up_mbps,omitempty"`      // hysteria2
+	DownMbps    int          `json:"down_mbps,omitempty"`    // hysteria2
+	TLS         *sbTLS       `json:"tls,omitempty"`
+	Transport   *sbTransport `json:"transport,omitempty"`
+	Outbounds   []string     `json:"outbounds,omitempty"` // selector
 }
 
 // sbHy2Obfs 是 sing-box hysteria2 的 salamander 混淆段。
@@ -66,6 +66,12 @@ type sbHy2Obfs struct {
 
 // buildSbOutbound 按协议构造 sing-box outbound；预留协议分支。
 func buildSbOutbound(n store.Node, rc shared.RealizedConfig, uuid string) (sbOutbound, error) {
+	return buildSbOutboundWithIdentity(n, rc, uuid, uuid)
+}
+
+// buildSbOutboundWithIdentity 支持 SOCKS/HTTP 独立 username（统计身份）与
+// password（凭据 ID），其余协议仅使用 credentialID。
+func buildSbOutboundWithIdentity(n store.Node, rc shared.RealizedConfig, credentialID, identity string) (sbOutbound, error) {
 	if rc.Port == 0 {
 		return sbOutbound{}, fmt.Errorf("节点 %d 缺少生效端口", n.ID)
 	}
@@ -86,7 +92,7 @@ func buildSbOutbound(n store.Node, rc shared.RealizedConfig, uuid string) (sbOut
 	switch n.Protocol {
 	case shared.ProtocolVLESS:
 		ob.Type = "vless"
-		ob.UUID = uuid
+		ob.UUID = credentialID
 		ob.Flow = rc.Flow
 		if rc.Encryption != "" {
 			ob.Encryption = rc.Encryption
@@ -97,12 +103,12 @@ func buildSbOutbound(n store.Node, rc shared.RealizedConfig, uuid string) (sbOut
 		ob.Transport = buildSbTransport(rc)
 	case shared.ProtocolTrojan:
 		ob.Type = "trojan"
-		ob.Password = uuid
+		ob.Password = credentialID
 		ob.TLS = buildSbTLS(rc)
 		ob.Transport = buildSbTransport(rc)
 	case shared.ProtocolVMess:
 		ob.Type = "vmess"
-		ob.UUID = uuid
+		ob.UUID = credentialID
 		ob.Security = vmessCipher(n.ConfigTemplate)
 		ob.TLS = buildSbTLS(rc)
 		ob.Transport = buildSbTransport(rc)
@@ -110,22 +116,22 @@ func buildSbOutbound(n store.Node, rc shared.RealizedConfig, uuid string) (sbOut
 		ob.Type = "shadowsocks"
 		ob.Method = rc.Method
 		if shared.Is2022Method(rc.Method) {
-			ob.Password = rc.PSK + ":" + shared.SSUserPassword(uuid, rc.Method)
+			ob.Password = rc.PSK + ":" + shared.SSUserPassword(credentialID, rc.Method)
 		} else {
-			ob.Password = shared.SSUserPassword(uuid, rc.Method)
+			ob.Password = shared.SSUserPassword(credentialID, rc.Method)
 		}
 	case shared.ProtocolSocks:
 		// xray 侧 socks 入站 auth=password，账号即用户 UUID；sing-box socks 缺省 version=5。
 		ob.Type = "socks"
-		ob.Username = uuid
-		ob.Password = uuid
+		ob.Username = identity
+		ob.Password = credentialID
 	case shared.ProtocolHTTP:
 		ob.Type = "http"
-		ob.Username = uuid
-		ob.Password = uuid
+		ob.Username = identity
+		ob.Password = credentialID
 	case shared.ProtocolHysteria2:
 		ob.Type = "hysteria2"
-		ob.Password = shared.Hy2UserPassword(uuid)
+		ob.Password = shared.Hy2UserPassword(credentialID)
 		ob.TLS = &sbTLS{
 			Enabled:    true,
 			ServerName: rc.SNI,

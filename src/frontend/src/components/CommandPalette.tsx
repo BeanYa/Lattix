@@ -1,3 +1,4 @@
+import { commandPaletteOnlineLabel } from '@/lib/online'
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
 import {
@@ -151,7 +152,7 @@ function userItems(users: SubUser[], query: string): PaletteItem[] {
     items.push({
       id: `user-${user.id}`,
       label: user.name || `用户 #${user.id}`,
-      description: user.online_connections > 0 ? `在线 ${user.online_connections} 连接` : undefined,
+      description: commandPaletteOnlineLabel(user),
       to: `/access/users?sel=${user.id}`,
       icon: UsersIcon,
       meta: `#${user.id}`,

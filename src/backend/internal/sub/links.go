@@ -12,6 +12,12 @@ import (
 
 // buildShareLink 按协议构造分享链接；不支持的协议返回 false。
 func buildShareLink(n store.Node, rc shared.RealizedConfig, uuid string) (string, bool) {
+	return buildShareLinkWithIdentity(n, rc, uuid, uuid)
+}
+
+// buildShareLinkWithIdentity 支持 SOCKS/HTTP 的独立协议用户名（安全统计身份）
+// 与密码（凭据 ID）；其他协议只使用 credentialID。
+func buildShareLinkWithIdentity(n store.Node, rc shared.RealizedConfig, credentialID, identity string) (string, bool) {
 	if rc.Port == 0 {
 		return "", false
 	}
@@ -52,7 +58,7 @@ func buildShareLink(n store.Node, rc shared.RealizedConfig, uuid string) (string
 			q.Set("encryption", "none") // 新版客户端要求显式声明
 		}
 		setTransportQuery(q, rc)
-		return fmt.Sprintf("vless://%s@%s?%s#%s", uuid, addr, q.Encode(), name), true
+		return fmt.Sprintf("vless://%s@%s?%s#%s", credentialID, addr, q.Encode(), name), true
 	case shared.ProtocolTrojan:
 		q := url.Values{}
 		q.Set("type", rc.Network)
@@ -72,13 +78,13 @@ func buildShareLink(n store.Node, rc shared.RealizedConfig, uuid string) (string
 			}
 		}
 		setTransportQuery(q, rc)
-		return fmt.Sprintf("trojan://%s@%s?%s#%s", uuid, addr, q.Encode(), name), true
+		return fmt.Sprintf("trojan://%s@%s?%s#%s", credentialID, addr, q.Encode(), name), true
 	case shared.ProtocolVMess:
 		// vmess 分享为 base64(JSON)；空值的 sni/fp/pbk/sid 键按 v2rayN 惯例省略（P2 遗留清理）。
 		port := fmt.Sprintf("%d", rc.Port)
 		fields := map[string]string{
 			"v": "2", "ps": name, "add": n.ServerAddress, "port": port,
-			"id": uuid, "aid": "0", "scy": vmessCipher(n.ConfigTemplate),
+			"id": credentialID, "aid": "0", "scy": vmessCipher(n.ConfigTemplate),
 			"net": rc.Network, "type": "none",
 			"host": rc.Host, "path": rc.Path,
 			"tls": vmessTLS(rc),
@@ -96,15 +102,21 @@ func buildShareLink(n store.Node, rc shared.RealizedConfig, uuid string) (string
 		j, _ := json.Marshal(fields)
 		return "vmess://" + base64.StdEncoding.EncodeToString(j), true
 	case shared.ProtocolShadowsocks:
-		password := shared.SSUserPassword(uuid, rc.Method)
+		password := shared.SSUserPassword(credentialID, rc.Method)
 		if shared.Is2022Method(rc.Method) {
 			password = rc.PSK + ":" + password // 2022-blake3 多用户："节点PSK:用户密钥"
 		}
 		// SIP002：ss://base64(method:password)@host:port#name
 		userinfo := base64.RawURLEncoding.EncodeToString([]byte(rc.Method + ":" + password))
 		return fmt.Sprintf("ss://%s@%s#%s", userinfo, addr, name), true
+	case shared.ProtocolSocks:
+		userinfo := url.UserPassword(identity, credentialID).String()
+		return fmt.Sprintf("socks://%s@%s#%s", userinfo, addr, name), true
+	case shared.ProtocolHTTP:
+		userinfo := url.UserPassword(identity, credentialID).String()
+		return fmt.Sprintf("http://%s@%s#%s", userinfo, addr, name), true
 	case shared.ProtocolHysteria2:
-		// hysteria2://password@host:port?params#name；口令 = Hy2UserPassword(uuid)。
+		// hysteria2://password@host:port?params#name；口令 = Hy2UserPassword(credentialID)。
 		// 端口跳跃段以 mport 表达（v2rayN/NekoBox 惯例；主端口 = 段起点由链订阅组装保证）。
 		// 自签：URI 无 pin 表达，回退 insecure=1（§3.4 开箱即用）；ACME 按普通 TLS。
 		q := url.Values{}
@@ -126,7 +138,7 @@ func buildShareLink(n store.Node, rc shared.RealizedConfig, uuid string) (string
 			q.Set("mport", rc.PortHop)
 		}
 		return fmt.Sprintf("hysteria2://%s@%s?%s#%s",
-			url.QueryEscape(shared.Hy2UserPassword(uuid)), addr, q.Encode(), name), true
+			url.QueryEscape(shared.Hy2UserPassword(credentialID)), addr, q.Encode(), name), true
 	}
 	return "", false
 }

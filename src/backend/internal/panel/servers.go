@@ -1523,6 +1523,15 @@ func (s *Server) handleRebuildXray(w http.ResponseWriter, r *http.Request) {
 		spec := shared.ApplyNodePayload{
 			NodeID: n.ID, Config: vc, UserUUIDs: uuids, DestCandidates: destCandidates,
 		}
+		if srv.SupportsDeviceCredentials() {
+			clients, clientErr := s.st.CatalogNodeDeviceClients(r.Context(), n.ID, time.Now())
+			if clientErr != nil {
+				o.Fail(clientErr)
+				writeError(w, http.StatusInternalServerError, "读取节点设备凭据失败: "+clientErr.Error())
+				return
+			}
+			spec.Clients = clients
+		}
 		if ranges, err := shared.ParsePortRanges(srv.AllowedPorts); err == nil && len(ranges) > 0 {
 			spec.PortCandidates = shared.ListenCandidates(ranges)
 		}

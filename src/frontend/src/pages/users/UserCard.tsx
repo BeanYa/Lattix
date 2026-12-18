@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import {
   BanIcon,
   CheckIcon,
+  ChevronRightIcon,
   CircleCheckIcon,
   CopyIcon,
   EllipsisIcon,
@@ -30,6 +31,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { humanizeBytes } from '@/lib/format'
+import { onlineReadout } from '@/lib/online'
 import type { SubUser } from '@/lib/types'
 
 import { UserSubscriptionStatus } from './UserSubscriptionStatus'
@@ -78,6 +80,7 @@ function IconCopyButton({ text, label, icon }: { text: string; label: string; ic
 }
 
 export interface UserCardActions {
+  onOpenOnlineDetail: (user: SubUser) => void
   onOpenContent: (user: SubUser) => void
   onRegenerate: (user: SubUser) => void
   onReactivate: (user: SubUser) => void
@@ -114,6 +117,14 @@ export function UserCard({
   actions: UserCardActions
 }) {
   const notYetEffective = !!user.effective_at && new Date(user.effective_at).getTime() > Date.now()
+  const online = onlineReadout(user)
+  const onlineIpText = online.hasSample && online.ips !== null ? String(online.ips) : '—'
+  const onlineDeviceText =
+    !online.hasSample || online.devices === null
+      ? '—'
+      : online.devices === 0 && online.unidentified
+        ? '— 未识别'
+        : String(online.devices)
   const used = (user.traffic?.up ?? 0) + (user.traffic?.down ?? 0)
   const quotaRatio =
     user.traffic_limit > 0 ? Math.min(100, Math.round((used / user.traffic_limit) * 100)) : 0
@@ -271,19 +282,6 @@ export function UserCard({
           <dd>{user.effective_chain_ids.length}</dd>
         </div>
         <div className="cg-user-metric">
-          <dt>在线</dt>
-          <dd>
-            {user.online_connections > 0 ? (
-              <span className="cg-user-online">
-                <i className="cg-beacon-live" aria-hidden="true" />
-                {user.online_connections}
-              </span>
-            ) : (
-              <span className="cg-muted">—</span>
-            )}
-          </dd>
-        </div>
-        <div className="cg-user-metric">
           <dt>有效期</dt>
           <dd
             className="cg-user-metric-date"
@@ -299,7 +297,44 @@ export function UserCard({
                 : '长期'}
           </dd>
         </div>
+        <div className="cg-user-metric cg-user-metric-online">
+          <dt>在线 IP</dt>
+          <dd>
+            {online.hasSample && (online.ips ?? 0) > 0 ? (
+              <span className="cg-user-online">
+                <i className="cg-beacon-live" aria-hidden="true" />
+                {onlineIpText}
+              </span>
+            ) : (
+              <span className={online.hasSample ? undefined : 'cg-muted'}>{onlineIpText}</span>
+            )}
+          </dd>
+        </div>
+        <div className="cg-user-metric cg-user-metric-online">
+          <dt>在线设备</dt>
+          <dd>
+            {online.hasSample && online.devices !== null && online.devices > 0 ? (
+              <span className="cg-user-online">
+                <i className="cg-beacon-live" aria-hidden="true" />
+                {onlineDeviceText}
+              </span>
+            ) : (
+              <span className={online.hasSample ? undefined : 'cg-muted'}>{onlineDeviceText}</span>
+            )}
+            {online.hasSample && online.unidentified && (online.devices ?? 0) > 0 ? (
+              <span className="cg-user-online-extra">另有未识别</span>
+            ) : null}
+          </dd>
+        </div>
       </dl>
+      <button
+        type="button"
+        className="cg-user-online-detail"
+        onClick={() => actions.onOpenOnlineDetail(user)}
+      >
+        在线明细
+        <ChevronRightIcon aria-hidden="true" />
+      </button>
 
       <div className="cg-user-subline">
         <span className="cg-user-suburl-text" title={user.sub_url}>

@@ -34,6 +34,9 @@ type statsOverviewDTO struct {
 	TrafficQuota              trafficQuotaSummaryDTO `json:"traffic_quota"`
 	OnlineConnections         int                    `json:"online_connections"`
 	OnlineConnectionsByServer map[int64]int          `json:"online_connections_by_server"`
+	OnlineDevices             int                    `json:"online_devices"`
+	OnlineDevicesByServer     map[int64]int          `json:"online_devices_by_server"`
+	OnlineHasSample           bool                   `json:"online_has_sample"`
 }
 
 // handleStatsTrafficOverview GET /api/stats/traffic/overview：今日/本月总量、
@@ -65,9 +68,14 @@ func (s *Server) handleStatsTrafficOverview(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	dto.TrafficQuota = quota
-	connections := s.OnlineUsers().ConnectionSummary(time.Now().UTC())
+	now := time.Now().UTC()
+	connections := s.OnlineUsers().ConnectionSummary(now)
 	dto.OnlineConnections = connections.Total
 	dto.OnlineConnectionsByServer = connections.ByServer
+	dto.OnlineDevices = connections.DevicesTotal
+	dto.OnlineDevicesByServer = connections.DevicesByServer
+	hasSample, _ := s.OnlineUsers().Freshness(now)
+	dto.OnlineHasSample = hasSample
 	writeJSON(w, http.StatusOK, dto)
 }
 

@@ -488,3 +488,45 @@ func (s *Store) CommandsByType(ctx context.Context, typ string) ([]Command, erro
 	}
 	return out, rows.Err()
 }
+
+// ChainServerEdge 是已发布链修订中的一个跳间服务器连接关系（上游 hop → 下游 hop）。
+type ChainServerEdge struct {
+	ChainID            int64
+	UpstreamServerID   int64
+	DownstreamServerID int64
+}
+
+// PublishedChainServerEdges 一次查询读取全部已发布链修订，返回 hop[i-1] → hop[i]
+// 的服务器拓扑边（供在线快照逐服务器中继地址过滤构建，避免按链 N+1 查询）。
+func (s *Store) PublishedChainServerEdges(ctx context.Context) ([]ChainServerEdge, error) {
+	rows, err := s.conn.QueryContext(ctx, `SELECT c.id, r.snapshot FROM chains c
+		JOIN chain_revisions r ON r.id = c.published_revision_id
+		WHERE c.deleted_at IS NULL AND c.published_revision_id <> 0 ORDER BY c.id`)
+	if err != nil {
+		return nil, fmt.Errorf("list published chain edges: %w", err)
+	}
+	defer rows.Close()
+	var out []ChainServerEdge
+	for rows.Next() {
+		var chainID int64
+		var raw []byte
+		if err := rows.Scan(&chainID, &raw); err != nil {
+			return nil, fmt.Errorf("scan published chain edge: %w", err)
+		}
+		var snapshot ChainRevisionSnapshot
+		if err := json.Unmarshal(raw, &snapshot); err != nil || len(snapshot.Hops) < 2 {
+			continue
+		}
+		for i := 1; i < len(snapshot.Hops); i++ {
+			upstreamID := snapshot.Hops[i-1].ServerID
+			downstreamID := snapshot.Hops[i].ServerID
+			if upstreamID <= 0 || downstreamID <= 0 || upstreamID == downstreamID {
+				continue
+			}
+			out = append(out, ChainServerEdge{
+				ChainID: chainID, UpstreamServerID: upstreamID, DownstreamServerID: downstreamID,
+			})
+		}
+	}
+	return out, rows.Err()
+}

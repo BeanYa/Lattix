@@ -128,6 +128,14 @@ func main() {
 		conn, _ := ctx.currentSession()
 		return conn
 	}}
+	// 权威同步协调器属于整个 Agent 生命周期（跨 WS 重连共享），并从 statePath
+	// 同目录的持久化代际状态恢复；必须在任何出队命令前创建。
+	_ = ctx.syncState()
+	defer func() {
+		if ctx.sync != nil {
+			ctx.sync.Close()
+		}
+	}()
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
 	// Register the synchronous queue flush hook used by every process-exit
@@ -265,6 +273,9 @@ type safeConn struct {
 	// peerCapabilities 是 Panel 在 WS 握手响应头声明的能力集合（构造后不可变）。
 	// 旧版 Panel 不返回该头时为空集，维持 1MiB 单帧语义，100% 向后兼容。
 	peerCapabilities shared.Capabilities
+	// capture 非空时仅捕获回执而不写网络（应用层分段同步重组载荷后以原命令
+	// request_id/type 执行，捕获回执后由分段处理器统一写回当前连接）。
+	capture func(shared.Envelope)
 }
 
 // supportsFrameChunk 报告 Panel 是否协商了 frame_chunk_v1。
@@ -327,6 +338,12 @@ var (
 )
 
 func (s *safeConn) writeJSON(v any) error {
+	if s.capture != nil {
+		if env, ok := v.(shared.Envelope); ok {
+			s.capture(env)
+			return nil
+		}
+	}
 	target := s.target()
 	if target == nil {
 		return errNoActiveSession
@@ -458,6 +475,24 @@ type agentContext struct {
 	observations       *panelObservationPersister
 	session            *activeSessionState
 	commandConn        *safeConn
+	sync               *syncCoordinator
+	// syncApply 仅测试注入：替换分段同步重组后对完整内层命令的执行器（生产为
+	// handle 递归执行并捕获回执；nil 即生产路径）。
+	syncApply func(inner shared.Envelope, ctx *agentContext, latency *latencyTracker) *shared.Envelope
+}
+
+// syncState 惰性创建本 Agent 进程的分段同步协调器（命令队列单线程执行，无需额外锁）。
+// 状态文件位于 state 同目录，持久化各目标已应用的最高代际/摘要/回执缓存，保证
+// 进程重启后持久化队列中的旧快照仍被拒绝。
+func (c *agentContext) syncState() *syncCoordinator {
+	if c.sync == nil {
+		stateFile := ""
+		if c.statePath != "" {
+			stateFile = filepath.Join(filepath.Dir(c.statePath), "sync-state.json")
+		}
+		c.sync = newSyncCoordinatorWithPersistence(defaultSyncCoordinatorLimits(), stateFile)
+	}
+	return c.sync
 }
 
 func (c *agentContext) setActiveSession(conn *safeConn, latency *latencyTracker) {
@@ -482,6 +517,9 @@ func (c *agentContext) currentSession() (*safeConn, *latencyTracker) {
 // executeQueuedCommand 执行持久化命令队列中的命令：写回执通过 ctx.commandConn
 // 动态路由到当前活跃连接，命令执行期间重连也能落到新连接（RC1/RC7）。
 func (c *agentContext) executeQueuedCommand(envelope shared.Envelope, fallbackConn *safeConn, fallbackLatency *latencyTracker) {
+	// 先确保父 ctx 持有共享协调器再做值拷贝；否则每个出队副本都会从 nil 惰性
+	// 新建协调器，分片/代际状态无法跨出队保留（跨 WS 重连与普通命令同样失效）。
+	_ = c.syncState()
 	direct := *c
 	direct.queue = nil
 	writer := c.commandConn
@@ -506,7 +544,9 @@ func run(panel, token string, saveConnectionStatus func(connected bool, stateNam
 	header.Set("Authorization", "Bearer "+token)
 	// 声明本 Agent 支持的大帧分片能力：旧版 Panel 会忽略未知 HTTP 头（能力集为空），
 	// 仅当新版 Panel 在握手响应头返回 frame_chunk_v1 时才启用分片发送/接收。
-	header.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(shared.CapabilityFrameChunkV1))
+	header.Set(shared.CapabilitiesHeader, shared.FormatCapabilities(
+		shared.CapabilityFrameChunkV1, shared.CapabilityDeviceCredentialsV1,
+		shared.CapabilitySyncChunksV1))
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), wsDialTimeout)
 	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, panel, header)
 	cancelDial()
@@ -1124,13 +1164,16 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		log.Printf("server-test.run request_id=%s task=%s generation=%d categories=%d", env.RequestID, p.TaskID, p.Generation, len(p.Categories))
 		replyCode(sc, env, shared.CodeAccepted, "", struct{}{})
 
+	case shared.TypeSyncChunk:
+		handleSyncChunk(sc, env, latency, ctx)
+
 	case shared.TypeApplyNode:
 		var p shared.ApplyNodePayload
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("node.apply request_id=%s node=%d users=%d", env.RequestID, p.NodeID, len(p.UserUUIDs))
-		realized, err := ctx.mgr.ApplyNode(p.NodeID, p.Config, p.UserUUIDs, p.DestCandidates, p.PortCandidates)
+		log.Printf("node.apply request_id=%s node=%d users=%d clients=%d", env.RequestID, p.NodeID, len(p.UserUUIDs), len(p.Clients))
+		realized, err := ctx.mgr.ApplyNodeWithClients(p.NodeID, p.Config, p.UserUUIDs, p.Clients, p.DestCandidates, p.PortCandidates)
 		if err != nil {
 			log.Printf("node.apply failed request_id=%s node=%d: %v", env.RequestID, p.NodeID, err)
 		}
@@ -1159,6 +1202,11 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		}
 		log.Printf("shared-endpoint.apply request_id=%s endpoint=%d clients=%d routes=%d",
 			env.RequestID, p.EndpointID, len(p.Clients), len(p.Routes))
+		target := shared.ExtractSyncTarget(shared.TypeApplySharedEndpoint, env.Data)
+		digest := shared.DigestPayload(env.Data)
+		if !guardSyncTarget(sc, env, ctx, target, digest) {
+			return
+		}
 		realized, err := ctx.mgr.ApplySharedEndpoint(p)
 		if err != nil {
 			log.Printf("shared-endpoint.apply failed request_id=%s endpoint=%d clients=%d routes=%d: %v",
@@ -1166,6 +1214,9 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		}
 		if err == nil {
 			persistChainPieces(ctx.statePath, ctx.st, ctx.mgr)
+			ctx.syncState().RecordTargetSuccess(target, digest, syncCachedResponse{
+				Code: shared.CodeOK, Data: mustJSON(resultOfEndpoint(p.EndpointID, realized)),
+			})
 		}
 		replyResult(sc, env, resultOfEndpoint(p.EndpointID, realized), err)
 
@@ -1240,12 +1291,32 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("user.add request_id=%s uuid=%s", env.RequestID, p.UUID)
-		if len(p.Nodes) == 0 {
+		log.Printf("user.add request_id=%s uuid_present=%t clients=%d sync_clients=%t", env.RequestID, p.UUID != "", credentialCount(p.Clients), p.SyncClients)
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0 && !p.SyncClients) {
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return
 		}
-		err := ctx.mgr.AddUser(p.UUID, p.Nodes)
+		target := shared.SyncTarget{}
+		digest := ""
+		guarded := p.SyncClients || p.SyncGeneration > 0
+		if guarded {
+			target = shared.ExtractSyncTarget(shared.TypeAddUser, env.Data)
+			digest = shared.DigestPayload(env.Data)
+			if !guardSyncTarget(sc, env, ctx, target, digest) {
+				return
+			}
+		} else if nodesHaveAppliedSync(ctx, p.Nodes) {
+			// 权威快照已生效后，拒绝旧式无代际增量 add/remove（其重试可能在
+			// 新快照之后重新加回已撤销/停用/解除分配的设备或用户）。
+			replyCode(sc, env, shared.CodeConflict, "stale non-authoritative client mutation ignored", resultOf(0, nil))
+			return
+		}
+		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Users: p.Users, SyncClients: p.SyncClients, Add: true, Params: p.Nodes}})[0]
+		if err == nil && guarded {
+			ctx.syncState().RecordTargetSuccess(target, digest, syncCachedResponse{
+				Code: shared.CodeOK, Data: mustJSON(resultOf(0, nil)),
+			})
+		}
 		replyResult(sc, env, resultOf(0, nil), err) // NodeID 0 = 非节点命令
 
 	case shared.TypeRemoveUser:
@@ -1253,12 +1324,16 @@ func handle(sc *safeConn, env shared.Envelope, latency *latencyTracker, ctx *age
 		if !parseData(sc, env, &p) {
 			return
 		}
-		log.Printf("user.remove request_id=%s uuid=%s", env.RequestID, p.UUID)
-		if len(p.Nodes) == 0 {
+		log.Printf("user.remove request_id=%s uuid_present=%t clients=%d", env.RequestID, p.UUID != "", credentialCount(p.Clients))
+		if len(p.Nodes) == 0 || (p.UUID == "" && credentialCount(p.Clients) == 0) {
 			replyCode(sc, env, shared.CodeInvalidArgument, "nodes field required", resultOf(0, nil))
 			return
 		}
-		err := ctx.mgr.RemoveUser(p.UUID, p.Nodes)
+		if nodesHaveAppliedSync(ctx, p.Nodes) {
+			replyCode(sc, env, shared.CodeConflict, "stale non-authoritative client mutation ignored", resultOf(0, nil))
+			return
+		}
+		err := ctx.mgr.ApplyUserMutations([]xray.UserMutation{{UUID: p.UUID, Clients: p.Clients, Add: false, Params: p.Nodes}})[0]
 		replyResult(sc, env, resultOf(0, nil), err)
 
 	case shared.TypeUpgradeXray:

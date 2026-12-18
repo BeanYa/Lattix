@@ -104,8 +104,8 @@ func TestPerformanceIndexesMigration(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 42 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 44 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 44", version, schemaVersion)
 	}
 	verifyIndexes := func(db *sql.DB) {
 		t.Helper()
@@ -196,8 +196,8 @@ func TestPerformanceIndexesMigration(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 42 {
-		t.Fatalf("migrated version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 44 {
+		t.Fatalf("migrated version = %d (schemaVersion=%d), want 44", version, schemaVersion)
 	}
 	verifyIndexes(st.db)
 }
@@ -469,8 +469,8 @@ func TestOpenUpgradesLegacyMetricHistoryMissingLatencyProbeColumn(t *testing.T) 
 	if err := st.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != schemaVersion || schemaVersion != 42 {
-		t.Fatalf("schema version = %d (schemaVersion=%d), want 42", version, schemaVersion)
+	if version != schemaVersion || schemaVersion != 44 {
+		t.Fatalf("schema version = %d (schemaVersion=%d), want 44", version, schemaVersion)
 	}
 	assertColumns(t, st.db, "server_metric_history", "latency_probe_active")
 	var rows, active int
