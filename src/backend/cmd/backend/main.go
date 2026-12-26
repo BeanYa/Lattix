@@ -501,6 +501,8 @@ func run() error {
 	mux.HandleFunc("GET /d/{token}/rules/{version}/{format}/{name}", subSrv.ServeDeviceRuleHTTP)
 
 	// 订阅公开 API（仅凭 token 鉴权，无需管理员登录）。
+	mux.HandleFunc("POST /api/client/handshake", subSrv.HandleClientHandshake)
+	mux.HandleFunc("POST /api/sub/{token}/handshake", subSrv.HandleSubHandshake)
 	mux.HandleFunc("GET /api/sub/{token}/info", subSrv.HandleSubInfo)
 	mux.HandleFunc("GET /api/sub/{token}/clients", subSrv.HandleSubClients)
 	mux.HandleFunc("GET /api/sub/{token}/status", subSrv.HandleSubStatus)

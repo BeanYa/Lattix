@@ -624,11 +624,11 @@ func detectFormat(r *http.Request) string {
 	// Quantumult X
 	case strings.Contains(uaLower, "quantumult"):
 		return "quanx"
-	// Clash 系（Clash Verge / mihomo / Stash / Surfboard / Loon / Egern / FlClash）
-	case strings.Contains(uaLower, "clash"), strings.Contains(uaLower, "mihomo"),
-		strings.Contains(uaLower, "stash"), strings.Contains(uaLower, "surfboard"),
-		strings.Contains(uaLower, "loon"), strings.Contains(uaLower, "egern"),
-		strings.Contains(uaLower, "flclash"):
+	// Clash 系（LattixRelay / Clash Verge / mihomo / Stash / Surfboard / Loon / Egern / FlClash）
+	case strings.Contains(uaLower, "lattixrelay"), strings.Contains(uaLower, "clash"),
+		strings.Contains(uaLower, "mihomo"), strings.Contains(uaLower, "stash"),
+		strings.Contains(uaLower, "surfboard"), strings.Contains(uaLower, "loon"),
+		strings.Contains(uaLower, "egern"), strings.Contains(uaLower, "flclash"):
 		return "clash"
 	// Shadowrocket / v2rayNG / NekoBox → links
 	case strings.Contains(uaLower, "shadowrocket"), strings.Contains(uaLower, "v2ray"),
