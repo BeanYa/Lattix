@@ -21,8 +21,10 @@ func TestDetectFormatLattixClients(t *testing.T) {
 		want string
 	}{
 		{"lattixd macos arm64", "lattixd/1.0.0 (macos; aarch64)", "clash"},
+		{"lattixd android arm64", "lattixd/1.0.0 (android; arm64)", "clash"},
 		{"lattixd uppercase", "LATTIXD/2.0.0 (linux; x86_64)", "clash"},
 		{"lattixd-admin macos arm64", "lattixd-admin/1.0.0 (macos; aarch64)", "clash"},
+		{"lattixd-admin android arm64", "lattixd-admin/1.0.0 (android; arm64)", "clash"},
 		{"lattixd-admin uppercase", "LATTIXD-ADMIN/1.0.0 (windows; x86_64)", "clash"},
 		{"lattixrelay macos arm64", "LattixRelay/1.0.0 (macos; aarch64)", "clash"},
 		{"lattixrelay lowercase", "lattixrelay/0.9.0", "clash"},
@@ -68,27 +70,31 @@ func TestHandleSubClientsIncludesLattixClients(t *testing.T) {
 	if len(clients) == 0 || clients[0].Name != "lattixd" {
 		t.Fatalf("expected lattixd listed first, got %+v", clients[:min(1, len(clients))])
 	}
-	wantSchemes := map[string]string{
-		"lattixd":     "lattixd://connect?url=",
-		"LattixRelay": "lattixrelay://connect?url=",
+	wantClients := []struct {
+		name      string
+		scheme    string
+		platforms []string
+	}{
+		{"lattixd", "lattixd://connect?url=", []string{"macos", "windows", "linux", "android"}},
+		{"LattixRelay", "lattixrelay://connect?url=", []string{"macos", "windows", "linux"}},
 	}
-	for clientName, scheme := range wantSchemes {
+	for _, want := range wantClients {
 		found := map[string]ClientInfo{}
 		for _, c := range clients {
-			if c.Name == clientName {
+			if c.Name == want.name {
 				found[c.Platform] = c
 			}
 		}
-		for _, platform := range []string{"macos", "windows", "linux"} {
+		for _, platform := range want.platforms {
 			c, ok := found[platform]
 			if !ok {
-				t.Fatalf("missing %s entry for platform %s", clientName, platform)
+				t.Fatalf("missing %s entry for platform %s", want.name, platform)
 			}
 			if c.Format != "clash" {
-				t.Fatalf("%s %s format = %q, want clash", clientName, platform, c.Format)
+				t.Fatalf("%s %s format = %q, want clash", want.name, platform, c.Format)
 			}
-			if !strings.HasPrefix(c.Deeplink, scheme) || !strings.Contains(c.Deeplink, "&name=") {
-				t.Fatalf("%s %s unexpected deeplink = %q", clientName, platform, c.Deeplink)
+			if !strings.HasPrefix(c.Deeplink, want.scheme) || !strings.Contains(c.Deeplink, "&name=") {
+				t.Fatalf("%s %s unexpected deeplink = %q", want.name, platform, c.Deeplink)
 			}
 		}
 	}
