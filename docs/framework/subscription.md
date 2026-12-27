@@ -11,6 +11,13 @@
 - **发布与隔离**：设备专属订阅有独立快照表与发布指针（`device_subscription_snapshots` 等，内容寻址 blob 共享、引用独立），随用户快照在同一发布锁下原子更新，按设备独立缓存/ETag/304/gzip。仅包含已识别设备可用的受管节点/链（重写凭据）与外部订阅节点；凭据派生不创建伪用户，流量仍按原账户、链路与倍率归账一次（`device:*` 身份在流量快照中解析回原用户，撤销后残留连接仍记账但不计入在线设备）。
 - **旧 Agent 与覆盖范围**：Agent 通过握手能力头声明 `device_credentials_v1` 后才接收设备凭据（`node.apply.clients` / `user.add.clients` / `user.remove.clients`）；未声明的旧 Agent 不下发设备字段、旧用户凭据与旧订阅继续工作，设备专属订阅跳过该服务器的节点并记录 warning；降级重连时队列中残留的设备/权威同步命令显式取消或剥离为旧 UUID 命令并记录命令错误，不向旧 Agent 发送设备字段或 `sync.chunk`；外部订阅节点与不支持设备凭据的连接在在线明细中如实标注为未识别/覆盖限制，不按 IP/UA/下载/心跳推断设备。
 
+### 客户端握手、UA 与深链（桌面端）
+
+- **握手入口**：`POST /api/client/handshake`（优先 `Authorization: Bearer <sub_token>`，缺失时回退 JSON body `token`）与 `POST /api/sub/{token}/handshake`（路径令牌便捷入口，路径令牌优先于 body）。请求体字段均可选：`client_name` / `client_version` / `platform` / `arch` / `device_name` / `token`；空 body 视为空对象，未知字段忽略，上限 16 KiB（超限 413，非法/尾随 JSON 或类型不匹配 400）；缺少令牌返回 401 + `WWW-Authenticate: Bearer`，无效令牌返回 404 且不回显令牌。响应为 JSON：`protocol_version`（当前 1）、`panel`（`name` / `public_url` / `instance_id` / `min_client_version`）、`auth`（`mode=sub_token`、`token_valid`、`status` / `blocked_reason`）、`user`（名称、标题、公告、合并后的上下行与总额、`expires_at` / `effective_at`、节点数、更新间隔）、`endpoints`（订阅及 info/status/visibility/template-config/publication-jobs/history 地址）与 `capabilities`。`auth.status` 按 disabled / expired / quota_exhausted / not_effective / active 判定；`min_client_version` 当前为 `1.0.0`，客户端版本仅作上报、不强制拦截。
+- **能力协商**：`capabilities` 固定返回 `etag_304`、`link_status`、`visibility`、`template_config`、`traffic_history`、`custom_ua_lattixd`、`custom_ua_lattixrelay`；客户端应忽略不认识的额外能力。
+- **UA 识别**：未指定 `format` 时，User-Agent 含 `lattixd`（覆盖 `lattixd-admin`）或 `lattixrelay`（均大小写不敏感）按 `clash` 格式交付。
+- **客户端导入与深链**：`GET /api/sub/{token}/clients` 最前返回 `lattixd`（macos / windows / linux / android，深链 `lattixd://connect?url=<encoded subscription>&name=<encoded name>`）与 `LattixRelay`（macos / windows / linux，深链 `lattixrelay://connect?...`），`format` 均为 `clash`，无下载包变体；订阅落地页平台标签同步支持 Linux。
+
 - 目标客户端：Mihomo 内核系、sing-box 和 Quantumult X。原版 Clash 不支持 VLESS+Reality，不在目标范围。
 - 内容：Lattix 节点、用户凭据和链路端点填入用户选择的分流策略；共享 Endpoint 的连接地址取链**入口跳**所选公网地址引用（`chain_hops.address`，空 = 跟随服务器默认地址；消费时 `ResolveServerAddress` 实时解析、引用失效回退默认，§9），端口取入口，凭据取该链 assignment 的 `access_uuid`，地区归属取出口。Mihomo、sing-box 与 Quantumult X 使用各自结构化渲染器，不做订阅格式互转；独立节点仍使用 `users.uuid`。
 - 链路命名在创建时解析并固化；服务器资料或自动端口后续变化不自动重命名。默认模板：

@@ -34,7 +34,7 @@ type SubInfoResponse struct {
 // ClientInfo 是客户端导入选项。
 type ClientInfo struct {
 	Name             string                  `json:"name"`
-	Platform         string                  `json:"platform"` // ios / android / windows / macos / universal
+	Platform         string                  `json:"platform"` // ios / android / windows / macos / linux / universal
 	Deeplink         string                  `json:"deeplink"` // 完整 deeplink URL
 	AppStoreURL      string                  `json:"app_store_url,omitempty"`
 	Format           string                  `json:"format"` // 对应的 ?format= 值
@@ -140,6 +140,13 @@ func (s *Server) HandleSubClients(w http.ResponseWriter, r *http.Request) {
 	importName := url.QueryEscape("Lattix-" + user.Name)
 
 	clients := []ClientInfo{
+		{Name: "lattixd", Platform: "macos", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "lattixd", Platform: "windows", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "lattixd", Platform: "linux", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "lattixd", Platform: "android", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "LattixRelay", Platform: "macos", Deeplink: fmt.Sprintf("lattixrelay://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "LattixRelay", Platform: "windows", Deeplink: fmt.Sprintf("lattixrelay://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "LattixRelay", Platform: "linux", Deeplink: fmt.Sprintf("lattixrelay://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
 		{Name: "Clash Verge", Platform: "windows", Deeplink: fmt.Sprintf("clash://install-config?url=%s&name=%s", encSub, importName), Format: "clash", DownloadVariants: clientDownloadVariants("clash-verge-windows-x64", "clash-verge-windows-arm64")},
 		{Name: "Clash Verge", Platform: "macos", Deeplink: fmt.Sprintf("clash://install-config?url=%s&name=%s", encSub, importName), Format: "clash", DownloadVariants: clientDownloadVariants("clash-verge-macos-x64", "clash-verge-macos-arm64", "clash-verge-macos-x64-portable", "clash-verge-macos-arm64-portable")},
 		{Name: "mihomo-party", Platform: "windows", Deeplink: fmt.Sprintf("clash://install-config?url=%s&name=%s", encSub, importName), Format: "clash", DownloadVariants: clientDownloadVariants("mihomo-party-windows-x64", "mihomo-party-windows-arm64", "mihomo-party-windows-x64-portable", "mihomo-party-windows-arm64-portable")},
