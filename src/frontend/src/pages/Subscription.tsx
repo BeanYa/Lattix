@@ -23,6 +23,10 @@ import { LinkStatusGrid, type LinkStatus } from '@/pages/subscription/LinkStatus
 import { PublicationNotice } from '@/pages/subscription/PublicationNotice'
 import { TemplateConfigCard } from '@/pages/subscription/TemplateConfigCard'
 import { VisibilityCard } from '@/pages/subscription/VisibilityCard'
+import {
+  availableClientPlatforms,
+  clientPlatformLabels,
+} from '@/pages/subscription/client-platforms'
 import { usePublicationJobs, type PublicationJob } from '@/pages/subscription/publication-jobs'
 
 import './subscription.css'
@@ -167,17 +171,6 @@ const previewLinkStatus: LinkStatus[] = [
     internal_ms: null,
   },
 ]
-
-const platformLabels: Record<string, string> = {
-  all: '全部',
-  ios: 'iOS',
-  android: 'Android',
-  windows: 'Windows',
-  macos: 'macOS',
-  universal: '通用',
-}
-
-const platformOrder = ['ios', 'android', 'windows', 'macos', 'universal']
 
 const formatOrder = ['clash', 'singbox', 'links', 'quanx']
 
@@ -507,11 +500,7 @@ export default function SubscriptionPage() {
     }
   }
 
-  const availablePlatforms = useMemo(
-    () =>
-      platformOrder.filter((platform) => clients.some((client) => client.platform === platform)),
-    [clients],
-  )
+  const availablePlatforms = useMemo(() => availableClientPlatforms(clients), [clients])
 
   const availableFormats = useMemo(() => {
     const seen = new Set(clients.map((client) => client.format))
@@ -789,7 +778,7 @@ export default function SubscriptionPage() {
                     aria-selected={activePlatform === platform}
                     onClick={() => setActivePlatform(platform)}
                   >
-                    {platformLabels[platform] ?? platform}
+                    {clientPlatformLabels[platform] ?? platform}
                   </button>
                 ))}
               </div>
@@ -809,7 +798,8 @@ export default function SubscriptionPage() {
                       <span className="sub-client-copy">
                         <strong>{client.name}</strong>
                         <small>
-                          {platformLabels[client.platform] ?? client.platform} · {client.format}
+                          {clientPlatformLabels[client.platform] ?? client.platform} ·{' '}
+                          {client.format}
                         </small>
                       </span>
                       <span
