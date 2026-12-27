@@ -368,7 +368,7 @@ status/ticket/file 与 Range 断点续传不经过此限流入口。
 客户端握手 `POST /api/client/handshake`（`Authorization: Bearer <sub_token>`，缺失时回退
 JSON body `token`）与 `POST /api/sub/{token}/handshake`（路径令牌）返回协议版本、面板信息、
 鉴权状态（active/expired/quota_exhausted/not_effective/disabled）、用户与合并流量、各订阅端点
-和能力清单（`capabilities`），供桌面端客户端 `LattixRelay` / `lattixd` 协商；请求体上限
+和能力清单（`capabilities`），供桌面端客户端 `LattixRelay` / `lattixd` / `lattixad` 协商；请求体上限
 16 KiB（超限 413），空 body 视为 `{}`，未知字段忽略，错误以 JSON `{"error": ...}` 返回且
 不回显令牌。详见[框架设计·订阅](framework/subscription.md)。
 
