@@ -33,6 +33,10 @@ bun run preview       # 本地预览生产构建
 - `src/pages/` 每页一个入口组件；较大页面的表单对话框、标签页与配套组件/hook
   拆入同名子目录（`chains/`、`runtime/`、`servers/`、`settings/`、
   `subscription/`、`users/`），入口文件只保留页面骨架。
+- 订阅落地页 `pages/Subscription.tsx` 读取 `/api/sub/{token}/info|clients|status`；客户端平台
+  标签由 `pages/subscription/client-platforms.ts` 按 iOS/Android/Windows/macOS/Linux/通用
+  固定排序（忽略未知平台并去重），`lattixd`/`LattixRelay` 等自定义 scheme 客户端直接跳转
+  深链，没有下载包变体的客户端不显示下载入口。
 
 ## 实时更新、轮询与性能
 
