@@ -16,7 +16,7 @@ import (
 
 const (
 	handshakeProtocolVersion = 1
-	handshakeMinClientVer    = "1.0.0"
+	handshakeMinClientVer    = "0.0.1"
 	handshakeMaxBodyBytes    = 16 << 10
 )
 
@@ -27,6 +27,7 @@ var handshakeCapabilities = []string{
 	"template_config",
 	"traffic_history",
 	"custom_ua_lattixd",
+	"custom_ua_lattixad",
 	"custom_ua_lattixrelay",
 }
 

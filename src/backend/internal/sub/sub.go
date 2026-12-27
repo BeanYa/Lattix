@@ -624,8 +624,9 @@ func detectFormat(r *http.Request) string {
 	// Quantumult X
 	case strings.Contains(uaLower, "quantumult"):
 		return "quanx"
-	// Clash 系（lattixd / lattixd-admin / LattixRelay / Clash Verge / mihomo / Stash / Surfboard / Loon / Egern / FlClash）
-	case strings.Contains(uaLower, "lattixd"), strings.Contains(uaLower, "lattixrelay"),
+	// Clash 系（lattixd / lattixad / lattixd-admin / LattixRelay / Clash Verge / mihomo / Stash / Surfboard / Loon / Egern / FlClash）
+	case strings.Contains(uaLower, "lattixd"), strings.Contains(uaLower, "lattixad"),
+		strings.Contains(uaLower, "lattixrelay"),
 		strings.Contains(uaLower, "clash"), strings.Contains(uaLower, "mihomo"),
 		strings.Contains(uaLower, "stash"), strings.Contains(uaLower, "surfboard"),
 		strings.Contains(uaLower, "loon"), strings.Contains(uaLower, "egern"),
