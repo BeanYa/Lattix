@@ -26,6 +26,7 @@ var handshakeCapabilities = []string{
 	"visibility",
 	"template_config",
 	"traffic_history",
+	"custom_ua_lattixd",
 	"custom_ua_lattixrelay",
 }
 

@@ -14,16 +14,20 @@ import (
 	"lattix/backend/internal/store"
 )
 
-func TestDetectFormatLattixRelay(t *testing.T) {
+func TestDetectFormatLattixClients(t *testing.T) {
 	cases := []struct {
 		name string
 		ua   string
 		want string
 	}{
-		{"macos arm64", "LattixRelay/1.0.0 (macos; aarch64)", "clash"},
-		{"lowercase", "lattixrelay/0.9.0", "clash"},
-		{"windows", "LattixRelay/1.2.3 (windows; x86_64)", "clash"},
-		{"linux", "LATTIXRELAY/2.0.0 (linux; x86_64)", "clash"},
+		{"lattixd macos arm64", "lattixd/1.0.0 (macos; aarch64)", "clash"},
+		{"lattixd uppercase", "LATTIXD/2.0.0 (linux; x86_64)", "clash"},
+		{"lattixd-admin macos arm64", "lattixd-admin/1.0.0 (macos; aarch64)", "clash"},
+		{"lattixd-admin uppercase", "LATTIXD-ADMIN/1.0.0 (windows; x86_64)", "clash"},
+		{"lattixrelay macos arm64", "LattixRelay/1.0.0 (macos; aarch64)", "clash"},
+		{"lattixrelay lowercase", "lattixrelay/0.9.0", "clash"},
+		{"lattixrelay windows", "LattixRelay/1.2.3 (windows; x86_64)", "clash"},
+		{"lattixrelay linux", "LATTIXRELAY/2.0.0 (linux; x86_64)", "clash"},
 		{"unknown falls back to links", "CustomFetcher/1.0.0", "links"},
 	}
 	for _, tc := range cases {
@@ -37,7 +41,7 @@ func TestDetectFormatLattixRelay(t *testing.T) {
 	}
 }
 
-func TestHandleSubClientsIncludesLattixRelay(t *testing.T) {
+func TestHandleSubClientsIncludesLattixClients(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -61,22 +65,31 @@ func TestHandleSubClientsIncludesLattixRelay(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &clients); err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]ClientInfo{}
-	for _, c := range clients {
-		if c.Name == "LattixRelay" {
-			found[c.Platform] = c
-		}
+	if len(clients) == 0 || clients[0].Name != "lattixd" {
+		t.Fatalf("expected lattixd listed first, got %+v", clients[:min(1, len(clients))])
 	}
-	for _, platform := range []string{"macos", "windows", "linux"} {
-		c, ok := found[platform]
-		if !ok {
-			t.Fatalf("missing LattixRelay entry for platform %s", platform)
+	wantSchemes := map[string]string{
+		"lattixd":     "lattixd://connect?url=",
+		"LattixRelay": "lattixrelay://connect?url=",
+	}
+	for clientName, scheme := range wantSchemes {
+		found := map[string]ClientInfo{}
+		for _, c := range clients {
+			if c.Name == clientName {
+				found[c.Platform] = c
+			}
 		}
-		if c.Format != "clash" {
-			t.Fatalf("LattixRelay %s format = %q, want clash", platform, c.Format)
-		}
-		if !strings.HasPrefix(c.Deeplink, "lattixrelay://connect?url=") || !strings.Contains(c.Deeplink, "&name=") {
-			t.Fatalf("LattixRelay %s unexpected deeplink = %q", platform, c.Deeplink)
+		for _, platform := range []string{"macos", "windows", "linux"} {
+			c, ok := found[platform]
+			if !ok {
+				t.Fatalf("missing %s entry for platform %s", clientName, platform)
+			}
+			if c.Format != "clash" {
+				t.Fatalf("%s %s format = %q, want clash", clientName, platform, c.Format)
+			}
+			if !strings.HasPrefix(c.Deeplink, scheme) || !strings.Contains(c.Deeplink, "&name=") {
+				t.Fatalf("%s %s unexpected deeplink = %q", clientName, platform, c.Deeplink)
+			}
 		}
 	}
 }
@@ -175,6 +188,9 @@ func TestClientHandshake(t *testing.T) {
 		}
 		if resp.Endpoints != wantEndpoints {
 			t.Fatalf("endpoints = %+v, want %+v", resp.Endpoints, wantEndpoints)
+		}
+		if !slices.Contains(resp.Capabilities, "custom_ua_lattixd") {
+			t.Fatalf("capabilities missing custom_ua_lattixd: %v", resp.Capabilities)
 		}
 		if !slices.Contains(resp.Capabilities, "custom_ua_lattixrelay") {
 			t.Fatalf("capabilities missing custom_ua_lattixrelay: %v", resp.Capabilities)

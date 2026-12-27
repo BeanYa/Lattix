@@ -140,6 +140,9 @@ func (s *Server) HandleSubClients(w http.ResponseWriter, r *http.Request) {
 	importName := url.QueryEscape("Lattix-" + user.Name)
 
 	clients := []ClientInfo{
+		{Name: "lattixd", Platform: "macos", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "lattixd", Platform: "windows", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
+		{Name: "lattixd", Platform: "linux", Deeplink: fmt.Sprintf("lattixd://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
 		{Name: "LattixRelay", Platform: "macos", Deeplink: fmt.Sprintf("lattixrelay://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
 		{Name: "LattixRelay", Platform: "windows", Deeplink: fmt.Sprintf("lattixrelay://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
 		{Name: "LattixRelay", Platform: "linux", Deeplink: fmt.Sprintf("lattixrelay://connect?url=%s&name=%s", encSub, importName), Format: "clash"},
