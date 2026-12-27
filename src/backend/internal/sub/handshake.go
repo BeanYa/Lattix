@@ -99,7 +99,7 @@ func (s *Server) HandleClientHandshake(w http.ResponseWriter, r *http.Request) {
 
 	req, err := decodeHandshakeRequest(w, r)
 	if err != nil {
-		writeHandshakeJSONError(w, http.StatusBadRequest, "invalid handshake request body")
+		writeHandshakeDecodeError(w, err)
 		return
 	}
 
@@ -123,7 +123,7 @@ func (s *Server) HandleSubHandshake(w http.ResponseWriter, r *http.Request) {
 	disableSharedCache(w)
 
 	if _, err := decodeHandshakeRequest(w, r); err != nil {
-		writeHandshakeJSONError(w, http.StatusBadRequest, "invalid handshake request body")
+		writeHandshakeDecodeError(w, err)
 		return
 	}
 
@@ -303,6 +303,15 @@ func bearerTokenFromHeader(header string) string {
 		return ""
 	}
 	return strings.TrimSpace(header[len("bearer "):])
+}
+
+func writeHandshakeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeHandshakeJSONError(w, http.StatusRequestEntityTooLarge, "handshake request body too large")
+		return
+	}
+	writeHandshakeJSONError(w, http.StatusBadRequest, "invalid handshake request body")
 }
 
 func writeHandshakeJSONError(w http.ResponseWriter, status int, msg string) {

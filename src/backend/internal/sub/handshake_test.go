@@ -132,6 +132,9 @@ func TestClientHandshake(t *testing.T) {
 	if _, err := st.InsertUser(ctx, "active", "u-active", "tok-active", nil); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.AddTraffic(ctx, 0, "u-active", 1234, 5678); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.InsertUser(ctx, "expired", "u-expired", "tok-expired", &past); err != nil {
 		t.Fatal(err)
 	}
@@ -229,6 +232,11 @@ func TestClientHandshake(t *testing.T) {
 			if resp.User.Title != "My Sub" || resp.User.Announcement != "Hello relay" || resp.User.UpdateInterval != "12" {
 				t.Fatalf("unexpected user metadata: %+v", resp.User)
 			}
+			if tc.name == "active" {
+				if resp.User.UsedUp != 1234 || resp.User.UsedDown != 5678 || resp.User.TrafficLimit != 0 {
+					t.Fatalf("unexpected traffic totals: %+v", resp.User)
+				}
+			}
 		})
 	}
 
@@ -238,6 +246,9 @@ func TestClientHandshake(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401, body = %s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+			t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
 		}
 	})
 
@@ -317,6 +328,76 @@ func TestClientHandshake(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("empty_body_with_authorization", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/client/handshake", nil)
+		req.Header.Set("Authorization", "bearer tok-active")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		assertHandshakeContract(t, rec.Body.Bytes(), "tok-active", "active", "")
+	})
+
+	t.Run("authorization_precedence_over_body_token", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/client/handshake", bytes.NewBufferString(`{"token":"tok-expired"}`))
+		req.Header.Set("Authorization", "Bearer tok-active")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		assertHandshakeContract(t, rec.Body.Bytes(), "tok-active", "active", "")
+	})
+
+	t.Run("path_token_precedence_over_body_token", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/sub/tok-active/handshake", bytes.NewBufferString(`{"token":"tok-expired"}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		assertHandshakeContract(t, rec.Body.Bytes(), "tok-active", "active", "")
+	})
+
+	t.Run("empty_path_token", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/sub/tok-active/handshake", nil)
+		req.SetPathValue("token", "")
+		rec := httptest.NewRecorder()
+		srv.HandleSubHandshake(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("trailing_json", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/client/handshake", bytes.NewBufferString(`{"token":"tok-active"}{"token":"tok-expired"}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("wrong_field_type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/client/handshake", bytes.NewBufferString(`{"token":123}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized_body", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/client/handshake", strings.NewReader(strings.Repeat("x", handshakeMaxBodyBytes+1)))
+		req.Header.Set("Authorization", "Bearer tok-active")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413, body = %s", rec.Code, rec.Body.String())
 		}
 	})
 
