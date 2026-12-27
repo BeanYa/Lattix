@@ -25,6 +25,8 @@ func TestDetectFormatLattixClients(t *testing.T) {
 		{"lattixad v0.0.1 macos arm64", "lattixad/0.0.1 (macos; arm64)", "clash"},
 		{"lattixad v0.0.1 android arm64", "lattixad/0.0.1 (android; arm64)", "clash"},
 		{"lattixad uppercase", "LATTIXAD/0.0.1 (linux; x86_64)", "clash"},
+		{"lattixad mixed case", "LattixAd/0.0.1 (macos; arm64)", "clash"},
+		{"lattixad without slash version", "lattixad 0.0.1", "clash"},
 		{"lattixd macos arm64", "lattixd/1.0.0 (macos; aarch64)", "clash"},
 		{"lattixd android arm64", "lattixd/1.0.0 (android; arm64)", "clash"},
 		{"lattixd uppercase", "LATTIXD/2.0.0 (linux; x86_64)", "clash"},
@@ -35,6 +37,8 @@ func TestDetectFormatLattixClients(t *testing.T) {
 		{"lattixrelay lowercase", "lattixrelay/0.9.0", "clash"},
 		{"lattixrelay windows", "LattixRelay/1.2.3 (windows; x86_64)", "clash"},
 		{"lattixrelay linux", "LATTIXRELAY/2.0.0 (linux; x86_64)", "clash"},
+		{"lattixad with leading product token", "curl/8.0 lattixad/0.0.1 (android; arm64)", "clash"},
+		{"bare lattix is not a known client", "Lattix/0.0.1 (macos; arm64)", "links"},
 		{"unknown falls back to links", "CustomFetcher/1.0.0", "links"},
 	}
 	for _, tc := range cases {
